@@ -1,24 +1,27 @@
-"""runtime：60 秒环形黑匣子与 BotRunner 端到端闭环验证。
+"""runtime：60 秒环形黑匣子、BotRunner 端到端闭环与感知真实接线验证。
 
-覆盖：黑匣子时间窗淘汰 / 零磁盘开销 / 触发落盘；正常闭环的选技、喝药旁路脉冲与走位；
-测谎让权即时全释放并落盘；感知异常触发急停、全释放与黑匣子导出。
+覆盖：黑匣子时间窗淘汰 / 零磁盘开销 / 触发落盘；正常闭环的选技、脉冲与走位；
+测谎让权即时全释放并落盘；感知异常触发急停、全释放与黑匣子导出；
+ROI 血条直读、MinimapCalibrator 尺寸失配脱图、测谎省算力休眠与退出清零。
 """
 
 from __future__ import annotations
 
 import json
 import random
+import time
 
 import numpy as np
 import pytest
 
 from arbiter.arbiter import Arbiter, ArbiterContext
-from capture.source import MockFrameSource
+from capture.source import FrameSource, MockFrameSource
 from config.bot_config import BotConfig
 from config.skill_profile import AttackKind, AttackSkillSpec, JobSkillProfile
 from core.contracts import (
     ActionIntent,
     DetectionBox,
+    FramePacket,
     InputCommand,
     WorldSnapshot,
 )
@@ -26,8 +29,9 @@ from executor.executor import Executor
 from hardware.backend import MockInputBackend
 from perception.kinematics_fusion import KinematicsFusionLocator
 from runtime.blackbox import BlackboxRecorder
-from runtime.runner import BotRunner
+from runtime.runner import BotRunner, DefaultPerceptionAdapter
 from runtime.watchdog import SafetyWatchdog
+from spatial.calibration import CalibrationProfile, MinimapCalibrator
 from spatial.topology import MapTopology
 
 MAP_ID = "henesys"
@@ -162,10 +166,51 @@ class ExplodingPerceiver:
         return _snapshot(captured_at=now)
 
 
+class _CountingSource(FrameSource):
+    """统计读取次数的内存采集源，用于验证测谎休眠期间跳过重型读帧。"""
+
+    def __init__(self, image: np.ndarray) -> None:
+        self._image = image
+        self.reads = 0
+        self.closed = False
+
+    def read_frame(self) -> FramePacket | None:
+        self.reads += 1
+        height, width = self._image.shape[:2]
+        return FramePacket(
+            frame_seq=self.reads,
+            captured_at=time.monotonic(),
+            image=self._image,
+            width=width,
+            height=height,
+            is_black=False,
+        )
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _StaticMinimapTracker:
+    """固定返回小地图内容框与黄点的假追踪器。"""
+
+    def __init__(self, frame_box: DetectionBox, dot: DetectionBox) -> None:
+        self._frame_box = frame_box
+        self._dot = dot
+
+    def detect(self, frame: FramePacket) -> DetectionBox:
+        return self._frame_box
+
+    def update(self, frame: FramePacket, roi=None) -> DetectionBox:
+        return self._dot
+
+
 def _runner(
     tmp_path,
     perceiver,
     blackbox: BlackboxRecorder | None = None,
+    source: FrameSource | None = None,
+    sleep_on_yield: bool = True,
+    lie_detect_probe=None,
 ) -> tuple[BotRunner, MockInputBackend, SafetyWatchdog, BlackboxRecorder]:
     skills = _skills()
     config = BotConfig.advanced(
@@ -177,8 +222,10 @@ def _runner(
     backend = MockInputBackend()
     watchdog = SafetyWatchdog(backend, main_timeout_sec=0.5, heartbeat_interval_sec=0.01)
     recorder = blackbox if blackbox is not None else BlackboxRecorder()
-    frames = [np.full((16, 16, 3), 128, dtype=np.uint8)]
-    source = MockFrameSource(frames, loop=True)
+    if source is None:
+        source = MockFrameSource(
+            [np.full((16, 16, 3), 128, dtype=np.uint8)], loop=True
+        )
     runner = BotRunner(
         source,
         tracker=None,
@@ -192,6 +239,8 @@ def _runner(
         blackbox_dir=tmp_path,
         perceiver=perceiver,
         map_id=MAP_ID,
+        sleep_on_yield=sleep_on_yield,
+        lie_detect_probe=lie_detect_probe,
     )
     return runner, backend, watchdog, recorder
 
@@ -255,7 +304,7 @@ def test_runner_closed_loop_attacks_potions_and_navigates(tmp_path):
     assert ("DOWN", "right") in events
     assert ("HEARTBEAT",) in events, "主循环未持续喂狗，看门狗未发心跳"
     assert watchdog.is_estopped is False
-    assert events.count(("RELEASE_ALL",)) == 1, "正常闭环不应触发保护性全释放（仅收尾关闭一次）"
+    assert events.count(("RELEASE_ALL",)) == 2, "不应触发保护性全释放（仅 finally 显式释放 + 关闭各一次）"
     assert len(recorder.snapshot_records()) == len(states)
     assert list(tmp_path.glob("*.jsonl")) == [], "正常闭环不应落盘"
     assert backend.held_keys == frozenset()
@@ -312,3 +361,109 @@ def test_runner_perception_failure_triggers_estop_release_and_dump(tmp_path):
     dumps = list(tmp_path.glob("blackbox_fatal_exception_*.jsonl"))
     assert len(dumps) == 1, "未捕获异常必须导出黑匣子"
     assert dumps[0].read_text(encoding="utf-8").strip() != ""
+
+
+# ---------------- 感知真实接线 ----------------
+
+def test_default_perception_adapter_reads_hp_bar_from_roi():
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        hp_roi=(10, 10, 100, 10),
+        hp_hsv_range=((0, 120, 120), (10, 255, 255)),
+    )
+    image = np.zeros((40, 160, 3), dtype=np.uint8)
+    image[10:20, 10:70] = (0, 0, 255)
+    frame = FramePacket(1, 100.0, image, 160, 40, False)
+
+    snapshot = adapter.observe(frame, frozenset(), 100.0)
+
+    assert snapshot.hp_ratio == pytest.approx(0.6, abs=0.02)
+    assert snapshot.mp_ratio == 1.0
+
+
+def test_minimap_calibration_size_mismatch_marks_map_empty_and_emergency():
+    profile = CalibrationProfile(
+        map_id=MAP_ID,
+        content_width=120,
+        content_height=90,
+        origin_x=0.0,
+        origin_y=0.0,
+        scale_x=1.0,
+        scale_y=1.0,
+    )
+    frame_box = DetectionBox("minimap_frame", 10, 10, 90, 70, 0.95, "white_frame")
+    dot = DetectionBox("yellow_dot", 40, 35, 44, 39, 0.9, "minimap_dot")
+    adapter = DefaultPerceptionAdapter(
+        tracker=_StaticMinimapTracker(frame_box, dot),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        calibrator=MinimapCalibrator(profile),
+        target_detector=lambda frame: (dot,),
+        lie_detect_probe=lambda frame, now: True,
+    )
+    image = np.full((100, 120, 3), 60, dtype=np.uint8)
+    frame = FramePacket(1, 100.0, image, 120, 100, False)
+
+    snapshot = adapter.observe(frame, frozenset(), 100.0)
+
+    assert snapshot.map_id == "", "标定尺寸不符必须显式置空 map_id 触发脱图保护"
+    assert snapshot.targets == (dot,)
+    assert snapshot.lie_detect_triggered is True
+
+    skills = _skills()
+    arbiter = Arbiter()
+    arbiter.bind(
+        ArbiterContext(
+            topology=MapTopology.from_dict(TOPO_DATA),
+            skills=skills,
+            config=BotConfig.standard(MAP_ID, skills),
+        )
+    )
+    intent = arbiter.decide(snapshot, now=100.0)
+
+    assert intent.intent_type == "emergency_stop"
+    assert "脱图" in intent.reason
+
+
+def test_runner_yield_sleep_skips_heavy_perception_and_resets_on_exit(tmp_path):
+    probe_state = {"takeover": True}
+    perceiver = ScriptedPerceiver([{"lie": True}, {"world": (50.0, 0.0)}])
+    source = _CountingSource(np.full((16, 16, 3), 128, dtype=np.uint8))
+    runner, backend, _watchdog, _recorder = _runner(
+        tmp_path,
+        perceiver,
+        source=source,
+        sleep_on_yield=True,
+        lie_detect_probe=lambda: probe_state["takeover"],
+    )
+
+    locator = runner._locator
+    locator.update(0.1, frozenset({"right"}))
+    assert locator.vx > 0.0
+
+    reset_calls: list[int] = []
+    original_reset = runner._arbiter.reset_transient
+    runner._arbiter.reset_transient = lambda: (reset_calls.append(1), original_reset())
+
+    runner.step_once(now=10.0)
+    runner.step_once(now=10.03)
+    runner.step_once(now=10.06)
+
+    assert source.reads == 1, "测谎接管期必须跳过重型读帧"
+    assert perceiver.calls == 1, "测谎接管期必须跳过重型感知"
+    assert reset_calls == [1], "进入测谎应清理一次瞬态"
+    assert locator.vx == 0.0 and locator.vy == 0.0, "进入测谎必须清空残留速度"
+    assert ("RELEASE_ALL",) in backend.events
+
+    probe_state["takeover"] = False
+    runner.step_once(now=10.09)
+
+    assert source.reads == 2, "退出测谎后必须恢复读帧"
+    assert perceiver.calls == 2
+    assert len(reset_calls) == 2, "退出测谎同样要清理瞬态"
+    assert locator.vx == 0.0 and locator.vy == 0.0
+    assert locator.is_blind is False

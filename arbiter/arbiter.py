@@ -102,6 +102,20 @@ class Arbiter:
         timestamp = time.monotonic() if now is None else float(now)
         return self._state.blocked_edges(timestamp)
 
+    def reset_transient(self) -> None:
+        """清空裁决瞬态（卡死/空挥/喝药/走神计时）并解除路径锁存。"""
+        self._state.reset_transient()
+        latch = self._latch
+        if latch is None:
+            return
+        reset = getattr(latch, "reset", None)
+        if callable(reset):
+            reset()
+            return
+        invalidate = getattr(latch, "invalidate", None)
+        if callable(invalidate):
+            invalidate()
+
     def decide(
         self,
         snapshot: WorldSnapshot,

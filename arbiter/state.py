@@ -84,6 +84,17 @@ class ArbiterState:
     def last_activity(self) -> str | None:
         return self._last_activity
 
+    def reset_transient(self) -> None:
+        """清空瞬态计时与残留判断，保留精力/Buff/失败边等长期状态。"""
+        self._stuck_since = None
+        self._last_position = None
+        self._whiff_since = None
+        self._whiff_signature = None
+        self._pending_potion = None
+        self._idle_pause_until = 0.0
+        self._last_energy_time = None
+        self._last_activity = None
+
     def enter_rest(self, spot: tuple[str, float, float] | None, now: float) -> None:
         self.mode = FatigueMode.RESTING
         self.rest_spot = spot

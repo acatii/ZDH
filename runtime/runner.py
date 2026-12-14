@@ -12,6 +12,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 
@@ -26,9 +28,11 @@ from core.contracts import (
 )
 from executor.executor import Executor
 from hardware.backend import InputBackend
+from perception.bars import read_bar_ratio
 from perception.kinematics_fusion import KinematicsFusionLocator
 from runtime.blackbox import BlackboxRecorder
 from runtime.watchdog import MAX_POLL_INTERVAL_SEC, SafetyWatchdog
+from spatial.calibration import MinimapCalibrator
 
 logger = logging.getLogger(__name__)
 
@@ -51,9 +55,11 @@ class DefaultPerceptionAdapter:
 
     tracker 按能力探测调用：暴露 `detect(frame)->DetectionBox|None` 时先定位小地图内容框，
     暴露 `update(frame, roi=None)->DetectionBox|None` 时追踪玩家黄点；两者可由同一对象提供。
-    bars 需暴露 `read(frame)->(hp_ratio, mp_ratio)|None`。
-    小地图观测按 locator 期望的坐标单位直接喂入；需要像素↔世界换算时请注入自定义适配器。
-    本适配器不包含怪物检测，`targets` 恒为空元组，所有读不到的数据一律显式降级。
+    血蓝优先按 `hp_roi/hp_hsv_range`、`mp_roi/mp_hsv_range` 直读；未配置时兼容
+    `bars.read(frame)->(hp_ratio, mp_ratio)|None`。传入 `calibrator` 时按内容区尺寸做
+    像素→世界换算；尺寸不符或越界会把本帧 `map_id` 置空触发上层脱图急停。
+    可选 `target_detector` 与 `lie_detect_probe` 分别填充 `targets` 与测谎标记；
+    所有读不到的数据一律显式降级，绝不猜坐标或血量。
     """
 
     def __init__(
@@ -63,14 +69,33 @@ class DefaultPerceptionAdapter:
         locator: KinematicsFusionLocator,
         map_id: str = "",
         stale_after_sec: float = DEFAULT_STALE_AFTER_SEC,
+        calibrator: MinimapCalibrator | None = None,
+        hp_roi: tuple[int, int, int, int] | None = None,
+        hp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None,
+        mp_roi: tuple[int, int, int, int] | None = None,
+        mp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None,
+        target_detector: Callable[[FramePacket], tuple[DetectionBox, ...]] | None = None,
+        lie_detect_probe: Callable[[FramePacket | None, float], bool] | None = None,
     ) -> None:
         if stale_after_sec <= 0:
             raise ValueError(f"帧陈旧阈值必须为正：{stale_after_sec}")
+        if (hp_roi is None) != (hp_hsv_range is None):
+            raise ValueError("hp_roi 与 hp_hsv_range 必须同时配置")
+        if (mp_roi is None) != (mp_hsv_range is None):
+            raise ValueError("mp_roi 与 mp_hsv_range 必须同时配置")
+
         self._tracker = tracker
         self._bars = bars
         self._locator = locator
         self._map_id = map_id
         self._stale_after_sec = float(stale_after_sec)
+        self._calibrator = calibrator
+        self._hp_roi = hp_roi
+        self._hp_hsv_range = hp_hsv_range
+        self._mp_roi = mp_roi
+        self._mp_hsv_range = mp_hsv_range
+        self._target_detector = target_detector
+        self._lie_detect_probe = lie_detect_probe
         self._last_captured_at: float | None = None
         self._last_hp = 1.0
         self._last_mp = 1.0
@@ -81,7 +106,13 @@ class DefaultPerceptionAdapter:
         if frame is None:
             # 帧缺失：不做预测位移，只按原样输出降级快照并标记冻结，交由 Arbiter 保护
             self._locator.update(0.0, last_holds)
-            return self._build_snapshot(0, float(now), stale=True, dot=None)
+            return self._build_snapshot(
+                0,
+                float(now),
+                stale=True,
+                dot=None,
+                lie_detected=self._probe_lie(None, now),
+            )
 
         dt = 0.0
         if self._last_captured_at is not None:
@@ -93,8 +124,22 @@ class DefaultPerceptionAdapter:
         self._read_bars(frame)
 
         minimap_pos = None
+        map_id = self._map_id
         if isinstance(dot, DetectionBox):
             minimap_pos = ((dot.x1 + dot.x2) / 2.0, (dot.y1 + dot.y2) / 2.0)
+            if self._calibrator is not None and isinstance(frame_box, DetectionBox):
+                current_size = (frame_box.x2 - frame_box.x1, frame_box.y2 - frame_box.y1)
+                offset_x = minimap_pos[0] - frame_box.x1
+                offset_y = minimap_pos[1] - frame_box.y1
+                try:
+                    minimap_pos = self._calibrator.pixel_to_world(
+                        offset_x, offset_y, current_size=current_size
+                    )
+                except ValueError as exc:
+                    # 尺寸不符/越界：拒绝喂错误坐标，并把本帧标成脱图交给上层急停
+                    logger.warning("小地图标定失效（%s），本帧标记脱图", exc)
+                    map_id = ""
+                    minimap_pos = None
         self._locator.update(dt, last_holds, minimap_world_pos=minimap_pos)
 
         stale = bool(frame.is_black) or (
@@ -102,7 +147,13 @@ class DefaultPerceptionAdapter:
             and (float(now) - float(frame.captured_at)) > self._stale_after_sec
         )
         return self._build_snapshot(
-            frame.frame_seq, float(frame.captured_at), stale=stale, dot=dot
+            frame.frame_seq,
+            float(frame.captured_at),
+            stale=stale,
+            dot=dot,
+            map_id=map_id,
+            targets=self._detect_targets(frame),
+            lie_detected=self._probe_lie(frame, now),
         )
 
     # ---------------- 感知串联 ----------------
@@ -130,7 +181,25 @@ class DefaultPerceptionAdapter:
         return update(frame)
 
     def _read_bars(self, frame: FramePacket) -> None:
-        """读血蓝；读不到时沿用上一帧比例（不猜值），由 locator 盲区与 Arbiter 兜底。"""
+        """优先按 ROI + HSV 直读血蓝条；未配置时才走 bars.read(frame) 兼容路径。"""
+        configured = False
+        if self._hp_roi is not None and self._hp_hsv_range is not None:
+            configured = True
+            hp = read_bar_ratio(frame, self._hp_roi, self._hp_hsv_range)
+            if hp is None:
+                logger.debug("本帧血条读取失效，沿用上一帧 hp=%.2f", self._last_hp)
+            else:
+                self._last_hp = min(1.0, max(0.0, float(hp)))
+        if self._mp_roi is not None and self._mp_hsv_range is not None:
+            configured = True
+            mp = read_bar_ratio(frame, self._mp_roi, self._mp_hsv_range)
+            if mp is None:
+                logger.debug("本帧蓝条读取失效，沿用上一帧 mp=%.2f", self._last_mp)
+            else:
+                self._last_mp = min(1.0, max(0.0, float(mp)))
+        if configured:
+            return
+
         reader = getattr(self._bars, "read", None)
         if not callable(reader):
             logger.debug("血蓝检测器缺少 read(frame) 接口，沿用上一帧比例")
@@ -143,12 +212,25 @@ class DefaultPerceptionAdapter:
         self._last_hp = min(1.0, max(0.0, hp))
         self._last_mp = min(1.0, max(0.0, mp))
 
+    def _detect_targets(self, frame: FramePacket) -> tuple[DetectionBox, ...]:
+        if self._target_detector is None:
+            return ()
+        return tuple(self._target_detector(frame))
+
+    def _probe_lie(self, frame: FramePacket | None, now: float) -> bool:
+        if self._lie_detect_probe is None:
+            return False
+        return bool(self._lie_detect_probe(frame, float(now)))
+
     def _build_snapshot(
         self,
         frame_seq: int,
         captured_at: float,
         stale: bool,
         dot: DetectionBox | None,
+        map_id: str | None = None,
+        targets: tuple[DetectionBox, ...] = (),
+        lie_detected: bool = False,
     ) -> WorldSnapshot:
         locator = self._locator
         if dot is not None:
@@ -160,7 +242,7 @@ class DefaultPerceptionAdapter:
         return WorldSnapshot(
             frame_seq=int(frame_seq),
             captured_at=float(captured_at),
-            map_id=self._map_id,
+            map_id=self._map_id if map_id is None else map_id,
             world_x=float(locator.world_x),
             world_y=float(locator.world_y),
             vx=float(locator.vx),
@@ -170,9 +252,9 @@ class DefaultPerceptionAdapter:
             blind_duration=float(locator.blind_duration),
             hp_ratio=self._last_hp,
             mp_ratio=self._last_mp,
-            targets=(),
+            targets=targets,
             player_box=dot,
-            lie_detect_triggered=False,
+            lie_detect_triggered=bool(lie_detected),
             frame_stale=bool(stale),
         )
 
@@ -194,6 +276,8 @@ class BotRunner:
         blackbox_dir: str | Path | None = None,
         perceiver: PerceptionAdapter | None = None,
         map_id: str = "",
+        sleep_on_yield: bool = True,
+        lie_detect_probe: Callable[[], bool] | None = None,
         dump_cooldown_sec: float = DEFAULT_DUMP_COOLDOWN_SEC,
     ) -> None:
         if dump_cooldown_sec < 0:
@@ -204,6 +288,7 @@ class BotRunner:
         self._executor = executor
         self._backend = backend
         self._watchdog = watchdog
+        self._locator = locator
         self._blackbox = blackbox
         self._blackbox_dir = None if blackbox_dir is None else Path(blackbox_dir)
         self._perceiver: PerceptionAdapter = (
@@ -211,12 +296,15 @@ class BotRunner:
             if perceiver is not None
             else DefaultPerceptionAdapter(tracker, bars, locator, map_id=map_id)
         )
+        self._sleep_on_yield = bool(sleep_on_yield)
+        self._lie_detect_probe = lie_detect_probe
         self._dump_cooldown_sec = float(dump_cooldown_sec)
 
         self._stop_event = threading.Event()
         self._lie_active = False
         self._emergency_active = False
         self._last_dump_at = float("-inf")
+        self._last_snapshot: WorldSnapshot | None = None
 
     @property
     def is_running(self) -> bool:
@@ -230,17 +318,22 @@ class BotRunner:
         """推进一帧闭环：采集 → 感知 → 裁决 → 执行 → 下发 → 喂狗 → 黑匣子。"""
         timestamp = time.monotonic() if now is None else float(now)
 
-        frame = self._frame_source.read_frame()
-        snapshot = self._perceiver.observe(frame, self._backend.held_keys, timestamp)
+        snapshot = self._sleep_yield_snapshot(timestamp)
+        if snapshot is None:
+            frame = self._frame_source.read_frame()
+            snapshot = self._perceiver.observe(frame, self._backend.held_keys, timestamp)
+        self._last_snapshot = snapshot
         intent = self._arbiter.decide(snapshot, now=timestamp)
 
-        # 进入或退出测谎/让权都清空执行瞬态，避免旧坐标余量继续冲刺
+        # 进入或退出测谎/让权都清空执行/裁决瞬态并重锚定位，避免旧状态继续冲刺
         lie_detected = bool(snapshot.lie_detect_triggered) or intent.intent_type == "yield"
         entered_lie = lie_detected and not self._lie_active
         if lie_detected != self._lie_active:
             self._lie_active = lie_detected
             self._executor.reset()
-            logger.warning("测谎/让权状态切换：%s，已清理执行瞬态", "进入" if lie_detected else "退出")
+            self._arbiter.reset_transient()
+            self._locator.reanchor(self._locator.world_x, self._locator.world_y)
+            logger.warning("测谎/让权状态切换：%s，已清理瞬态并重锚定位", "进入" if lie_detected else "退出")
 
         cmd = self._executor.step(intent, snapshot, now=timestamp)
         self._backend.apply_command(cmd)
@@ -256,6 +349,29 @@ class BotRunner:
         self._emergency_active = emergency
 
         return snapshot, intent, cmd
+
+    def _sleep_yield_snapshot(self, now: float) -> WorldSnapshot | None:
+        """测谎接管期内省算力：跳过读帧与重型视觉，复用上一帧快照推进让权。
+
+        仅在提供了轻量探针且探针确认仍被接管时生效；探针返回 False 表示已结束接管，
+        此时返回 None 走正常感知链路，以便从画面确认退出测谎。
+        """
+        if not (self._lie_active and self._sleep_on_yield):
+            return None
+        probe = self._lie_detect_probe
+        base = self._last_snapshot
+        if probe is None or base is None:
+            return None
+        if not probe():
+            return None
+        return replace(
+            base,
+            captured_at=float(now),
+            lie_detect_triggered=True,
+            frame_stale=False,
+            targets=(),
+            player_box=None,
+        )
 
     # ---------------- 主循环 ----------------
 
@@ -285,6 +401,7 @@ class BotRunner:
             raise
         finally:
             self._watchdog.stop()
+            self._backend.release_all()
             try:
                 self._frame_source.close()
             finally:
