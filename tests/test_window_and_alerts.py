@@ -1,0 +1,107 @@
+"""capture：窗口客户区抓屏源（注入后端）与桌面提醒非阻塞冷却验证。"""
+
+from __future__ import annotations
+
+import time
+
+import numpy as np
+import pytest
+
+from capture.window_source import WindowFrameSource
+from runtime.alerts import DesktopAlertNotifier
+
+
+def _wait_until(predicate, timeout: float = 2.0, interval: float = 0.005) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+# ---------------- WindowFrameSource ----------------
+
+def test_window_source_emits_frames_with_injected_grabber():
+    rect = (100, 50, 64, 48)
+    calls: list[tuple[int, int, int, int]] = []
+
+    def grab(area: tuple[int, int, int, int]) -> np.ndarray:
+        calls.append(area)
+        return np.full((area[3], area[2], 3), 128, dtype=np.uint8)
+
+    source = WindowFrameSource(hwnd=1234, grab_fn=grab, client_rect_fn=lambda: rect)
+    try:
+        first = source.read_frame()
+        second = source.read_frame()
+    finally:
+        source.close()
+
+    assert first is not None and second is not None
+    assert (first.width, first.height) == (64, 48)
+    assert first.frame_seq == 1 and second.frame_seq == 2
+    assert first.is_black is False
+    assert first.captured_at > 0.0
+    assert calls == [rect, rect]
+    assert source.read_frame() is None, "close 后必须停止出帧"
+
+
+def test_window_source_returns_none_when_minimized_or_grab_fails():
+    minimized = WindowFrameSource(
+        hwnd=1,
+        grab_fn=lambda area: np.zeros((4, 4, 3), dtype=np.uint8),
+        client_rect_fn=lambda: (0, 0, 0, 0),
+    )
+    assert minimized.read_frame() is None, "最小化窗口必须安全返回 None"
+    minimized.close()
+
+    empty = WindowFrameSource(
+        hwnd=2, grab_fn=lambda area: None, client_rect_fn=lambda: (0, 0, 10, 10)
+    )
+    assert empty.read_frame() is None, "抓取失败必须安全返回 None"
+    empty.close()
+
+    def broken(area: tuple[int, int, int, int]) -> np.ndarray:
+        raise RuntimeError("GDI 抓取失败")
+
+    failing = WindowFrameSource(hwnd=3, grab_fn=broken, client_rect_fn=lambda: (0, 0, 10, 10))
+    assert failing.read_frame() is None, "抓取异常必须显式降级为 None"
+    failing.close()
+    failing.close()  # 关闭必须幂等
+
+
+def test_window_source_requires_title_or_hwnd():
+    with pytest.raises(ValueError):
+        WindowFrameSource()
+
+
+# ---------------- DesktopAlertNotifier ----------------
+
+def test_notifier_cooldown_blocks_duplicate_then_recovers():
+    calls: list[tuple[str, str]] = []
+    notifier = DesktopAlertNotifier(
+        cooldown_sec=0.05, popup_fn=lambda title, message: calls.append((title, message))
+    )
+
+    assert notifier.notify("测谎接管", "已停手") is True
+    assert _wait_until(lambda: len(calls) == 1)
+    assert calls[0] == ("测谎接管", "已停手")
+
+    assert notifier.notify("测谎接管", "再次触发") is False, "冷却期内不得重复弹窗"
+    assert len(calls) == 1
+
+    time.sleep(0.06)
+    assert notifier.notify("测谎接管", "冷却结束") is True
+    assert _wait_until(lambda: len(calls) == 2)
+    assert calls[1] == ("测谎接管", "冷却结束")
+
+
+def test_notifier_does_not_block_main_thread():
+    def slow_popup(title: str, message: str) -> None:
+        time.sleep(0.15)
+
+    notifier = DesktopAlertNotifier(cooldown_sec=0.0, popup_fn=slow_popup)
+    started = time.monotonic()
+    assert notifier.notify("急停", "已全释放") is True
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.05, f"notify 阻塞了主线程：{elapsed:.3f}s"

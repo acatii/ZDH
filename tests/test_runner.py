@@ -211,6 +211,8 @@ def _runner(
     source: FrameSource | None = None,
     sleep_on_yield: bool = True,
     lie_detect_probe=None,
+    lie_alert=None,
+    manual_pause_probe=None,
 ) -> tuple[BotRunner, MockInputBackend, SafetyWatchdog, BlackboxRecorder]:
     skills = _skills()
     config = BotConfig.advanced(
@@ -241,6 +243,8 @@ def _runner(
         map_id=MAP_ID,
         sleep_on_yield=sleep_on_yield,
         lie_detect_probe=lie_detect_probe,
+        lie_alert=lie_alert,
+        manual_pause_probe=manual_pause_probe,
     )
     return runner, backend, watchdog, recorder
 
@@ -467,3 +471,41 @@ def test_runner_yield_sleep_skips_heavy_perception_and_resets_on_exit(tmp_path):
     assert len(reset_calls) == 2, "退出测谎同样要清理瞬态"
     assert locator.vx == 0.0 and locator.vy == 0.0
     assert locator.is_blind is False
+
+
+def test_runner_lie_transition_alerts_only_once(tmp_path):
+    alerts: list[str] = []
+    runner, _backend, _watchdog, _recorder = _runner(
+        tmp_path,
+        ScriptedPerceiver([{"lie": True}, {"lie": True}, {"lie": True}]),
+        lie_alert=alerts.append,
+    )
+
+    runner.run(max_steps=3, step_interval_sec=0.005)
+
+    assert len(alerts) == 1, "测谎提醒必须仅在进入边沿触发一次"
+    assert "测谎" in alerts[0]
+
+
+def test_runner_manual_pause_stops_output_and_resumes(tmp_path):
+    probe_state = {"paused": True}
+    perceiver = ScriptedPerceiver([{"world": (50.0, 0.0)}])
+    runner, backend, watchdog, _recorder = _runner(
+        tmp_path,
+        perceiver,
+        manual_pause_probe=lambda: probe_state["paused"],
+    )
+
+    runner.run(max_steps=3, step_interval_sec=0.01)
+
+    assert watchdog.is_estopped is False, "人工暂停必须持续喂狗，不得触发看门狗超时"
+    assert backend.events.count(("RELEASE_ALL",)) >= 3
+    assert not any(event[0] == "DOWN" for event in backend.events), "人工暂停期不得按任何键"
+    assert perceiver.calls == 0, "人工暂停期不得跑重型感知"
+
+    probe_state["paused"] = False
+    runner.step_once(now=20.0)
+
+    assert perceiver.calls == 1, "恢复后必须重新走正常感知链路"
+    assert ("DOWN", "right") in backend.events, "恢复后必须继续正常挂机走位"
+    assert backend.held_keys == frozenset({"right"})

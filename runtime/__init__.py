@@ -1,5 +1,6 @@
-"""runtime：主循环总装、黑匣子与独立安全看门狗。不得承载业务决策。"""
+"""runtime：主循环总装、黑匣子、桌面提醒与独立安全看门狗。不得承载业务决策。"""
 
+from runtime.alerts import DesktopAlertNotifier
 from runtime.blackbox import BlackboxRecord, BlackboxRecorder
 from runtime.runner import (
     BotRunner,
@@ -13,6 +14,7 @@ __all__ = [
     "BlackboxRecorder",
     "BotRunner",
     "DefaultPerceptionAdapter",
+    "DesktopAlertNotifier",
     "PerceptionAdapter",
     "SafetyWatchdog",
 ]

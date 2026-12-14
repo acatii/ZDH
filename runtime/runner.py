@@ -17,7 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 
-from arbiter.arbiter import Arbiter
+from arbiter.arbiter import P3_YIELD, Arbiter
 from capture.source import FrameSource
 from core.contracts import (
     ActionIntent,
@@ -278,6 +278,8 @@ class BotRunner:
         map_id: str = "",
         sleep_on_yield: bool = True,
         lie_detect_probe: Callable[[], bool] | None = None,
+        lie_alert: Callable[[str], None] | None = None,
+        manual_pause_probe: Callable[[], bool] | None = None,
         dump_cooldown_sec: float = DEFAULT_DUMP_COOLDOWN_SEC,
     ) -> None:
         if dump_cooldown_sec < 0:
@@ -298,10 +300,14 @@ class BotRunner:
         )
         self._sleep_on_yield = bool(sleep_on_yield)
         self._lie_detect_probe = lie_detect_probe
+        self._lie_alert = lie_alert
+        self._manual_pause_probe = manual_pause_probe
+        self._map_id = map_id
         self._dump_cooldown_sec = float(dump_cooldown_sec)
 
         self._stop_event = threading.Event()
         self._lie_active = False
+        self._manual_paused = False
         self._emergency_active = False
         self._last_dump_at = float("-inf")
         self._last_snapshot: WorldSnapshot | None = None
@@ -318,6 +324,13 @@ class BotRunner:
         """推进一帧闭环：采集 → 感知 → 裁决 → 执行 → 下发 → 喂狗 → 黑匣子。"""
         timestamp = time.monotonic() if now is None else float(now)
 
+        if self._manual_pause_active():
+            return self._step_manual_pause(timestamp)
+        if self._manual_paused:
+            self._manual_paused = False
+            self._clear_transient_state()
+            logger.warning("人工暂停结束：清理瞬态并重锚定位")
+
         snapshot = self._sleep_yield_snapshot(timestamp)
         if snapshot is None:
             frame = self._frame_source.read_frame()
@@ -330,10 +343,10 @@ class BotRunner:
         entered_lie = lie_detected and not self._lie_active
         if lie_detected != self._lie_active:
             self._lie_active = lie_detected
-            self._executor.reset()
-            self._arbiter.reset_transient()
-            self._locator.reanchor(self._locator.world_x, self._locator.world_y)
+            self._clear_transient_state()
             logger.warning("测谎/让权状态切换：%s，已清理瞬态并重锚定位", "进入" if lie_detected else "退出")
+            if entered_lie:
+                self._notify_lie_alert(intent.reason)
 
         cmd = self._executor.step(intent, snapshot, now=timestamp)
         self._backend.apply_command(cmd)
@@ -349,6 +362,73 @@ class BotRunner:
         self._emergency_active = emergency
 
         return snapshot, intent, cmd
+
+    def _manual_pause_active(self) -> bool:
+        probe = self._manual_pause_probe
+        return probe is not None and bool(probe())
+
+    def _step_manual_pause(
+        self, now: float
+    ) -> tuple[WorldSnapshot, ActionIntent, InputCommand]:
+        """人工接管：不读帧不做视觉，直接让权全释放并持续喂狗。"""
+        if not self._manual_paused:
+            self._manual_paused = True
+            self._clear_transient_state()
+            logger.warning("人工暂停接管：停手让权")
+
+        snapshot = self._last_snapshot
+        if snapshot is None:
+            snapshot = self._placeholder_snapshot(now)
+        else:
+            snapshot = replace(snapshot, captured_at=float(now), frame_stale=False)
+        self._last_snapshot = snapshot
+
+        intent = ActionIntent(
+            P3_YIELD, "yield", None, None, None, True, False, (), "人工暂停接管：停止输出"
+        )
+        cmd = InputCommand(frozenset(), (), True, float(now))
+        self._backend.apply_command(cmd)
+        self._watchdog.feed_main_loop()
+
+        if self._blackbox is not None:
+            self._blackbox.record(snapshot, intent, cmd)
+        return snapshot, intent, cmd
+
+    def _placeholder_snapshot(self, now: float) -> WorldSnapshot:
+        locator = self._locator
+        return WorldSnapshot(
+            frame_seq=0,
+            captured_at=float(now),
+            map_id=self._map_id,
+            world_x=float(locator.world_x),
+            world_y=float(locator.world_y),
+            vx=float(locator.vx),
+            vy=float(locator.vy),
+            loc_source="manual_pause",
+            is_blind=bool(locator.is_blind),
+            blind_duration=float(locator.blind_duration),
+            hp_ratio=1.0,
+            mp_ratio=1.0,
+            targets=(),
+            player_box=None,
+            lie_detect_triggered=False,
+            frame_stale=False,
+        )
+
+    def _clear_transient_state(self) -> None:
+        """清空执行/裁决瞬态并重锚定位，防止旧坐标余量继续冲刺。"""
+        self._executor.reset()
+        self._arbiter.reset_transient()
+        self._locator.reanchor(self._locator.world_x, self._locator.world_y)
+
+    def _notify_lie_alert(self, reason: str) -> None:
+        alert = self._lie_alert
+        if alert is None:
+            return
+        try:
+            alert(f"检测到测谎/让权：{reason}")
+        except Exception:  # 提醒属外部边界，失败只上报不得打断主循环
+            logger.exception("测谎桌面提醒回调异常")
 
     def _sleep_yield_snapshot(self, now: float) -> WorldSnapshot | None:
         """测谎接管期内省算力：跳过读帧与重型视觉，复用上一帧快照推进让权。
