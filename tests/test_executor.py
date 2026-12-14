@@ -1,0 +1,270 @@
+"""executor：非阻塞执行层验证——急停清态、惯性刹车、瞬移隔离、长按换气、边动作与旁路脉冲。"""
+
+from __future__ import annotations
+
+import random
+
+from config.bot_config import BotConfig
+from config.skill_profile import (
+    AttackKind,
+    AttackSkillSpec,
+    DashKind,
+    DashSkillSpec,
+    JobSkillProfile,
+    PetFeedSpec,
+)
+from core.contracts import ActionIntent, WorldSnapshot
+from executor.executor import Executor
+
+MAP_ID = "henesys"
+
+
+def _skills() -> JobSkillProfile:
+    return JobSkillProfile(
+        attacks=(
+            AttackSkillSpec(
+                skill_id="a_hold",
+                key="a",
+                kind=AttackKind.FRONT_AOE,
+                range_front=140.0,
+                range_back=0.0,
+                range_up=60.0,
+                range_down=60.0,
+                damage_weight=1.2,
+                cooldown_sec=0.9,
+                cast_lock_sec=0.2,
+                can_hold=True,
+            ),
+            AttackSkillSpec(
+                skill_id="a_pulse",
+                key="s",
+                kind=AttackKind.FRONT_SINGLE,
+                range_front=160.0,
+                range_back=0.0,
+                range_up=60.0,
+                range_down=60.0,
+                damage_weight=2.4,
+                cooldown_sec=0.6,
+                cast_lock_sec=0.0,
+                can_hold=False,
+            ),
+        ),
+        dashes=(
+            DashSkillSpec(
+                skill_id="d_target",
+                key="w",
+                kind=DashKind.TARGET_BLINK,
+                dash_distance=40.0,
+                min_trigger_dist=20.0,
+                max_trigger_dist=90.0,
+                damage_weight=1.5,
+                cooldown_sec=6.0,
+            ),
+        ),
+        pet_feed=PetFeedSpec(key="f1", interval_sec=10.0, jitter_sec=0.0),
+    )
+
+
+def _executor(rng: random.Random | None = None) -> Executor:
+    skills = _skills()
+    return Executor(
+        skills,
+        BotConfig.standard(MAP_ID, skills),
+        rng=rng if rng is not None else random.Random(7),
+    )
+
+
+def _snapshot(world: tuple[float, float] = (100.0, 0.0), vx: float = 0.0, vy: float = 0.0):
+    return WorldSnapshot(
+        frame_seq=0,
+        captured_at=0.0,
+        map_id=MAP_ID,
+        world_x=world[0],
+        world_y=world[1],
+        vx=vx,
+        vy=vy,
+        loc_source="test",
+        is_blind=False,
+        blind_duration=0.0,
+        hp_ratio=1.0,
+        mp_ratio=1.0,
+        targets=(),
+        player_box=None,
+        lie_detect_triggered=False,
+        frame_stale=False,
+    )
+
+
+def _intent(
+    intent_type: str = "navigate",
+    target_x: float | None = None,
+    target_y: float | None = None,
+    target_id: str | None = None,
+    side: tuple[str, ...] = (),
+    debug: dict | None = None,
+    force: bool = False,
+) -> ActionIntent:
+    return ActionIntent(
+        priority=4,
+        intent_type=intent_type,
+        target_x=target_x,
+        target_y=target_y,
+        target_id=target_id,
+        allow_preempt=True,
+        force_preempt=force,
+        side_actions=side,
+        reason="",
+        debug_meta={} if debug is None else debug,
+    )
+
+
+# ---------------- 急停与让权 ----------------
+
+def test_emergency_stop_releases_all_and_clears_state():
+    executor = _executor()
+    moving = executor.step(_intent(target_x=300.0), _snapshot(), now=0.0)
+    assert moving.desired_holds == frozenset({"right"})
+
+    executor.step(_intent("dash", target_id="d_target", debug={"facing": 1}), _snapshot(), now=0.1)
+    stopped = executor.step(_intent("emergency_stop"), _snapshot(), now=0.2)
+
+    assert stopped.release_all is True
+    assert stopped.desired_holds == frozenset()
+    assert stopped.pulses == ()
+
+    resumed = executor.step(_intent(target_x=300.0), _snapshot(), now=0.21)
+    assert resumed.desired_holds == frozenset({"right"})
+
+
+def test_yield_and_force_preempt_also_release_all():
+    executor = _executor()
+
+    yielded = executor.step(_intent("yield"), _snapshot(), now=0.0)
+    forced = executor.step(_intent(target_x=300.0, force=True), _snapshot(), now=0.1)
+
+    assert yielded.release_all is True
+    assert forced.release_all is True
+
+
+# ---------------- 惯性刹车 ----------------
+
+def test_high_speed_brakes_earlier_than_standstill():
+    executor = _executor()
+    target = _intent(target_x=130.0)  # 前方 30
+
+    still = executor.step(target, _snapshot(vx=0.0), now=0.0)
+    fast = executor.step(target, _snapshot(vx=200.0), now=0.0)
+
+    assert still.desired_holds == frozenset({"right"})
+    assert fast.desired_holds == frozenset()
+
+
+def test_left_right_are_never_held_together():
+    executor = _executor()
+    targets = [300.0, 20.0, 260.0, 40.0, 320.0, 30.0]
+
+    for index, target_x in enumerate(targets):
+        command = executor.step(_intent(target_x=target_x), _snapshot(), now=index * 0.1)
+        assert not ("left" in command.desired_holds and "right" in command.desired_holds)
+
+
+# ---------------- 瞬移隔离屏障 ----------------
+
+def test_dash_isolates_stale_frame_reverse_steering():
+    executor = _executor()
+
+    dash = executor.step(_intent("dash", target_id="d_target", debug={"facing": 1}), _snapshot(), now=0.0)
+    assert any(key == "w" for key, _ms in dash.pulses)
+
+    stale = executor.step(_intent(target_x=-50.0), _snapshot(world=(100.0, 0.0)), now=0.1)
+    assert stale.desired_holds == frozenset()
+
+    resumed = executor.step(_intent(target_x=-50.0), _snapshot(world=(100.0, 0.0)), now=0.5)
+    assert resumed.desired_holds == frozenset({"left"})
+
+
+# ---------------- 长按攻击与换气 ----------------
+
+def test_hold_attack_enters_holds_then_breathes():
+    executor = _executor()
+    attack = _intent("attack", target_id="a_hold", debug={"facing": 1, "can_hold": True, "cast_lock_sec": 0.2})
+
+    frames = []
+    for step in range(61):
+        command = executor.step(attack, _snapshot(), now=step * 0.1)
+        frames.append(command)
+
+    assert frames[0].desired_holds == frozenset({"a"})
+    assert sum(1 for frame in frames if "a" in frame.desired_holds) > 30
+    assert any(frame.desired_holds == frozenset() and not frame.release_all for frame in frames)
+
+
+def test_non_hold_attack_emits_single_pulse():
+    executor = _executor()
+    command = executor.step(
+        _intent("attack", target_id="a_pulse", debug={"facing": 1, "can_hold": False}),
+        _snapshot(),
+        now=0.0,
+    )
+
+    assert command.desired_holds == frozenset()
+    assert any(key == "s" for key, _ms in command.pulses)
+
+
+# ---------------- 非阻塞边动作 ----------------
+
+def test_drop_down_runs_down_then_jump_then_release():
+    executor = _executor()
+    intent = _intent(target_x=150.0, debug={"edge_action": "drop_down"})
+
+    pressing = executor.step(intent, _snapshot(), now=0.0)
+    jumping = executor.step(intent, _snapshot(), now=0.15)
+    released = executor.step(intent, _snapshot(), now=0.30)
+
+    assert pressing.desired_holds == frozenset({"down"})
+    assert not any(key == "jump" for key, _ms in pressing.pulses)
+    assert jumping.desired_holds == frozenset({"down"})
+    assert any(key == "jump" for key, _ms in jumping.pulses)
+    assert released.desired_holds == frozenset()
+
+
+def test_climb_up_retries_sideways_when_y_does_not_rise():
+    executor = _executor()
+    intent = _intent(target_x=100.0, debug={"edge_action": "climb_up"})
+
+    arrived = executor.step(intent, _snapshot(), now=0.0)
+    after_guard = executor.step(intent, _snapshot(), now=0.2)
+    stalled = executor.step(intent, _snapshot(), now=1.1)
+    stalled_again = executor.step(intent, _snapshot(), now=2.0)
+
+    assert arrived.desired_holds == frozenset()
+    assert after_guard.desired_holds == frozenset({"up"})
+    assert stalled.desired_holds == frozenset({"up"})
+    assert any(key in ("left", "right") for key, _ms in stalled.pulses)
+    assert any(key in ("left", "right") for key, _ms in stalled_again.pulses)
+
+
+# ---------------- 旁路脉冲 ----------------
+
+def test_side_actions_emit_pulses_without_breaking_movement():
+    executor = _executor()
+    command = executor.step(
+        _intent(target_x=300.0, side=("pet_feed", "1")), _snapshot(), now=0.0
+    )
+
+    assert command.desired_holds == frozenset({"right"})
+    keys = [key for key, _ms in command.pulses]
+    assert keys == ["f1", "1"]
+    for _key, duration_ms in command.pulses:
+        assert 45 <= duration_ms <= 85
+    assert command.release_all is False
+
+
+def test_unknown_skill_id_produces_no_attack_output():
+    executor = _executor()
+    command = executor.step(
+        _intent("attack", target_id="not_exist", debug={"facing": 1}), _snapshot(), now=0.0
+    )
+
+    assert command.desired_holds == frozenset()
+    assert command.pulses == ()
