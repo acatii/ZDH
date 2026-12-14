@@ -1,4 +1,7 @@
-"""空间层验证：标定拟合与校验、拓扑寻路与绕路、路径锁存、离线寻路沙盒。"""
+"""空间层验证：标定拟合与校验、拓扑寻路与绕路、路径锁存、离线寻路沙盒。
+
+另外覆盖地图经验记忆（热度/安全点/刷新就绪度）与职业技能纯几何判定。
+"""
 
 from __future__ import annotations
 
@@ -7,9 +10,22 @@ import json
 
 import pytest
 
-from sandbox import run_navigation_sandbox
+from config.skill_profile import (
+    AttackKind,
+    AttackSkillSpec,
+    BuffKind,
+    BuffSkillSpec,
+    ComboKind,
+    ComboRuleSpec,
+    DashKind,
+    DashSkillSpec,
+    JobSkillProfile,
+    PetFeedSpec,
+)
+from sandbox import run_memory_navigation_sandbox, run_navigation_sandbox
 from spatial.calibration import CalibrationProfile, MinimapCalibrator
-from spatial.topology import MapTopology, PathLatch
+from spatial.memory import MapExperienceMemory, ZoneKey
+from spatial.topology import MapTopology, PathLatch, PlatformNode
 
 TOPO_DATA = {
     "map_id": "henesys",
@@ -299,6 +315,442 @@ def test_sandbox_reroutes_when_midway_edge_blocked():
     assert result.used_edges == ["e_bridge", "e_up_right"]
     assert "e_direct" not in result.used_edges
     assert result.replans >= 2
+    world_x, world_y = result.position
+    assert 240.0 <= world_x <= 400.0
+    assert abs(world_y + 50.0) <= 12.0
+
+
+# ---------------- 地图经验记忆 ----------------
+
+def test_memory_separates_hotspot_and_safe_rest():
+    memory = MapExperienceMemory(bin_width=100.0)
+    topology = _topology()
+
+    # 热点格子：连续 4 轮看到怪（角色站在有怪格子里 → 不加安全分）
+    for cycle in range(4):
+        memory.observe("p_bottom", 50.0, [55.0, 65.0], now=cycle * 10.0)
+    # 安全格子：路过 6 次都不见怪
+    for visit in range(6):
+        memory.observe("p_right", 520.0, [], now=100.0 + visit)
+
+    hotspots = memory.score_hotspots(140.0)
+
+    assert hotspots, "应记录到刷怪热点"
+    assert hotspots[0][0] == ZoneKey("p_bottom", 0)
+    assert hotspots[0][1] > 0
+    assert all(zone.node_id != "p_right" for zone, _score in hotspots)
+
+    spot = memory.pick_safe_rest_spot(380.0, -50.0, topology, min_safe_score=3.0)
+
+    assert spot is not None
+    assert spot[0] == "p_right"
+    assert 440.0 <= spot[1] <= 600.0
+    assert spot[2] == pytest.approx(0.0)
+
+
+def test_memory_estimates_respawn_readiness_and_score_grows():
+    memory = MapExperienceMemory()
+    zone = ZoneKey("p_bottom", 0)
+
+    memory.observe("p_bottom", 50.0, [55.0], now=0.0)
+    memory.observe("p_bottom", 50.0, [], now=5.0)  # 清光，开始计时
+    memory.observe("p_bottom", 50.0, [55.0], now=15.0)  # 再刷 → 周期 10s
+
+    assert memory.respawn_readiness(zone, 15.0) == pytest.approx(0.0)
+    assert memory.respawn_readiness(zone, 20.0) == pytest.approx(0.5)
+    assert memory.respawn_readiness(zone, 40.0) == pytest.approx(1.0)
+
+    assert memory.score_hotspots(15.0) == []  # 刚刷完，就绪度为 0
+    later = memory.score_hotspots(25.0)
+    assert later[0][0] == zone
+    assert later[0][1] > 0
+
+
+def test_memory_penalize_rejects_unsafe_rest_spot():
+    memory = MapExperienceMemory()
+    topology = _topology()
+    for visit in range(4):
+        memory.observe("p_bottom", 50.0, [], now=float(visit))
+
+    spot = memory.pick_safe_rest_spot(50.0, 0.0, topology, min_safe_score=3.0)
+    assert spot is not None
+    assert spot[0] == "p_bottom"
+
+    memory.penalize_safe_spot("p_bottom", 50.0)  # 4 - 2 = 2 < 3
+
+    assert memory.pick_safe_rest_spot(50.0, 0.0, topology, min_safe_score=3.0) is None
+
+
+def test_memory_rejects_unknown_node_in_rest_spot():
+    memory = MapExperienceMemory()
+    for visit in range(4):
+        memory.observe("ghost_platform", 50.0, [], now=float(visit))
+
+    assert memory.pick_safe_rest_spot(50.0, 0.0, _topology(), min_safe_score=3.0) is None
+
+
+# ---------------- 职业技能档案 ----------------
+
+def _job_profile() -> JobSkillProfile:
+    return JobSkillProfile(
+        attacks=(
+            AttackSkillSpec(
+                skill_id="a_centered",
+                key="a",
+                kind=AttackKind.CENTERED_AOE,
+                range_front=110.0,
+                range_back=110.0,
+                range_up=60.0,
+                range_down=60.0,
+                damage_weight=1.0,
+                cooldown_sec=0.9,
+                cast_lock_sec=0.2,
+            ),
+            AttackSkillSpec(
+                skill_id="a_front_aoe",
+                key="s",
+                kind=AttackKind.FRONT_AOE,
+                range_front=140.0,
+                range_back=0.0,
+                range_up=60.0,
+                range_down=60.0,
+                damage_weight=1.2,
+                cooldown_sec=1.4,
+                cast_lock_sec=0.3,
+            ),
+            AttackSkillSpec(
+                skill_id="a_front_single",
+                key="d",
+                kind=AttackKind.FRONT_SINGLE,
+                range_front=160.0,
+                range_back=0.0,
+                range_up=80.0,
+                range_down=80.0,
+                damage_weight=2.4,
+                cooldown_sec=0.6,
+                cast_lock_sec=0.25,
+            ),
+        ),
+        dashes=(
+            DashSkillSpec(
+                skill_id="d_free",
+                key="q",
+                kind=DashKind.FREE_BLINK,
+                dash_distance=90.0,
+                min_trigger_dist=0.0,
+                max_trigger_dist=0.0,
+                damage_weight=0.0,
+                cooldown_sec=3.0,
+            ),
+            DashSkillSpec(
+                skill_id="d_target",
+                key="w",
+                kind=DashKind.TARGET_BLINK,
+                dash_distance=80.0,
+                min_trigger_dist=30.0,
+                max_trigger_dist=120.0,
+                damage_weight=1.5,
+                cooldown_sec=6.0,
+            ),
+            DashSkillSpec(
+                skill_id="d_push",
+                key="e",
+                kind=DashKind.PUSH_RUSH,
+                dash_distance=70.0,
+                min_trigger_dist=20.0,
+                max_trigger_dist=100.0,
+                damage_weight=1.8,
+                cooldown_sec=8.0,
+            ),
+        ),
+        buffs=(
+            BuffSkillSpec(
+                skill_id="b_sustain",
+                key="1",
+                kind=BuffKind.SUSTAIN,
+                duration_sec=60.0,
+                cooldown_sec=1.0,
+                renew_before_sec=3.0,
+                cast_lock_sec=0.0,
+                can_cast_moving=True,
+            ),
+            BuffSkillSpec(
+                skill_id="b_burst",
+                key="2",
+                kind=BuffKind.BURST,
+                duration_sec=15.0,
+                cooldown_sec=30.0,
+                renew_before_sec=5.0,
+            ),
+        ),
+        combos=(
+            ComboRuleSpec(
+                rule_id="c_seq",
+                kind=ComboKind.SEQUENCE,
+                trigger_skill_id="a_front_aoe",
+                followup_skill_id="a_front_single",
+                window_sec=1.2,
+            ),
+            ComboRuleSpec(
+                rule_id="c_stack",
+                kind=ComboKind.STACK_UNLOCK,
+                trigger_skill_id="a_front_single",
+                followup_skill_id="a_centered",
+                required_stacks=3,
+                window_sec=8.0,
+            ),
+        ),
+        pet_feed=PetFeedSpec(key="f1", interval_sec=600.0, jitter_sec=30.0),
+    )
+
+
+def _platform() -> PlatformNode:
+    return PlatformNode(node_id="p_bottom", x_min=0.0, x_max=200.0, y=0.0)
+
+
+def test_centered_aoe_hits_both_sides_front_aoe_only_front():
+    profile = _job_profile()
+    centered = profile.attack("a_centered")
+    front = profile.attack("a_front_aoe")
+    assert centered is not None and front is not None
+
+    # 前 50、后 50 各一只；第三只纵向超出射程
+    monsters = [(150.0, 0.0), (50.0, 0.0), (150.0, 300.0)]
+
+    assert profile.count_hits(centered, 100.0, 0.0, 1, monsters) == 2
+    assert profile.count_hits(front, 100.0, 0.0, 1, monsters) == 1
+    assert profile.count_hits(centered, 100.0, 0.0, -1, monsters) == 2
+    assert profile.count_hits(front, 100.0, 0.0, -1, monsters) == 1
+    assert profile.count_hits(front, 100.0, 0.0, 1, []) == 0
+
+
+def test_front_skill_rejects_back_range():
+    with pytest.raises(ValueError):
+        AttackSkillSpec(
+            skill_id="bad",
+            key="x",
+            kind=AttackKind.FRONT_AOE,
+            range_front=100.0,
+            range_back=10.0,
+            range_up=50.0,
+            range_down=50.0,
+            damage_weight=1.0,
+            cooldown_sec=1.0,
+            cast_lock_sec=0.1,
+        )
+
+
+def test_dash_blocked_near_cliff_edge():
+    profile = _job_profile()
+    platform = _platform()
+    free = profile.dash("d_free")
+    assert free is not None
+
+    assert profile.is_dash_safe(free, 80.0, 1, platform) is True
+    assert profile.is_dash_safe(free, 150.0, 1, platform) is False  # 150 + 90 越界
+    assert profile.is_dash_safe(free, 50.0, -1, platform) is False  # 50 - 90 越界
+    assert profile.can_trigger_dash(free, 150.0, 0.0, 1, platform, ()) is False
+
+
+def test_target_and_push_dash_require_monster():
+    profile = _job_profile()
+    platform = _platform()
+    target = profile.dash("d_target")
+    push = profile.dash("d_push")
+    assert target is not None and push is not None
+
+    assert profile.can_trigger_dash(target, 80.0, 0.0, 1, platform, []) is False
+    assert profile.can_trigger_dash(push, 80.0, 0.0, 1, platform, []) is False
+
+    assert profile.can_trigger_dash(target, 80.0, 0.0, 1, platform, [(140.0, 0.0)]) is True
+    assert profile.can_trigger_dash(push, 80.0, 0.0, 1, platform, [(40.0, 0.0)]) is False
+    assert profile.can_trigger_dash(push, 80.0, 0.0, 1, platform, [(120.0, 0.0)]) is True
+
+
+def test_free_blink_rejects_damage_weight():
+    with pytest.raises(ValueError):
+        DashSkillSpec(
+            skill_id="bad",
+            key="x",
+            kind=DashKind.FREE_BLINK,
+            dash_distance=50.0,
+            min_trigger_dist=0.0,
+            max_trigger_dist=0.0,
+            damage_weight=1.0,
+            cooldown_sec=1.0,
+        )
+
+
+def test_sustain_buff_requires_short_cooldown():
+    sustain = BuffSkillSpec(
+        skill_id="b_ok",
+        key="1",
+        kind=BuffKind.SUSTAIN,
+        duration_sec=60.0,
+        cooldown_sec=1.0,
+    )
+    assert sustain.duration_sec == 60.0
+    assert sustain.renew_before_sec == 5.0
+    assert sustain.can_cast_moving is False
+
+    with pytest.raises(ValueError):
+        BuffSkillSpec(
+            skill_id="b_bad",
+            key="1",
+            kind=BuffKind.SUSTAIN,
+            duration_sec=10.0,
+            cooldown_sec=10.0,
+        )
+
+
+def test_burst_buff_requires_cooldown_not_shorter_than_duration():
+    burst = BuffSkillSpec(
+        skill_id="b_burst",
+        key="2",
+        kind=BuffKind.BURST,
+        duration_sec=15.0,
+        cooldown_sec=15.0,
+    )
+    assert burst.cooldown_sec >= burst.duration_sec
+
+    with pytest.raises(ValueError):
+        BuffSkillSpec(
+            skill_id="b_bad",
+            key="2",
+            kind=BuffKind.BURST,
+            duration_sec=15.0,
+            cooldown_sec=14.9,
+        )
+
+
+def test_buff_spec_rejects_non_positive_duration():
+    with pytest.raises(ValueError):
+        BuffSkillSpec(
+            skill_id="b_bad",
+            key="1",
+            kind=BuffKind.SUSTAIN,
+            duration_sec=0.0,
+            cooldown_sec=0.0,
+        )
+
+
+def test_pet_feed_spec_validates_interval_and_jitter():
+    feed = PetFeedSpec(key="f1", interval_sec=600.0)
+    assert feed.jitter_sec == 30.0
+    assert feed.enabled is True
+
+    with pytest.raises(ValueError):
+        PetFeedSpec(key="f1", interval_sec=0.0)
+    with pytest.raises(ValueError):
+        PetFeedSpec(key="f1", interval_sec=600.0, jitter_sec=-1.0)
+
+
+def test_sequence_combo_requires_single_stack():
+    with pytest.raises(ValueError):
+        ComboRuleSpec(
+            rule_id="c_bad",
+            kind=ComboKind.SEQUENCE,
+            trigger_skill_id="a_front_aoe",
+            followup_skill_id="a_front_single",
+            required_stacks=2,
+            window_sec=1.0,
+        )
+
+
+def test_job_profile_rejects_combo_with_unknown_skill():
+    attack = AttackSkillSpec(
+        skill_id="a_only",
+        key="a",
+        kind=AttackKind.FRONT_SINGLE,
+        range_front=100.0,
+        range_back=0.0,
+        range_up=50.0,
+        range_down=50.0,
+        damage_weight=2.0,
+        cooldown_sec=1.0,
+        cast_lock_sec=0.1,
+    )
+    broken = ComboRuleSpec(
+        rule_id="c_bad",
+        kind=ComboKind.SEQUENCE,
+        trigger_skill_id="a_only",
+        followup_skill_id="ghost_skill",
+    )
+
+    with pytest.raises(ValueError):
+        JobSkillProfile(attacks=(attack,), combos=(broken,))
+
+
+def test_job_profile_rejects_duplicate_rule_id():
+    profile_attacks = _job_profile().attacks
+    rule = ComboRuleSpec(
+        rule_id="c_dup",
+        kind=ComboKind.SEQUENCE,
+        trigger_skill_id="a_front_aoe",
+        followup_skill_id="a_front_single",
+    )
+
+    with pytest.raises(ValueError):
+        JobSkillProfile(
+            attacks=profile_attacks,
+            combos=(rule, rule),
+            pet_feed=PetFeedSpec(key="f1", interval_sec=600.0),
+        )
+
+
+def test_get_skill_by_id_covers_attacks_dashes_and_buffs():
+    profile = _job_profile()
+
+    assert isinstance(profile.get_skill_by_id("a_centered"), AttackSkillSpec)
+    assert isinstance(profile.get_skill_by_id("d_free"), DashSkillSpec)
+    assert isinstance(profile.get_skill_by_id("b_sustain"), BuffSkillSpec)
+    assert profile.get_skill_by_id("not_exist") is None
+
+    assert profile.combo("c_stack").required_stacks == 3
+    assert profile.combo("c_stack").window_sec == 8.0
+    assert profile.pet_feed is not None
+    assert profile.pet_feed.interval_sec == 600.0
+
+
+def test_job_profile_rejects_duplicate_skill_id():
+    attack = AttackSkillSpec(
+        skill_id="dup",
+        key="a",
+        kind=AttackKind.FRONT_SINGLE,
+        range_front=100.0,
+        range_back=0.0,
+        range_up=50.0,
+        range_down=50.0,
+        damage_weight=2.0,
+        cooldown_sec=1.0,
+        cast_lock_sec=0.1,
+    )
+    with pytest.raises(ValueError):
+        JobSkillProfile(attacks=(attack, attack))
+
+
+# ---------------- 经验记忆 + 寻路沙盒 ----------------
+
+def test_sandbox_memory_picks_rest_spot_and_reroutes():
+    result = run_memory_navigation_sandbox(
+        _topology(),
+        start=(20.0, 0.0),
+        goal=(300.0, -50.0),
+        block_edge_at_step=5,
+        edge_to_block="e_direct",
+    )
+
+    assert result.success is True, result.reason
+    assert result.used_edges == ["e_bridge", "e_up_right"]
+    assert result.rest_spot is not None
+    assert result.rest_spot[0] == "p_right"
+    assert 440.0 <= result.rest_spot[1] <= 600.0
+
+    assert result.hotspots, "应至少记录一个刷怪热点"
+    assert result.hotspots[0][0] == "p_bottom"
+    assert result.hotspots[0][1] == 0
+    assert result.hotspots[0][2] > 0
+
     world_x, world_y = result.position
     assert 240.0 <= world_x <= 400.0
     assert abs(world_y + 50.0) <= 12.0
