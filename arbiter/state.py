@@ -21,6 +21,7 @@ class FatigueMode(Enum):
 POTION_CHECK_DELAY_SEC = 0.5
 HP_EPSILON = 1e-6
 STUCK_MOVE_EPSILON = 1.0
+IDLE_PAUSE_COOLDOWN_SEC = 12.0
 
 
 class ArbiterState:
@@ -49,6 +50,13 @@ class ArbiterState:
         self._last_pet_feed: float | None = None
         self._stuck_since: float | None = None
         self._last_position: tuple[float, float] | None = None
+        self._whiff_since: float | None = None
+        self._whiff_signature: tuple[int, float, float] | None = None
+        self._whiff_block_node: str | None = None
+        self._whiff_block_until = 0.0
+        self._idle_pause_until = 0.0
+        self._idle_pause_cooldown_until = 0.0
+        self._last_sweep_at: float | None = None
 
     # ---------------- 精力 ----------------
 
@@ -227,3 +235,68 @@ class ArbiterState:
 
     def reset_stuck(self) -> None:
         self._stuck_since = None
+
+    # ---------------- 空挥（打不动）判定 ----------------
+
+    def update_whiff(
+        self,
+        now: float,
+        monsters: list[tuple[float, float]] | tuple[tuple[float, float], ...],
+        px: float,
+        py: float,
+    ) -> float:
+        """攻击中目标数量与最近目标坐标长时间不变时，返回空挥持续时长。"""
+        if self._last_activity != "attack" or not monsters:
+            self._whiff_since = None
+            self._whiff_signature = None
+            return 0.0
+        nearest = min(monsters, key=lambda m: abs(m[0] - px) + abs(m[1] - py))
+        signature = (len(monsters), round(nearest[0], 1), round(nearest[1], 1))
+        if signature != self._whiff_signature:
+            self._whiff_signature = signature
+            self._whiff_since = now
+            return 0.0
+        if self._whiff_since is None:
+            self._whiff_since = now
+            return 0.0
+        return now - self._whiff_since
+
+    def reset_whiff(self) -> None:
+        self._whiff_since = None
+        self._whiff_signature = None
+
+    def block_whiff_area(self, node_id: str | None, now: float, ttl_sec: float) -> None:
+        self._whiff_block_node = node_id
+        self._whiff_block_until = now + max(0.0, ttl_sec)
+
+    def is_whiff_blocked(self, node_id: str, now: float) -> bool:
+        if now >= self._whiff_block_until:
+            return False
+        return self._whiff_block_node == node_id
+
+    # ---------------- 拟人走神停顿 ----------------
+
+    def idle_pause_active(self, now: float) -> bool:
+        if now < self._idle_pause_until:
+            return True
+        if self._idle_pause_until > 0.0:
+            self._idle_pause_cooldown_until = self._idle_pause_until + IDLE_PAUSE_COOLDOWN_SEC
+            self._idle_pause_until = 0.0
+        return False
+
+    def idle_pause_allowed(self, now: float) -> bool:
+        return now >= self._idle_pause_cooldown_until
+
+    def start_idle_pause(self, now: float, duration_sec: float) -> None:
+        self._idle_pause_until = now + max(0.0, duration_sec)
+
+    # ---------------- 定时溜达清地板 ----------------
+
+    def patrol_sweep_due(self, now: float, interval_sec: float) -> bool:
+        if self._last_sweep_at is None:
+            self._last_sweep_at = now
+            return False
+        return (now - self._last_sweep_at) >= interval_sec
+
+    def mark_sweep(self, now: float) -> None:
+        self._last_sweep_at = now

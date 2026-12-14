@@ -10,6 +10,7 @@ P4 战斗/选技/连招/位移/寻路/顺路清怪 → P5 低优先级休息/溜
 from __future__ import annotations
 
 import logging
+import random
 import time
 from dataclasses import dataclass, replace
 
@@ -40,6 +41,11 @@ REST_CLEAR_RADIUS = 120.0
 SETTLE_SPEED = 12.0
 SAFE_BUFF_RADIUS = 120.0
 STICKY_BAND = 8.0
+SAME_FLOOR_TOLERANCE = 40.0
+WHIFF_MIN_SEC = 4.0
+WHIFF_BLOCK_TTL_SEC = 15.0
+SWEEP_INTERVAL_SEC = 60.0
+DEFAULT_RNG_SEED = 20240101
 MONSTER_LABELS = frozenset({"monster", "mob", "target", "enemy"})
 OTHER_PLAYER_LABELS = frozenset({"other_player", "player_other", "other"})
 
@@ -62,11 +68,18 @@ class ArbiterContext:
 class Arbiter:
     """P0~P5 主裁决器。"""
 
-    def __init__(self, initial_energy: float = 1.0, latch: PathLatch | None = None) -> None:
+    def __init__(
+        self,
+        initial_energy: float = 1.0,
+        latch: PathLatch | None = None,
+        rng: random.Random | None = None,
+    ) -> None:
         self._state = ArbiterState(initial_energy)
         self._latch = latch if latch is not None else PathLatch()
         self._context: ArbiterContext | None = None
         self._last_planned_edge: str | None = None
+        # 默认固定种子保证可复现；主循环可注入 random.Random() 获得真随机
+        self._rng = rng if rng is not None else random.Random(DEFAULT_RNG_SEED)
 
     # ---------------- 对外 ----------------
 
@@ -109,6 +122,15 @@ class Arbiter:
         monsters = self._monsters_world(snapshot, ctx)
         others = self._other_players_world(snapshot, ctx)
         node = ctx.topology.locate_node(snapshot.world_x, snapshot.world_y)
+
+        # 在线记忆闭环：把本平台的同层怪物喂给经验记忆，热度/安全分随运行持续更新
+        if ctx.memory is not None and node is not None:
+            same_floor_xs = [
+                monster_x
+                for monster_x, monster_y in monsters
+                if abs(monster_y - node.y) <= SAME_FLOOR_TOLERANCE
+            ]
+            ctx.memory.observe(node.node_id, snapshot.world_x, same_floor_xs, timestamp)
 
         state.advance_energy(timestamp, cfg.fatigue)
         self._update_fatigue_mode(snapshot, monsters, cfg, timestamp, ctx)
@@ -255,6 +277,36 @@ class Arbiter:
         if resting:
             return None  # 休息交给 P5（边路喂宠等由 P5 统一挂接）
 
+        pause_intent = self._maybe_idle_pause(cfg, now)
+        if pause_intent is not None:
+            return self._attach_side(pause_intent, side)
+
+        # 空挥/打不动：目标长时间不变 → 临时拉黑当前区域并换点
+        whiff_sec = state.update_whiff(now, monsters, snapshot.world_x, snapshot.world_y)
+        whiff_timeout = max(cfg.safety.stuck_timeout_sec, WHIFF_MIN_SEC)
+        if whiff_sec >= whiff_timeout:
+            state.reset_whiff()
+            state.block_whiff_area(
+                None if node is None else node.node_id, now, WHIFF_BLOCK_TTL_SEC
+            )
+            logger.warning("空挥 %.1fs 未造成变化，临时换点", whiff_sec)
+            reposition = self._reposition_goal(ctx, snapshot, node)
+            if reposition is not None:
+                return self._attach_side(
+                    ActionIntent(
+                        P4_COMBAT,
+                        "reposition",
+                        reposition[0],
+                        reposition[1],
+                        None if node is None else node.node_id,
+                        False,
+                        False,
+                        (),
+                        f"空挥 {whiff_sec:.1f}s 无进展，临时换点清怪",
+                    ),
+                    side,
+                )
+
         facing = self._choose_facing(monsters, snapshot, skills, cfg)
         skill = self._select_attack(skills, monsters, snapshot, facing, cfg, now)
         if skill is not None:
@@ -276,6 +328,12 @@ class Arbiter:
                     False,
                     (),
                     f"选定技能 {skill.skill_id}（命中 {hits} 只，朝向 {facing}）",
+                    debug_meta={
+                        "facing": facing,
+                        "skill_key": skill.key,
+                        "can_hold": skill.can_hold,
+                        "cast_lock_sec": skill.cast_lock_sec,
+                    },
                 ),
                 side,
             )
@@ -284,7 +342,7 @@ class Arbiter:
         if dash_intent is not None:
             return self._attach_side(dash_intent, side)
 
-        return self._navigate_intent(snapshot, ctx, node, others, now, side)
+        return self._navigate_intent(snapshot, ctx, node, others, monsters, now, side)
 
     def _buff_intent(
         self,
@@ -297,6 +355,9 @@ class Arbiter:
         state = self._state
         for buff in skills.buffs:
             if not state.skill_ready(buff.skill_id, now):
+                continue
+            # 需要站稳的 Buff：移动中不施法，等停下再开
+            if not buff.can_cast_moving and abs(snapshot.vx) > SETTLE_SPEED:
                 continue
             remaining = state.buff_remaining(buff.skill_id, now)
             if buff.kind is BuffKind.SUSTAIN:
@@ -412,6 +473,7 @@ class Arbiter:
                 False,
                 (),
                 f"位移技能 {dash.skill_id}（{dash.kind.value}）落点安全",
+                debug_meta={"facing": facing, "skill_key": dash.key},
             )
         return None
 
@@ -421,10 +483,11 @@ class Arbiter:
         ctx: ArbiterContext,
         node: PlatformNode | None,
         others: list[tuple[float, float]],
+        monsters: list[tuple[float, float]],
         now: float,
         side: list[str],
     ) -> ActionIntent | None:
-        goal = self._choose_goal(ctx, snapshot, node, others, now)
+        goal = self._choose_goal(ctx, snapshot, node, others, monsters, now)
         if goal is None:
             return None
         goal_node = ctx.topology.locate_node(goal[0], goal[1])
@@ -481,6 +544,7 @@ class Arbiter:
                 False,
                 (),
                 f"前往 {goal_node.node_id}：先到触发点 {edge.edge_id}",
+                debug_meta={"edge_action": edge.action, "edge_target_x": edge.target_x},
             ),
             side,
         )
@@ -491,9 +555,11 @@ class Arbiter:
         snapshot: WorldSnapshot,
         node: PlatformNode | None,
         others: list[tuple[float, float]],
+        monsters: list[tuple[float, float]],
         now: float,
     ) -> tuple[float, float] | None:
         cfg = ctx.config
+        state = self._state
 
         # 1) 避嫌：他人在场 → 优先换平台
         if node is not None and others:
@@ -506,12 +572,26 @@ class Arbiter:
                         return ((alt.x_min + alt.x_max) / 2.0, alt.y)
                     break
 
-        # 2) 经验热点（含跨层赶路成本）
+        # 2) 佛系巡逻：只在本平台溜达/吃本层热点，不主动跨层爬绳
+        if state.mode is FatigueMode.PATROL and node is not None:
+            if ctx.memory is not None:
+                for zone, _score in ctx.memory.score_hotspots(
+                    now, node.node_id, ctx.topology
+                ):
+                    if zone.node_id != node.node_id:
+                        continue
+                    center = (zone.bin_idx + 0.5) * ctx.memory.bin_width
+                    return (min(max(center, node.x_min), node.x_max), node.y)
+            return ((node.x_min + node.x_max) / 2.0, node.y)
+
+        # 3) 经验热点（含跨层赶路成本）；空挥拉黑的区域先跳过
         if ctx.memory is not None:
             hotspots = ctx.memory.score_hotspots(
                 now, None if node is None else node.node_id, ctx.topology
             )
             for zone, _score in hotspots:
+                if state.is_whiff_blocked(zone.node_id, now):
+                    continue
                 target = ctx.topology.node(zone.node_id)
                 if target is None:
                     continue
@@ -519,14 +599,68 @@ class Arbiter:
                 clamped = min(max(center, target.x_min), target.x_max)
                 return (clamped, target.y)
 
-        # 3) 外部指定目标
+        # 4) 外部指定目标
         if ctx.goal_x is not None and ctx.goal_y is not None:
             return (ctx.goal_x, ctx.goal_y)
 
-        # 4) 就地巡游 / 站位微调
+        # 5) 无怪且久未溜达：本平台顺路溜达点清地板捡漏
+        if node is not None and not monsters:
+            if state.patrol_sweep_due(now, SWEEP_INTERVAL_SEC):
+                state.mark_sweep(now)
+                margin = min(cfg.safety.edge_margin, (node.x_max - node.x_min) / 4.0)
+                sweep_x = self._rng.uniform(node.x_min + margin, node.x_max - margin)
+                logger.info("无怪溜达清地板：目标 x=%.1f", sweep_x)
+                return (sweep_x, node.y)
+
+        # 6) 就地巡游 / 站位微调
         if node is not None:
             return ((node.x_min + node.x_max) / 2.0, node.y)
         return None
+
+    def _maybe_idle_pause(self, cfg: BotConfig, now: float) -> ActionIntent | None:
+        """拟人走神停顿：无紧急打断时按概率短停，带冷却防连抽。"""
+        state = self._state
+        humanize = cfg.humanize
+        if state.idle_pause_active(now):
+            return ActionIntent(
+                P4_COMBAT, "hold", None, None, None, False, False, (), "拟人走神停顿中"
+            )
+        if not state.idle_pause_allowed(now):
+            return None
+        if self._rng.random() >= humanize.idle_pause_probability:
+            return None
+        low, high = humanize.idle_pause_duration
+        duration = self._rng.uniform(min(low, high), max(low, high))
+        state.start_idle_pause(now, duration)
+        logger.debug("拟人走神停顿 %.2fs", duration)
+        return ActionIntent(
+            P4_COMBAT,
+            "hold",
+            None,
+            None,
+            None,
+            False,
+            False,
+            (),
+            f"拟人走神停顿 {duration:.2f}s",
+        )
+
+    def _reposition_goal(
+        self,
+        ctx: ArbiterContext,
+        snapshot: WorldSnapshot,
+        node: PlatformNode | None,
+    ) -> tuple[float, float] | None:
+        """空挥换点：优先换平台，没有其他平台就走到本平台另一端。"""
+        if node is None:
+            return None
+        alt = self._nearest_other_node(ctx, node)
+        if alt is not None:
+            return ((alt.x_min + alt.x_max) / 2.0, alt.y)
+        margin = min(ctx.config.safety.edge_margin, (node.x_max - node.x_min) / 4.0)
+        center = (node.x_min + node.x_max) / 2.0
+        other_x = node.x_min + margin if snapshot.world_x >= center else node.x_max - margin
+        return (other_x, node.y)
 
     def _nearest_other_node(
         self, ctx: ArbiterContext, node: PlatformNode
@@ -606,8 +740,15 @@ class Arbiter:
         state = self._state
         fatigue = cfg.fatigue
         if state.mode is FatigueMode.RESTING:
+            started = state.rest_started_at if state.rest_started_at is not None else now
+            elapsed = max(0.0, now - started)
+            if elapsed < fatigue.min_rest_sec:
+                return  # 最短休息时长未到：继续休息（受击打断除外）
             if state.energy >= fatigue.recover_energy_threshold:
                 logger.info("精力恢复到 %.2f，结束休息", state.energy)
+                state.exit_rest()
+            elif elapsed >= fatigue.max_rest_sec:
+                logger.info("休息已达上限 %.1fs，先回到工作状态", elapsed)
                 state.exit_rest()
             return
         if state.energy <= fatigue.rest_energy_threshold:
@@ -658,7 +799,8 @@ class Arbiter:
                 elif state.add_combo_stack(rule.rule_id, now, rule.required_stacks):
                     state.set_combo_unlock(rule.rule_id, now, rule.window_sec)
                     logger.info("组合技 %s 层数已满，解锁 %s", rule.rule_id, rule.followup_skill_id)
-            if rule.followup_skill_id == cast_skill_id:
+            if rule.followup_skill_id == cast_skill_id and rule.kind is ComboKind.SEQUENCE:
+                # SEQUENCE 是一次性接招；STACK_UNLOCK 在窗口到期前允许连续释放 B
                 state.close_combo_windows(rule.rule_id)
 
     def _collect_side(self, ctx: ArbiterContext, now: float) -> list[str]:

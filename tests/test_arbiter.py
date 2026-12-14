@@ -522,3 +522,182 @@ def test_blocked_edge_is_forgotten_after_ttl():
     assert "e_walk" in arbiter.blocked_edges(0.0)
     assert "e_walk" in arbiter.blocked_edges(44.0)
     assert arbiter.blocked_edges(45.5) == frozenset()
+
+
+# ---------------- Step 5A 补全 ----------------
+
+def _steady_config(skills: JobSkillProfile, **overrides) -> BotConfig:
+    """精力不消耗的稳定配置：便于观察战斗/走神等单点行为。"""
+    base = {"fatigue.energy_drain_per_sec": 0.0}
+    base.update(overrides)
+    return BotConfig.advanced(MAP_ID, skills, overrides=base)
+
+
+def test_stack_unlock_can_release_followup_twice_in_window():
+    arbiter = Arbiter()
+    ctx = _context(_combo_skills())
+    snapshot = _snapshot(monsters=((50.0, 0.0),))
+
+    arbiter.decide(snapshot, now=0.0, context=ctx)
+    arbiter.decide(snapshot, now=0.7, context=ctx)
+    first_b = arbiter.decide(snapshot, now=0.8, context=ctx)
+    second_b = arbiter.decide(snapshot, now=1.8, context=ctx)
+
+    assert first_b.target_id == "a_centered"
+    assert second_b.target_id == "a_centered"
+
+
+def test_attack_debug_meta_contains_skill_fields():
+    arbiter = Arbiter()
+    snapshot = _snapshot(monsters=((50.0, 0.0), (-50.0, 0.0)))
+
+    intent = arbiter.decide(snapshot, now=0.0, context=_context(_basic_skills()))
+
+    assert intent.debug_meta["facing"] == 1
+    assert intent.debug_meta["skill_key"] == "a"
+    assert intent.debug_meta["can_hold"] is True
+    assert intent.debug_meta["cast_lock_sec"] == pytest.approx(0.2)
+
+
+def test_dash_debug_meta_contains_skill_key():
+    intent = Arbiter().decide(
+        _snapshot(monsters=((50.0, 0.0),), world=(100.0, 0.0)),
+        now=0.0,
+        context=_context(_dash_skills()),
+    )
+
+    assert intent.intent_type == "dash"
+    assert intent.debug_meta == {"facing": 1, "skill_key": "w"}
+
+
+def test_navigate_debug_meta_contains_edge_fields():
+    intent = Arbiter().decide(
+        _snapshot(others=((50.0, 0.0),)), now=0.0, context=_context(_basic_skills())
+    )
+
+    assert intent.debug_meta["edge_action"] == "walk"
+    assert intent.debug_meta["edge_target_x"] == pytest.approx(460.0)
+
+
+def test_decide_feeds_memory_observations_online():
+    memory = MapExperienceMemory()
+    ctx = _context(_basic_skills(), memory=memory)
+    arbiter = Arbiter()
+
+    for moment in (0.0, 1.0, 2.0):
+        arbiter.decide(_snapshot(world=(520.0, 0.0)), now=moment, context=ctx)
+    safe_spot = memory.pick_safe_rest_spot(520.0, 0.0, _topology())
+
+    assert safe_spot is not None
+    assert safe_spot[0] == "p_right"
+
+    Arbiter().decide(_snapshot(monsters=((50.0, 0.0),)), now=3.0, context=ctx)
+    hotspots = memory.score_hotspots(3.0)
+
+    assert any(zone.node_id == "p_left" for zone, _score in hotspots)
+
+
+def test_patrol_stays_on_current_platform_while_focused_crosses_floor():
+    memory = MapExperienceMemory()
+    memory.observe("p_right", 520.0, [520.0], now=0.0)
+    memory.observe("p_right", 520.0, [520.0], now=1.0)
+    ctx = _context(_basic_skills(), memory=memory)
+
+    focused = Arbiter(initial_energy=1.0).decide(_snapshot(), now=2.0, context=ctx)
+    patrol = Arbiter(initial_energy=0.5).decide(_snapshot(), now=2.0, context=ctx)
+
+    assert focused.target_id == "e_walk"  # 专注：跨层去热点
+    assert patrol.target_id == "p_left"  # 巡逻：只在本层
+    assert patrol.target_x == pytest.approx(100.0)
+
+
+def test_rest_respects_min_and_max_duration():
+    memory = _memory_with_safe_spot()
+    ctx = _context(_basic_skills(), memory=memory)
+    arbiter = Arbiter(initial_energy=0.1)
+
+    arbiter.decide(_snapshot(), now=0.0, context=ctx)
+    still_resting = arbiter.decide(_snapshot(), now=0.5, context=ctx)
+
+    assert arbiter.state.mode is FatigueMode.RESTING
+    assert still_resting.intent_type == "rest"
+
+    finished = arbiter.decide(_snapshot(), now=30.0, context=ctx)
+
+    assert arbiter.state.mode is FatigueMode.FOCUSED
+    assert finished.intent_type != "rest"
+
+
+def test_whiff_against_unchanged_target_triggers_reposition():
+    arbiter = Arbiter()
+    ctx = _context(_basic_skills(), config=_steady_config(_basic_skills()))
+    snapshot = _snapshot(monsters=((50.0, 0.0),))
+
+    intent = None
+    for moment in (0.0, 1.0, 2.0, 3.0, 4.5, 5.5):
+        intent = arbiter.decide(snapshot, now=moment, context=ctx)
+
+    assert intent is not None
+    assert intent.intent_type == "reposition"
+    assert intent.target_x == pytest.approx(520.0)
+
+
+def test_buff_requiring_standstill_waits_until_stopped():
+    ctx = _context(_sustain_skills())
+
+    moving = Arbiter().decide(_snapshot(vx=40.0), now=0.0, context=ctx)
+    stopped = Arbiter().decide(_snapshot(vx=0.0), now=1.0, context=ctx)
+
+    assert moving.target_id != "b_sustain"
+    assert stopped.intent_type == "buff"
+    assert stopped.target_id == "b_sustain"
+
+
+def test_idle_pause_uses_rng_and_cools_down():
+    import random
+
+    skills = _basic_skills()
+    config = BotConfig.advanced(
+        MAP_ID,
+        skills,
+        overrides={
+            "fatigue.energy_drain_per_sec": 0.0,
+            "humanize.idle_pause_probability": 0.5,
+            "humanize.idle_pause_duration": (0.2, 0.2),
+        },
+    )
+    ctx = _context(skills, config=config)
+    arbiter = Arbiter(rng=random.Random(1))
+
+    first = arbiter.decide(_snapshot(), now=0.0, context=ctx)
+    during = arbiter.decide(_snapshot(), now=0.1, context=ctx)
+    after = arbiter.decide(_snapshot(), now=0.5, context=ctx)
+
+    assert first.intent_type == "hold"
+    assert during.intent_type == "hold"
+    assert after.intent_type != "hold"
+
+
+def test_idle_pause_yields_to_emergency_and_lie_detection():
+    import random
+
+    skills = _basic_skills()
+    config = BotConfig.advanced(
+        MAP_ID, skills, overrides={"humanize.idle_pause_probability": 0.5}
+    )
+    ctx = _context(skills, config=config)
+
+    lie = Arbiter(rng=random.Random(1)).decide(
+        _snapshot(lie=True), now=0.0, context=ctx
+    )
+    emergency = Arbiter(rng=random.Random(1)).decide(
+        _snapshot(map_id="kerning"), now=0.0, context=ctx
+    )
+    survival = Arbiter(rng=random.Random(1)).decide(
+        _snapshot(hp=0.3), now=0.0, context=ctx
+    )
+
+    assert lie.priority == 3 and lie.intent_type == "yield"
+    assert emergency.priority == 0 and emergency.intent_type == "emergency_stop"
+    assert survival.priority == 1 and survival.intent_type == "potion"
+
