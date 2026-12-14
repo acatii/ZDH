@@ -31,6 +31,7 @@ TRACK_MIN_PATCH = 4
 
 FOCUS_STICKY_RADIUS = 80.0
 FOCUS_CLUSTER_RADIUS = 250.0
+TEMPLATE_IOU_SUPPRESS = 0.30
 
 InferFn = Callable[[np.ndarray], list[DetectionBox] | tuple[DetectionBox, ...]]
 
@@ -316,6 +317,109 @@ class HybridTargetDetector:
             return boxes
 
         return infer
+
+
+class TemplateTargetDetector:
+    """无模型降级识别：按怪物截图模板做多模板匹配，可直接作为 infer_fn 使用。
+
+    只做模板匹配与重叠去重，不猜类别之外的信息；无模板时安全返回空列表。
+    """
+
+    def __init__(
+        self,
+        templates: dict[str, np.ndarray] | None = None,
+        template_dir: str | Path | None = None,
+        threshold: float = 0.78,
+    ) -> None:
+        if not 0.0 < threshold <= 1.0:
+            raise ValueError(f"模板匹配阈值必须落在 (0, 1]：{threshold}")
+        self._threshold = float(threshold)
+        self._templates: dict[str, np.ndarray] = {}
+        for label, template in (templates or {}).items():
+            array = np.asarray(template)
+            if array.size > 0 and array.ndim == 3:
+                self._templates[str(label)] = array
+            else:
+                logger.error("怪物模板无效，已跳过：%s", label)
+        if template_dir is not None:
+            self._templates.update(self._load_templates(Path(template_dir)))
+
+    @property
+    def has_templates(self) -> bool:
+        return bool(self._templates)
+
+    @property
+    def labels(self) -> tuple[str, ...]:
+        return tuple(self._templates)
+
+    @staticmethod
+    def _load_templates(directory: Path) -> dict[str, np.ndarray]:
+        if not directory.is_dir():
+            logger.error("怪物模板目录不存在：%s", directory)
+            return {}
+        loaded: dict[str, np.ndarray] = {}
+        for path in sorted(directory.iterdir()):
+            if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".bmp"}:
+                continue
+            image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+            if image is None:
+                logger.error("怪物模板加载失败：%s", path)
+                continue
+            loaded[path.stem] = image
+        return loaded
+
+    def __call__(self, image: np.ndarray) -> list[DetectionBox]:
+        if not self.has_templates or image is None or np.asarray(image).size == 0:
+            return []
+        image = np.asarray(image)
+        height, width = image.shape[:2]
+
+        boxes: list[DetectionBox] = []
+        for label, template in self._templates.items():
+            template_h, template_w = template.shape[:2]
+            if template_h > height or template_w > width:
+                continue
+            result = cv2.matchTemplate(image, template, cv2.TM_CCOEFF_NORMED)
+            result = np.nan_to_num(result, nan=-1.0, posinf=-1.0, neginf=-1.0)
+            ys, xs = np.where(result >= self._threshold)
+            for y, x in zip(ys, xs):
+                boxes.append(
+                    DetectionBox(
+                        label=label,
+                        x1=int(x),
+                        y1=int(y),
+                        x2=int(x) + template_w,
+                        y2=int(y) + template_h,
+                        confidence=float(result[y, x]),
+                        source="template",
+                    )
+                )
+        return self._suppress(boxes)
+
+    @staticmethod
+    def _suppress(boxes: list[DetectionBox]) -> list[DetectionBox]:
+        """按置信度降序做重叠抑制，压掉相邻峰值与多模板命中的重复框。"""
+        kept: list[DetectionBox] = []
+        for box in sorted(boxes, key=lambda item: item.confidence, reverse=True):
+            if all(_box_iou(box, other) < TEMPLATE_IOU_SUPPRESS for other in kept):
+                kept.append(box)
+        return kept
+
+
+def _box_iou(a: DetectionBox, b: DetectionBox) -> float:
+    inter_x1 = max(a.x1, b.x1)
+    inter_y1 = max(a.y1, b.y1)
+    inter_x2 = min(a.x2, b.x2)
+    inter_y2 = min(a.y2, b.y2)
+    inter_w = max(0, inter_x2 - inter_x1)
+    inter_h = max(0, inter_y2 - inter_y1)
+    inter_area = inter_w * inter_h
+    if inter_area <= 0:
+        return 0.0
+    area_a = max(0, a.x2 - a.x1) * max(0, a.y2 - a.y1)
+    area_b = max(0, b.x2 - b.x1) * max(0, b.y2 - b.y1)
+    union = area_a + area_b - inter_area
+    return 0.0 if union <= 0 else inter_area / union
 
 
 class LieBannerProbe:

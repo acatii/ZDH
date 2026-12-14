@@ -129,7 +129,9 @@ class Arbiter:
         cfg = ctx.config
         state = self._state
 
-        damaged = state.observe_vitals(snapshot.hp_ratio, snapshot.mp_ratio, timestamp)
+        # 血量未知（-1.0 或显式标记）时不得喂给受击/喝药统计，避免误判掉血与喝药失败
+        hp_known = snapshot.hp_ratio >= 0.0 and not bool(snapshot.debug_meta.get("hp_unknown"))
+        damaged = state.observe_vitals(snapshot.hp_ratio, snapshot.mp_ratio, timestamp) if hp_known else False
         if damaged and state.mode is FatigueMode.RESTING:
             self._interrupt_rest(ctx)
 
@@ -188,6 +190,30 @@ class Arbiter:
                 True,
                 (),
                 "画面冻结（frame_stale），停手保护",
+            )
+        if snapshot.is_blind and snapshot.blind_duration >= cfg.safety.blind_timeout_sec:
+            return ActionIntent(
+                P0_EMERGENCY,
+                "emergency_stop",
+                None,
+                None,
+                None,
+                True,
+                True,
+                (),
+                f"定位丢失（盲区 {snapshot.blind_duration:.2f}s），停手保护",
+            )
+        if snapshot.hp_ratio < 0.0 or bool(snapshot.debug_meta.get("hp_unknown")):
+            return ActionIntent(
+                P0_EMERGENCY,
+                "emergency_stop",
+                None,
+                None,
+                None,
+                True,
+                True,
+                (),
+                "血量未知，停止输出保护",
             )
         if self._state.failed_potions >= cfg.safety.max_failed_potions:
             return ActionIntent(

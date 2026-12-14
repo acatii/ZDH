@@ -1,0 +1,43 @@
+{
+  "map_id": "example_map",
+  "auto_derive_drops": true,
+  "nodes": [
+    { "node_id": "p0", "x_min": 0.0, "x_max": 1000.0, "y": 560.0 },
+    { "node_id": "p1", "x_min": 120.0, "x_max": 420.0, "y": 400.0 },
+    { "node_id": "p2", "x_min": 560.0, "x_max": 900.0, "y": 400.0 },
+    { "node_id": "p3", "x_min": 200.0, "x_max": 780.0, "y": 240.0 }
+  ],
+  "edges": [
+    {
+      "edge_id": "climb_p0_p1",
+      "from_node": "p0",
+      "to_node": "p1",
+      "action": "climb",
+      "trigger_x_min": 252.0,
+      "trigger_x_max": 268.0,
+      "target_x": 260.0,
+      "base_cost": 1.0
+    },
+    {
+      "edge_id": "climb_p1_p3",
+      "from_node": "p1",
+      "to_node": "p3",
+      "action": "climb",
+      "trigger_x_min": 312.0,
+      "trigger_x_max": 328.0,
+      "target_x": 320.0,
+      "base_cost": 1.0
+    }
+  ],
+  "calibration": {
+    "map_id": "example_map",
+    "content_width": 1000,
+    "content_height": 600,
+    "origin_x": 0.0,
+    "origin_y": 0.0,
+    "scale_x": 1.0,
+    "scale_y": 1.0,
+    "flip_y": false,
+    "bounds": [0.0, 0.0, 1000.0, 600.0]
+  }
+}

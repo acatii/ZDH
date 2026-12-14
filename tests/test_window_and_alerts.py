@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 
 import numpy as np
@@ -73,6 +74,60 @@ def test_window_source_returns_none_when_minimized_or_grab_fails():
 def test_window_source_requires_title_or_hwnd():
     with pytest.raises(ValueError):
         WindowFrameSource()
+
+
+def test_window_lost_logs_once_and_recovery_logs_once(caplog):
+    state = {"rect": (0, 0, 0, 0)}
+
+    def grab(area: tuple[int, int, int, int]) -> np.ndarray:
+        return np.full((area[3], area[2], 3), 128, dtype=np.uint8)
+
+    source = WindowFrameSource(
+        hwnd=42, grab_fn=grab, client_rect_fn=lambda: state["rect"]
+    )
+
+    with caplog.at_level(logging.INFO, logger="capture.window_source"):
+        for _ in range(10):
+            assert source.read_frame() is None, "窗口最小化期间必须安全返回 None"
+
+        lost_warnings = [
+            record
+            for record in caplog.records
+            if record.levelno == logging.WARNING and "进入等待恢复状态" in record.getMessage()
+        ]
+        assert len(lost_warnings) == 1, "连续丢失只能打印一条警告"
+
+        state["rect"] = (10, 10, 32, 24)
+        frame = source.read_frame()
+
+        assert frame is not None
+        assert (frame.width, frame.height) == (32, 24)
+        recovered = [
+            record
+            for record in caplog.records
+            if record.levelno == logging.INFO and "游戏窗口已恢复" in record.getMessage()
+        ]
+        assert len(recovered) == 1, "恢复时只能打印一条恢复日志"
+    source.close()
+
+
+def test_grab_error_log_is_deduplicated_within_window(caplog):
+    def broken(area: tuple[int, int, int, int]) -> np.ndarray:
+        raise RuntimeError("GDI 抓取失败")
+
+    source = WindowFrameSource(
+        hwnd=7, grab_fn=broken, client_rect_fn=lambda: (0, 0, 10, 10)
+    )
+
+    with caplog.at_level(logging.WARNING, logger="capture.window_source"):
+        for _ in range(5):
+            assert source.read_frame() is None
+
+    warnings = [
+        record for record in caplog.records if "窗口抓屏失败" in record.getMessage()
+    ]
+    assert len(warnings) == 1, "5 秒内相同抓屏错误只能打印一次"
+    source.close()
 
 
 # ---------------- DesktopAlertNotifier ----------------

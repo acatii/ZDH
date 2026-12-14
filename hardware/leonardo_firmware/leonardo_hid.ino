@@ -14,6 +14,7 @@ const uint8_t MAX_PULSES = 8;                // 最多 8 个并行脉冲
 const size_t LINE_MAX = 32;                  // 单行上限，防缓冲溢出
 const unsigned long PULSE_MIN_MS = 10;
 const unsigned long PULSE_MAX_MS = 1500;
+const uint8_t ESTOP_PIN = 2;                 // 物理急停按钮：INPUT_PULLUP，低电平触发
 
 struct Pulse {
   bool active;
@@ -25,6 +26,7 @@ Pulse pulses[MAX_PULSES];
 
 unsigned long lastHostMsgMs = 0;
 bool hostTimeoutLatched = false;
+bool estopLatched = false;
 
 char lineBuf[LINE_MAX];
 size_t lineLen = 0;
@@ -160,6 +162,7 @@ void handleLine(char *line) {
 
 void setup() {
   Serial.begin(SERIAL_BAUD);
+  pinMode(ESTOP_PIN, INPUT_PULLUP);  // 未接按钮时内部上拉，悬空不会误触发
   Keyboard.begin();
   Mouse.begin();
   for (uint8_t i = 0; i < MAX_PULSES; i++) {
@@ -171,6 +174,21 @@ void setup() {
 }
 
 void loop() {
+  // 物理急停：低电平立即全松手并丢弃输入，引脚恢复高电平前拒绝新指令
+  if (digitalRead(ESTOP_PIN) == LOW) {
+    releaseEverything();
+    if (!estopLatched) {
+      estopLatched = true;
+      Serial.println(F("E:physical_estop"));
+    }
+    while (Serial.available() > 0) {
+      Serial.read();
+    }
+    lineLen = 0;
+    return;
+  }
+  estopLatched = false;
+
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
     if (c == '\n') {

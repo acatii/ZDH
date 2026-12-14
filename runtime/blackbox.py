@@ -39,6 +39,7 @@ class BlackboxRecord:
     desired_holds: tuple[str, ...]
     pulses: tuple[tuple[str, int], ...]
     release_all: bool
+    step_ms: float = 0.0
 
 
 class BlackboxRecorder:
@@ -68,7 +69,11 @@ class BlackboxRecorder:
         return self._max_records
 
     def record(
-        self, snapshot: WorldSnapshot, intent: ActionIntent, cmd: InputCommand
+        self,
+        snapshot: WorldSnapshot,
+        intent: ActionIntent,
+        cmd: InputCommand,
+        step_ms: float = 0.0,
     ) -> None:
         """追加一帧闭环记录并淘汰过期项；只有内存操作，绝不写盘。"""
         timestamp = float(snapshot.captured_at)
@@ -85,6 +90,7 @@ class BlackboxRecorder:
             desired_holds=tuple(sorted(cmd.desired_holds)),
             pulses=tuple((str(key), int(duration_ms)) for key, duration_ms in cmd.pulses),
             release_all=bool(cmd.release_all),
+            step_ms=float(step_ms),
         )
         with self._lock:
             self._records.append(record)

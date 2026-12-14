@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import time
+
+import cv2
 import numpy as np
 
 import run_bot
 from capture.source import FrameSource
-from core.contracts import FramePacket, WorldSnapshot
+from core.contracts import DetectionBox, FramePacket, WorldSnapshot
 from hardware.backend import MockInputBackend
-from runtime.hotkeys import VK_F9, VK_F10, HotkeyToggle
+from runtime.hotkeys import (
+    VK_F9,
+    VK_F10,
+    VK_F11,
+    VK_F12,
+    HotkeyToggle,
+    check_hotkey_accessibility,
+)
+from runtime.runner import DefaultPerceptionAdapter
 
 
 # ---------------- HotkeyToggle ----------------
@@ -97,6 +110,22 @@ def test_build_runner_dry_run_loops_without_real_hardware(tmp_path):
     assert source.closed is True, "退出必须关闭抓屏源"
 
 
+def test_build_runner_dry_run_uses_default_perceiver(tmp_path):
+    source = _FakeSource()
+
+    runner = run_bot.build_runner(
+        dry_run=True,
+        frame_source=source,
+        blackbox_dir=tmp_path,
+    )
+    assert isinstance(runner._perceiver, DefaultPerceptionAdapter)
+
+    runner.run(max_steps=3, step_interval_sec=0.005)
+
+    assert source.reads == 3
+    assert source.closed is True
+
+
 def test_build_runner_rejects_real_mode_without_serial_port():
     try:
         run_bot.build_runner(dry_run=False, serial_port=None)
@@ -104,3 +133,241 @@ def test_build_runner_rejects_real_mode_without_serial_port():
         assert "串口" in str(exc)
     else:  # pragma: no cover - 明确失败路径
         raise AssertionError("实机模式缺少串口必须显式报错")
+
+
+# ---------------- 识别器自动探测与降级 ----------------
+
+def test_build_runner_warns_when_no_model_and_no_templates(tmp_path, caplog, monkeypatch):
+    monkeypatch.setattr(run_bot, "DEFAULT_MODEL_PATH", tmp_path / "models" / "best.pt")
+    monkeypatch.setattr(run_bot, "DEFAULT_TEMPLATE_DIR", tmp_path / "models" / "templates")
+
+    with caplog.at_level(logging.WARNING):
+        run_bot.build_runner(
+            dry_run=True, frame_source=_FakeSource(), blackbox_dir=tmp_path
+        )
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("不会主动攻击" in message for message in messages)
+
+
+def test_build_runner_degrades_to_template_detector(tmp_path, caplog, monkeypatch):
+    monkeypatch.setattr(run_bot, "DEFAULT_MODEL_PATH", tmp_path / "missing.pt")
+    templates = tmp_path / "templates"
+    templates.mkdir()
+    rng = np.random.default_rng(5)
+    cv2.imwrite(
+        str(templates / "slime.png"),
+        rng.integers(0, 255, (20, 20, 3), dtype=np.uint8),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        run_bot.build_runner(
+            dry_run=True,
+            frame_source=_FakeSource(),
+            template_dir=templates,
+            blackbox_dir=tmp_path,
+        )
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("已降级启用模板识别" in message for message in messages)
+    assert not any("不会主动攻击" in message for message in messages)
+
+
+def test_build_runner_logs_target_count_with_custom_detector(tmp_path, caplog):
+    calls = {"count": 0}
+
+    def detector(frame: FramePacket) -> tuple[DetectionBox, ...]:
+        calls["count"] += 1
+        return (DetectionBox("monster", 2, 2, 8, 8, 0.9, "test"),)
+
+    runner = run_bot.build_runner(
+        dry_run=True,
+        frame_source=_FakeSource(),
+        target_detector=detector,
+        blackbox_dir=tmp_path,
+    )
+
+    with caplog.at_level(logging.INFO, logger="runtime.runner"):
+        runner.run(max_steps=2, step_interval_sec=0.005)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("targets=1" in message for message in messages)
+    assert calls["count"] == 2
+
+
+def test_build_runner_warns_about_placeholder_map(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING):
+        run_bot.build_runner(
+            dry_run=True, frame_source=_FakeSource(), blackbox_dir=tmp_path
+        )
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("单平台占位地图" in message for message in messages)
+
+
+def test_build_runner_loads_map_calibration_and_scroll_tracker(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_bot, "DEFAULT_MODEL_PATH", tmp_path / "missing.pt")
+    monkeypatch.setattr(run_bot, "DEFAULT_TEMPLATE_DIR", tmp_path / "no_templates")
+
+    minimap = np.full((80, 120, 3), 90, np.uint8)
+    minimap[10:20, 10:30] = 200
+    minimap_path = tmp_path / "demo_minimap.png"
+    assert cv2.imwrite(str(minimap_path), minimap)
+
+    data = {
+        "map_id": "demo_map",
+        "auto_derive_drops": True,
+        "nodes": [
+            {"node_id": "p0", "x_min": 0.0, "x_max": 120.0, "y": 70.0},
+            {"node_id": "p1", "x_min": 10.0, "x_max": 60.0, "y": 30.0},
+        ],
+        "edges": [
+            {
+                "edge_id": "climb_p0_p1",
+                "from_node": "p0",
+                "to_node": "p1",
+                "action": "climb",
+                "trigger_x_min": 22.0,
+                "trigger_x_max": 38.0,
+                "target_x": 30.0,
+                "base_cost": 1.0,
+            }
+        ],
+        "calibration": {
+            "map_id": "demo_map",
+            "content_width": 120,
+            "content_height": 80,
+            "origin_x": 0.0,
+            "origin_y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "flip_y": False,
+            "bounds": [0.0, 0.0, 120.0, 80.0],
+        },
+        "minimap_image": minimap_path.name,
+    }
+    map_path = tmp_path / "demo_map.json"
+    map_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    runner = run_bot.build_runner(
+        dry_run=True,
+        frame_source=_FakeSource(),
+        map_path=map_path,
+        blackbox_dir=tmp_path,
+    )
+
+    assert runner._map_id == "demo_map"
+    assert runner._perceiver._calibrator is not None
+    assert runner._perceiver._scroll_tracker is not None
+    assert runner._perceiver._scroll_tracker.full_size == (120, 80)
+
+
+def test_hotkey_f11_snapshot_request_is_edge_triggered():
+    pressed = {"f11": False}
+    hotkeys = HotkeyToggle(key_down_fn=lambda vk: pressed["f11"] and vk == VK_F11)
+
+    assert hotkeys.consume_snapshot_request() is False
+
+    pressed["f11"] = True
+    hotkeys.poll()
+    hotkeys.poll()  # 长按只算一次上升沿
+    assert hotkeys.consume_snapshot_request() is True
+    assert hotkeys.consume_snapshot_request() is False
+
+    pressed["f11"] = False
+    hotkeys.poll()
+    pressed["f11"] = True
+    hotkeys.poll()
+    assert hotkeys.consume_snapshot_request() is True
+
+
+def test_configure_logging_writes_structured_frame_log(tmp_path):
+    root = logging.getLogger()
+    before = set(root.handlers)
+    try:
+        directory = run_bot.configure_logging(tmp_path, retention_days=1)
+        assert directory == tmp_path
+
+        runner = run_bot.build_runner(
+            dry_run=True,
+            frame_source=_FakeSource(),
+            blackbox_dir=tmp_path / "blackbox",
+        )
+        runner.step_once(now=1.0)
+
+        for handler in root.handlers:
+            handler.flush()
+
+        content = (tmp_path / "bot.log").read_text(encoding="utf-8")
+    finally:
+        for handler in set(root.handlers) - before:
+            root.removeHandler(handler)
+            handler.close()
+
+    assert (tmp_path / "bot.log").exists()
+    assert "step_ms=" in content
+    assert "targets=" in content
+    assert "reason=" in content
+
+
+# ---------------- F12 瞬时急停与权限自检 ----------------
+
+def test_hotkey_f12_triggers_instant_estop_callback():
+    pressed = {"f12": False}
+    fired: list[str] = []
+    hotkeys = HotkeyToggle(
+        key_down_fn=lambda vk: pressed["f12"] and vk == VK_F12,
+        on_estop=lambda: fired.append("estop"),
+    )
+
+    pressed["f12"] = True
+    hotkeys.poll()
+    hotkeys.poll()  # 长按只触发一次
+
+    assert fired == ["estop"]
+    assert hotkeys.is_estop_requested() is True
+    assert hotkeys.is_paused is True
+    assert hotkeys.is_exit_requested() is True
+
+
+def test_hotkey_monitor_fires_estop_within_100ms():
+    backend = MockInputBackend()
+    pressed = {"f12": False}
+    stopped: list[bool] = []
+
+    class _Stopper:
+        def stop(self) -> None:
+            stopped.append(True)
+
+    def _estop() -> None:
+        backend.release_all()
+        _Stopper().stop()
+
+    hotkeys = HotkeyToggle(
+        key_down_fn=lambda vk: pressed["f12"] and vk == VK_F12,
+        on_estop=_estop,
+    )
+    hotkeys.start_monitor(0.01)
+    try:
+        started = time.monotonic()
+        pressed["f12"] = True
+        deadline = started + 1.0
+        while time.monotonic() < deadline and not stopped:
+            time.sleep(0.002)
+        elapsed = time.monotonic() - started
+    finally:
+        hotkeys.stop_monitor()
+
+    assert stopped, "后台监听必须触发急停回调"
+    assert elapsed < 0.1, f"急停响应过慢：{elapsed:.3f}s"
+    assert ("RELEASE_ALL",) in backend.events
+
+
+def test_check_hotkey_accessibility_warns_without_admin():
+    ok, message = check_hotkey_accessibility(
+        is_admin_fn=lambda: False, probe_fn=lambda vk: False
+    )
+
+    assert ok is False
+    assert "管理员" in message
+    assert "F9/F10/F12" in message

@@ -16,13 +16,20 @@ from core.contracts import FramePacket
 
 BLACK_FRAME_MEAN_MAX = 8.0
 BLACK_FRAME_STD_MAX = 6.0
+BLACK_SAMPLE_STRIDE = 8
 
 
 def is_black_image(image: np.ndarray) -> bool:
-    """全黑帧判定：均值与标准差同时极低，用于触发采集侧保护。"""
+    """全黑帧判定：隔行隔列抽样后看均值与标准差，避免 1080p 全量浮点分配。
+
+    大图按固定步长抽样（小尺寸测试图保持全量判定以保证单测精确）。
+    """
     if image.size == 0:
         return True
-    gray = image if image.ndim == 2 else image.mean(axis=2)
+    height, width = image.shape[:2]
+    stride = BLACK_SAMPLE_STRIDE if height >= 64 and width >= 64 else 1
+    sampled = image[::stride, ::stride]
+    gray = sampled if sampled.ndim == 2 else sampled.mean(axis=2)
     return float(gray.mean()) <= BLACK_FRAME_MEAN_MAX and float(gray.std()) <= BLACK_FRAME_STD_MAX
 
 

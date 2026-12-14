@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import cv2
 import numpy as np
 import pytest
@@ -59,6 +61,20 @@ def test_black_frame_detection():
     mostly_dark = np.zeros((10, 10, 3), np.uint8)
     mostly_dark[0, 0] = 255
     assert is_black_image(mostly_dark) is False
+
+
+def test_black_detection_sampled_1080p_is_fast():
+    black = np.zeros((1080, 1920, 3), np.uint8)
+    textured = np.full((1080, 1920, 3), 90, np.uint8)
+    textured[::7, ::7] = 30
+
+    started = time.perf_counter()
+    assert is_black_image(black) is True
+    assert (time.perf_counter() - started) * 1000.0 < 5.0
+
+    started = time.perf_counter()
+    assert is_black_image(textured) is False
+    assert (time.perf_counter() - started) * 1000.0 < 5.0
 
 
 def test_crop_roi_clamps_out_of_bounds():

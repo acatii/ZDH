@@ -38,6 +38,7 @@ PEEL_LIGHT_MEAN = 200.0
 PEEL_SUSTAIN = 2
 CONTENT_INSET_X_RATIO = 5 / 134
 CONTENT_INSET_Y_RATIO = 1 / 87
+WHITE_FAST_PATH_PAD = 8
 
 # ================= 黄点追踪常量 =================
 DOT_HSV_LOWER = (20, 120, 170)
@@ -52,6 +53,115 @@ DOT_TEMPLATE_PAD = 2
 DOT_CONFIRM_FRAMES = 2
 DOT_RELOCK_MISSES = 3
 DOT_DISTANCE_PENALTY = 0.20
+
+# ================= 滚动小地图配准常量 =================
+SCROLL_MIN_CONFIDENCE = 0.65
+SCROLL_LOCAL_RADIUS = 24
+SCROLL_DOT_SAT_MIN = 110
+SCROLL_DOT_VALUE_MIN = 150
+SCROLL_DOT_BLUR_KSIZE = 5
+SCROLL_MIN_TEMPLATE_STD = 3.0
+
+
+def suppress_highlight_dots(image: np.ndarray) -> np.ndarray:
+    """用局部背景中值覆盖高饱和度高亮小点（黄/红/蓝角色点），避免干扰地形配准。"""
+    if image.ndim != 3 or image.size == 0:
+        return image
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    mask = (hsv[:, :, 1] >= SCROLL_DOT_SAT_MIN) & (hsv[:, :, 2] >= SCROLL_DOT_VALUE_MIN)
+    if not bool(mask.any()):
+        return image
+    background = cv2.medianBlur(image, SCROLL_DOT_BLUR_KSIZE)
+    filled = image.copy()
+    filled[mask] = background[mask]
+    return filled
+
+
+class MinimapScrollTracker:
+    """滚动小地图背景配准：在完整地图图上定位当前视口左上角 (scroll_x, scroll_y)。"""
+
+    def __init__(
+        self,
+        full_map_image: np.ndarray,
+        min_confidence: float = SCROLL_MIN_CONFIDENCE,
+        local_radius: int = SCROLL_LOCAL_RADIUS,
+    ) -> None:
+        image = np.asarray(full_map_image)
+        if image.ndim != 3 or image.size == 0:
+            raise ValueError("完整小地图必须是非空彩色图")
+        if not 0.0 < min_confidence <= 1.0:
+            raise ValueError(f"配准置信度阈值必须落在 (0, 1]：{min_confidence}")
+        if local_radius < 0:
+            raise ValueError(f"局部搜索半径不得为负：{local_radius}")
+        self._full = image
+        self._full_suppressed = suppress_highlight_dots(image)
+        self._min_confidence = float(min_confidence)
+        self._local_radius = int(local_radius)
+        self._last_scroll: tuple[int, int] | None = None
+
+    @property
+    def full_size(self) -> tuple[int, int]:
+        """完整小地图尺寸 (w, h)。"""
+        height, width = self._full.shape[:2]
+        return (width, height)
+
+    def reset(self) -> None:
+        self._last_scroll = None
+
+    def locate(self, viewport: np.ndarray) -> tuple[int, int] | None:
+        view = np.asarray(viewport)
+        if view.ndim != 3 or view.size == 0:
+            return None
+        full_h, full_w = self._full.shape[:2]
+        view_h, view_w = view.shape[:2]
+        if view_h > full_h or view_w > full_w:
+            return None
+
+        template = suppress_highlight_dots(view)
+        # 纯色/近乎纯色的视口没有任何地形信息，直接判失败，避免误配到任意位置
+        if float(cv2.cvtColor(template, cv2.COLOR_BGR2GRAY).std()) < SCROLL_MIN_TEMPLATE_STD:
+            self._last_scroll = None
+            return None
+        if self._last_scroll is not None:
+            local = self._match_local(template)
+            if local is not None:
+                self._last_scroll = local
+                return local
+
+        full = self._match_region(self._full_suppressed, template, (0, 0))
+        if full is None:
+            self._last_scroll = None
+            return None
+        self._last_scroll = full
+        return full
+
+    def _match_local(self, template: np.ndarray) -> tuple[int, int] | None:
+        assert self._last_scroll is not None
+        last_x, last_y = self._last_scroll
+        full_h, full_w = self._full.shape[:2]
+        view_h, view_w = template.shape[:2]
+        radius = self._local_radius
+        rx1 = max(0, last_x - radius)
+        ry1 = max(0, last_y - radius)
+        rx2 = min(full_w, last_x + view_w + radius)
+        ry2 = min(full_h, last_y + view_h + radius)
+        crop = self._full_suppressed[ry1:ry2, rx1:rx2]
+        if crop.shape[0] < view_h or crop.shape[1] < view_w:
+            return None
+        return self._match_region(crop, template, (rx1, ry1))
+
+    def _match_region(
+        self, region: np.ndarray, template: np.ndarray, offset: tuple[int, int]
+    ) -> tuple[int, int] | None:
+        if region.shape[0] < template.shape[0] or region.shape[1] < template.shape[1]:
+            return None
+        result = cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED)
+        result = np.nan_to_num(result, nan=-1.0, posinf=-1.0, neginf=-1.0)
+        _min_val, max_val, _min_loc, max_loc = cv2.minMaxLoc(result)
+        if float(max_val) < self._min_confidence:
+            return None
+        ox, oy = offset
+        return (int(max_loc[0]) + ox, int(max_loc[1]) + oy)
 
 
 def _longest_run(flags: np.ndarray) -> int:
@@ -78,9 +188,16 @@ def _box_area(box: tuple[int, int, int, int]) -> int:
 
 
 class WhiteFrameDetector:
-    """左上 50%×50% 象限内定位小地图白框，剥离浅色描边后给出内容区。"""
+    """在固定搜索区内定位小地图白框，剥离浅色描边后给出内容区。
 
-    def __init__(self) -> None:
+    search_roi 为 (x, y, w, h)，未传时默认左上 WHITE_SEARCH_RATIO 象限。
+    已锁框时先用白框外扩小邻域做快路径验证，命中即复用，避免全区域形态学。
+    """
+
+    def __init__(self, search_roi: tuple[int, int, int, int] | None = None) -> None:
+        if search_roi is not None and (search_roi[2] <= 0 or search_roi[3] <= 0):
+            raise ValueError(f"小地图搜索区宽高必须为正：{search_roi}")
+        self._search_roi = search_roi
         self._last_frame_box: tuple[int, int, int, int] | None = None
         self._last_box: tuple[int, int, int, int] | None = None
 
@@ -94,31 +211,33 @@ class WhiteFrameDetector:
             return None
 
         image = frame.image
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-        height, width = gray.shape[:2]
+        height, width = image.shape[:2]
 
+        fast = self._fast_path(image, width, height)
+        if fast is not None:
+            return fast
+
+        rx, ry, roi_w, roi_h = self._search_rect(width, height)
+        roi = image[ry:ry + roi_h, rx:rx + roi_w]
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
         white_mask = (
             (hsv[:, :, 2] >= WHITE_MIN_VALUE) & (hsv[:, :, 1] <= WHITE_MAX_SAT)
         ).astype(np.uint8)
 
-        quadrant_h = max(1, int(height * WHITE_SEARCH_RATIO))
-        quadrant_w = max(1, int(width * WHITE_SEARCH_RATIO))
-        quadrant = white_mask[0:quadrant_h, 0:quadrant_w]
-
-        found = self._find_frame_box(quadrant, white_mask, gray, quadrant_w, quadrant_h)
+        found = self._find_frame_box(white_mask, gray, roi_w, roi_h)
         if found is None:
-            return self._reuse_last(white_mask, gray)
+            return self._reuse_last(white_mask, gray, (rx, ry))
 
         box, edge_fraction = found
         content = self._content_rect(gray, box)
         if content is None:
             logger.warning("白框已定位但内容区抽取失败，box=%s", box)
-            return self._reuse_last(white_mask, gray)
+            return self._reuse_last(white_mask, gray, (rx, ry))
 
-        self._last_frame_box = box
-        self._last_box = content
-        x1, y1, x2, y2 = content
+        self._last_frame_box = (box[0] + rx, box[1] + ry, box[2] + rx, box[3] + ry)
+        self._last_box = (content[0] + rx, content[1] + ry, content[2] + rx, content[3] + ry)
+        x1, y1, x2, y2 = self._last_box
         return DetectionBox(
             label="minimap_frame",
             x1=x1,
@@ -129,23 +248,71 @@ class WhiteFrameDetector:
             source="white_frame",
         )
 
+    def _search_rect(self, width: int, height: int) -> tuple[int, int, int, int]:
+        """解析固定搜索区，越界时裁剪到画面范围内。"""
+        if self._search_roi is None:
+            return (0, 0, max(1, int(width * WHITE_SEARCH_RATIO)), max(1, int(height * WHITE_SEARCH_RATIO)))
+        x, y, w, h = self._search_roi
+        x = min(max(0, int(x)), max(0, width - 1))
+        y = min(max(0, int(y)), max(0, height - 1))
+        w = min(max(1, int(w)), width - x)
+        h = min(max(1, int(h)), height - y)
+        return (x, y, w, h)
+
+    def _fast_path(self, image: np.ndarray, width: int, height: int) -> DetectionBox | None:
+        """已锁框快路径：只裁白框外扩小邻域验证四边白度与深色画布带。"""
+        if self._last_frame_box is None or self._last_box is None:
+            return None
+        fx1, fy1, fx2, fy2 = self._last_frame_box
+        pad = WHITE_FAST_PATH_PAD
+        rx1 = max(0, fx1 - pad)
+        ry1 = max(0, fy1 - pad)
+        rx2 = min(width, fx2 + pad)
+        ry2 = min(height, fy2 + pad)
+        patch = image[ry1:ry2, rx1:rx2]
+        if patch.size == 0:
+            return None
+
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        white_mask = (
+            (hsv[:, :, 2] >= WHITE_MIN_VALUE) & (hsv[:, :, 1] <= WHITE_MAX_SAT)
+        ).astype(np.uint8)
+        local = (fx1 - rx1, fy1 - ry1, fx2 - rx1, fy2 - ry1)
+
+        edge_fraction = self._edge_fraction(white_mask, local)
+        dark_fraction = self._dark_fraction(gray, local)
+        if edge_fraction < WHITE_MIN_EDGE_FRACTION or dark_fraction < WHITE_MIN_DARK_FRACTION:
+            return None
+
+        logger.debug("白框快路径命中（edge=%.2f dark=%.2f）", edge_fraction, dark_fraction)
+        x1, y1, x2, y2 = self._last_box
+        return DetectionBox(
+            label="minimap_frame",
+            x1=x1,
+            y1=y1,
+            x2=x2,
+            y2=y2,
+            confidence=float(min(edge_fraction, dark_fraction)),
+            source="white_frame_reuse",
+        )
+
     # ---------------- 框线搜索 ----------------
 
     def _find_frame_box(
         self,
-        quadrant: np.ndarray,
         white_mask: np.ndarray,
         gray: np.ndarray,
-        quadrant_w: int,
-        quadrant_h: int,
+        roi_w: int,
+        roi_h: int,
     ) -> tuple[tuple[int, int, int, int], float] | None:
-        if cv2.countNonZero(quadrant) == 0:
+        if cv2.countNonZero(white_mask) == 0:
             return None
 
         h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (WHITE_MIN_H_RUN, 1))
         v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, WHITE_MIN_V_RUN))
-        horizontal = cv2.morphologyEx(quadrant, cv2.MORPH_OPEN, h_kernel)
-        vertical = cv2.morphologyEx(quadrant, cv2.MORPH_OPEN, v_kernel)
+        horizontal = cv2.morphologyEx(white_mask, cv2.MORPH_OPEN, h_kernel)
+        vertical = cv2.morphologyEx(white_mask, cv2.MORPH_OPEN, v_kernel)
 
         segments = self._component_boxes(horizontal, WHITE_MIN_H_RUN, 1)
         segments += self._component_boxes(vertical, 1, WHITE_MIN_V_RUN)
@@ -155,7 +322,7 @@ class WhiteFrameDetector:
         merged = self._merge_boxes(segments, WHITE_LINE_MERGE_GAP)
         best: tuple[tuple[int, int, int, int], float] | None = None
         for box in merged:
-            validated = self._validate_candidate(box, white_mask, gray, quadrant_w, quadrant_h)
+            validated = self._validate_candidate(box, white_mask, gray, roi_w, roi_h)
             if validated is None:
                 continue
             if best is None or _box_area(validated[0]) > _box_area(best[0]):
@@ -425,10 +592,23 @@ class WhiteFrameDetector:
 
     # ---------------- 失效与复用 ----------------
 
-    def _reuse_last(self, white_mask: np.ndarray, gray: np.ndarray) -> DetectionBox | None:
+    def _reuse_last(
+        self,
+        white_mask: np.ndarray,
+        gray: np.ndarray,
+        offset: tuple[int, int] = (0, 0),
+    ) -> DetectionBox | None:
         if self._last_frame_box is None or self._last_box is None:
             return None
-        frame_box = self._last_frame_box
+        ox, oy = offset
+        fx1, fy1, fx2, fy2 = self._last_frame_box
+        frame_box = (fx1 - ox, fy1 - oy, fx2 - ox, fy2 - oy)
+        mask_h, mask_w = white_mask.shape[:2]
+        if frame_box[0] < 0 or frame_box[1] < 0 or frame_box[2] > mask_w or frame_box[3] > mask_h:
+            self._last_frame_box = None
+            self._last_box = None
+            logger.warning("上一帧白框已不在当前搜索区内，已显式置失效")
+            return None
         edge_fraction = self._edge_fraction(white_mask, frame_box)
         dark_fraction = self._dark_fraction(gray, frame_box)
         if edge_fraction >= WHITE_MIN_EDGE_FRACTION and dark_fraction >= WHITE_MIN_DARK_FRACTION:

@@ -11,7 +11,7 @@ import pytest
 from core.contracts import FramePacket
 from perception.bars import read_bar_ratio
 from perception.kinematics_fusion import KinematicsFusionLocator
-from perception.minimap import WhiteFrameDetector, YellowDotTracker
+from perception.minimap import MinimapScrollTracker, WhiteFrameDetector, YellowDotTracker
 
 BACKGROUND = 40
 CANVAS = 70
@@ -110,6 +110,29 @@ def test_total_occlusion_returns_none():
     occluded[max(0, y1 - 2):y2 + 2, max(0, x1 - 2):x2 + 2] = 60
 
     assert detector.detect(_frame(occluded)) is None
+
+
+def test_white_frame_search_roi_limits_area_and_hits_fast_path():
+    scene = _minimap_scene()
+
+    # ROI 完全避开白框（画面右下）→ 不得误检
+    missing = WhiteFrameDetector(search_roi=(400, 300, 300, 250))
+    assert missing.detect(_frame(scene)) is None
+
+    # ROI 覆盖白框 → 正常检出，且输出为原图坐标
+    covering = WhiteFrameDetector(search_roi=(30, 20, 330, 230))
+    box = covering.detect(_frame(scene))
+    assert box is not None
+    assert box.source == "white_frame"
+    x1, y1, x2, y2 = FRAME_BOX
+    assert x1 < box.x1 < box.x2 < x2
+    assert y1 < box.y1 < box.y2 < y2
+
+    # 连续帧走已锁框快路径，坐标稳定
+    reused = covering.detect(_frame(scene, seq=2))
+    assert reused is not None
+    assert reused.source == "white_frame_reuse"
+    assert (reused.x1, reused.y1, reused.x2, reused.y2) == (box.x1, box.y1, box.x2, box.y2)
 
 
 def test_black_frame_returns_none():
@@ -269,3 +292,29 @@ def test_reanchor_resets_velocity_and_blind_state():
     assert (locator.vx, locator.vy) == (0.0, 0.0)
     assert locator.is_blind is False
     assert locator.blind_duration == 0.0
+
+
+# ---------------- 滚动小地图配准 ----------------
+
+def test_scroll_tracker_locates_viewport_and_ignores_dots():
+    rng = np.random.default_rng(7)
+    full = rng.integers(0, 255, (200, 220, 3), dtype=np.uint8)
+    view = full[90:150, 70:130].copy()
+    cv2.circle(view, (30, 30), 4, YELLOW_BGR, -1)
+    cv2.circle(view, (10, 40), 4, (0, 0, 255), -1)
+
+    tracker = MinimapScrollTracker(full)
+    assert tracker.full_size == (220, 200)
+    assert tracker.locate(view) == (70, 90)
+
+    # 局部快路径：轻微滚动后仍能精确命中
+    nudged = full[92:152, 72:132].copy()
+    assert tracker.locate(nudged) == (72, 92)
+
+    # 完全无关的画面 → 明确返回 None 并清空缓存
+    tracker.reset()
+    noise = rng.integers(0, 255, (60, 60, 3), dtype=np.uint8)
+    assert tracker.locate(noise) is None
+
+    # 视口比大图还大 → None
+    assert tracker.locate(np.zeros((240, 240, 3), np.uint8)) is None

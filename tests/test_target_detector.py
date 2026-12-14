@@ -6,7 +6,12 @@ import numpy as np
 import pytest
 
 from core.contracts import DetectionBox, FramePacket
-from perception.target_detector import DetectorConfig, HybridTargetDetector, LieBannerProbe
+from perception.target_detector import (
+    DetectorConfig,
+    HybridTargetDetector,
+    LieBannerProbe,
+    TemplateTargetDetector,
+)
 
 
 def _frame(image: np.ndarray, seq: int = 1, black: bool = False) -> FramePacket:
@@ -176,3 +181,52 @@ def test_lie_banner_probe_matches_template_and_rejects_invalid_frames():
 
     narrowed = LieBannerProbe(template=template, roi=(0, 0, 80, 80), threshold=0.85)
     assert narrowed(frame, 0.0) is False, "ROI 不含弹窗时必须判为未出现"
+
+
+# ---------------- 无模型模板降级识别 ----------------
+
+def test_template_detector_matches_multiple_templates_and_dedups():
+    rng = np.random.default_rng(21)
+    slime = rng.integers(0, 255, (20, 20, 3), dtype=np.uint8)
+    mushroom = rng.integers(0, 255, (24, 24, 3), dtype=np.uint8)
+    image = np.full((200, 320, 3), 30, dtype=np.uint8)
+    image[40:60, 50:70] = slime
+    image[40:64, 150:174] = mushroom
+    image[120:140, 80:100] = slime
+
+    detector = TemplateTargetDetector(
+        templates={"slime": slime, "mushroom": mushroom}, threshold=0.9
+    )
+
+    assert detector.has_templates is True
+    boxes = detector(image)
+
+    assert len(boxes) == 3, f"应去重为 3 个目标，实际 {[(b.label, b.x1, b.y1) for b in boxes]}"
+    assert [box.label for box in boxes].count("slime") == 2
+    assert [box.label for box in boxes].count("mushroom") == 1
+    assert all(box.source == "template" for box in boxes)
+
+
+def test_template_detector_without_templates_returns_empty(tmp_path):
+    detector = TemplateTargetDetector(template_dir=tmp_path / "missing")
+
+    assert detector.has_templates is False
+    assert detector(np.zeros((20, 20, 3), dtype=np.uint8)) == []
+
+
+def test_hybrid_detector_accepts_template_detector_as_infer_fn():
+    rng = np.random.default_rng(33)
+    slime = rng.integers(0, 255, (18, 18, 3), dtype=np.uint8)
+    image = np.full((120, 160, 3), 30, dtype=np.uint8)
+    image[50:68, 70:88] = slime
+
+    hybrid = HybridTargetDetector(
+        config=DetectorConfig(attention_enabled=False, conf_threshold=0.9),
+        infer_fn=TemplateTargetDetector(templates={"slime": slime}, threshold=0.9),
+    )
+
+    boxes = hybrid(_frame(image))
+
+    assert len(boxes) == 1
+    assert boxes[0].label == "slime"
+    assert (boxes[0].x1, boxes[0].y1) == (70, 50)

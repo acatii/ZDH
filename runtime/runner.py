@@ -17,7 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 
-from arbiter.arbiter import P3_YIELD, Arbiter
+from arbiter.arbiter import P0_EMERGENCY, P3_YIELD, Arbiter
 from capture.source import FrameSource
 from core.contracts import (
     ActionIntent,
@@ -28,8 +28,10 @@ from core.contracts import (
 )
 from executor.executor import Executor
 from hardware.backend import InputBackend
+from hardware.leonardo_serial import SerialLinkDown
 from perception.bars import read_bar_ratio
 from perception.kinematics_fusion import KinematicsFusionLocator
+from perception.minimap import MinimapScrollTracker
 from runtime.blackbox import BlackboxRecorder
 from runtime.watchdog import MAX_POLL_INTERVAL_SEC, SafetyWatchdog
 from spatial.calibration import MinimapCalibrator
@@ -39,6 +41,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_DUMP_COOLDOWN_SEC = 2.0
 DEFAULT_STALE_AFTER_SEC = 1.0
 DEFAULT_STEP_INTERVAL_SEC = 0.03
+SLOW_STEP_MS = 35.0
+DEFAULT_LOG_DEDUP_SEC = 5.0
 
 
 class PerceptionAdapter(Protocol):
@@ -76,6 +80,7 @@ class DefaultPerceptionAdapter:
         mp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None,
         target_detector: Callable[[FramePacket], tuple[DetectionBox, ...]] | None = None,
         lie_detect_probe: Callable[[FramePacket | None, float], bool] | None = None,
+        scroll_tracker: MinimapScrollTracker | None = None,
     ) -> None:
         if stale_after_sec <= 0:
             raise ValueError(f"帧陈旧阈值必须为正：{stale_after_sec}")
@@ -96,8 +101,11 @@ class DefaultPerceptionAdapter:
         self._mp_hsv_range = mp_hsv_range
         self._target_detector = target_detector
         self._lie_detect_probe = lie_detect_probe
+        self._scroll_tracker = scroll_tracker
         self._last_captured_at: float | None = None
-        self._last_hp = 1.0
+        self._hp_known = False
+        self._hp_unknown_logged = False
+        self._last_hp = -1.0
         self._last_mp = 1.0
 
     def observe(
@@ -128,18 +136,40 @@ class DefaultPerceptionAdapter:
         if isinstance(dot, DetectionBox):
             minimap_pos = ((dot.x1 + dot.x2) / 2.0, (dot.y1 + dot.y2) / 2.0)
             if self._calibrator is not None and isinstance(frame_box, DetectionBox):
-                current_size = (frame_box.x2 - frame_box.x1, frame_box.y2 - frame_box.y1)
                 offset_x = minimap_pos[0] - frame_box.x1
                 offset_y = minimap_pos[1] - frame_box.y1
-                try:
-                    minimap_pos = self._calibrator.pixel_to_world(
-                        offset_x, offset_y, current_size=current_size
-                    )
-                except ValueError as exc:
-                    # 尺寸不符/越界：拒绝喂错误坐标，并把本帧标成脱图交给上层急停
-                    logger.warning("小地图标定失效（%s），本帧标记脱图", exc)
-                    map_id = ""
-                    minimap_pos = None
+                if self._scroll_tracker is not None:
+                    viewport = frame.image[
+                        frame_box.y1:frame_box.y2, frame_box.x1:frame_box.x2
+                    ]
+                    scroll = self._scroll_tracker.locate(viewport)
+                    if scroll is None:
+                        logger.warning("滚动小地图配准失败，本帧标记脱图")
+                        map_id = ""
+                        minimap_pos = None
+                    else:
+                        try:
+                            minimap_pos = self._calibrator.pixel_to_world(
+                                offset_x + scroll[0],
+                                offset_y + scroll[1],
+                                current_size=self._scroll_tracker.full_size,
+                            )
+                        except ValueError as exc:
+                            # 尺寸不符/越界：拒绝喂错误坐标，并把本帧标成脱图交给上层急停
+                            logger.warning("小地图标定失效（%s），本帧标记脱图", exc)
+                            map_id = ""
+                            minimap_pos = None
+                else:
+                    current_size = (frame_box.x2 - frame_box.x1, frame_box.y2 - frame_box.y1)
+                    try:
+                        minimap_pos = self._calibrator.pixel_to_world(
+                            offset_x, offset_y, current_size=current_size
+                        )
+                    except ValueError as exc:
+                        # 尺寸不符/越界：拒绝喂错误坐标，并把本帧标成脱图交给上层急停
+                        logger.warning("小地图标定失效（%s），本帧标记脱图", exc)
+                        map_id = ""
+                        minimap_pos = None
         self._locator.update(dt, last_holds, minimap_world_pos=minimap_pos)
 
         stale = bool(frame.is_black) or (
@@ -181,15 +211,14 @@ class DefaultPerceptionAdapter:
         return update(frame)
 
     def _read_bars(self, frame: FramePacket) -> None:
-        """优先按 ROI + HSV 直读血蓝条；未配置时才走 bars.read(frame) 兼容路径。"""
+        """优先按 ROI + HSV 直读血蓝条；未配置时才走 bars.read(frame) 兼容路径。
+
+        血条读不到一律显式标成「血量未知」并输出 -1.0，绝不沿用旧值假装满血。
+        """
         configured = False
         if self._hp_roi is not None and self._hp_hsv_range is not None:
             configured = True
-            hp = read_bar_ratio(frame, self._hp_roi, self._hp_hsv_range)
-            if hp is None:
-                logger.debug("本帧血条读取失效，沿用上一帧 hp=%.2f", self._last_hp)
-            else:
-                self._last_hp = min(1.0, max(0.0, float(hp)))
+            self._update_hp_state(read_bar_ratio(frame, self._hp_roi, self._hp_hsv_range))
         if self._mp_roi is not None and self._mp_hsv_range is not None:
             configured = True
             mp = read_bar_ratio(frame, self._mp_roi, self._mp_hsv_range)
@@ -202,20 +231,39 @@ class DefaultPerceptionAdapter:
 
         reader = getattr(self._bars, "read", None)
         if not callable(reader):
-            logger.debug("血蓝检测器缺少 read(frame) 接口，沿用上一帧比例")
+            logger.debug("血蓝检测器缺少 read(frame) 接口，标记血量未知")
+            self._update_hp_state(None)
             return
         result = reader(frame)
         if result is None:
-            logger.debug("本帧血蓝读取失效，沿用上一帧比例 hp=%.2f mp=%.2f", self._last_hp, self._last_mp)
+            logger.debug("本帧血蓝读取失效，标记血量未知（上一帧 mp=%.2f）", self._last_mp)
+            self._update_hp_state(None)
             return
         hp, mp = float(result[0]), float(result[1])
-        self._last_hp = min(1.0, max(0.0, hp))
+        self._update_hp_state(hp)
         self._last_mp = min(1.0, max(0.0, mp))
+
+    def _update_hp_state(self, hp: float | None) -> None:
+        """维护血量已知标记，并在已知/未知切换边沿打日志防刷屏。"""
+        if hp is None:
+            if not self._hp_unknown_logged:
+                logger.warning("血量未知：无法读取血条，停止输出保护")
+                self._hp_unknown_logged = True
+            self._hp_known = False
+            self._last_hp = -1.0
+            return
+        self._last_hp = min(1.0, max(0.0, float(hp)))
+        self._hp_known = True
+        if self._hp_unknown_logged:
+            logger.info("血条读取已恢复：hp=%.2f", self._last_hp)
+            self._hp_unknown_logged = False
 
     def _detect_targets(self, frame: FramePacket) -> tuple[DetectionBox, ...]:
         if self._target_detector is None:
             return ()
-        return tuple(self._target_detector(frame))
+        boxes = tuple(self._target_detector(frame))
+        logger.info("识别到目标数量 targets=%d", len(boxes))
+        return boxes
 
     def _probe_lie(self, frame: FramePacket | None, now: float) -> bool:
         if self._lie_detect_probe is None:
@@ -250,12 +298,13 @@ class DefaultPerceptionAdapter:
             loc_source=loc_source,
             is_blind=bool(locator.is_blind),
             blind_duration=float(locator.blind_duration),
-            hp_ratio=self._last_hp,
+            hp_ratio=self._last_hp if self._hp_known else -1.0,
             mp_ratio=self._last_mp,
             targets=targets,
             player_box=dot,
             lie_detect_triggered=bool(lie_detected),
             frame_stale=bool(stale),
+            debug_meta={} if self._hp_known else {"hp_unknown": True},
         )
 
 
@@ -279,7 +328,10 @@ class BotRunner:
         sleep_on_yield: bool = True,
         lie_detect_probe: Callable[[], bool] | None = None,
         lie_alert: Callable[[str], None] | None = None,
+        blind_alert: Callable[[str], None] | None = None,
         manual_pause_probe: Callable[[], bool] | None = None,
+        manual_dump_probe: Callable[[], bool] | None = None,
+        periodic_dump_interval_sec: float | None = None,
         dump_cooldown_sec: float = DEFAULT_DUMP_COOLDOWN_SEC,
     ) -> None:
         if dump_cooldown_sec < 0:
@@ -301,7 +353,17 @@ class BotRunner:
         self._sleep_on_yield = bool(sleep_on_yield)
         self._lie_detect_probe = lie_detect_probe
         self._lie_alert = lie_alert
+        self._blind_alert = blind_alert
         self._manual_pause_probe = manual_pause_probe
+        self._manual_dump_probe = manual_dump_probe
+        self._periodic_dump_interval_sec = (
+            float(periodic_dump_interval_sec)
+            if periodic_dump_interval_sec is not None and periodic_dump_interval_sec > 0
+            else None
+        )
+        self._last_periodic_dump_at: float | None = None
+        self._waiting_window = False
+        self._log_dedup_at: dict[str, float] = {}
         self._map_id = map_id
         self._dump_cooldown_sec = float(dump_cooldown_sec)
 
@@ -311,6 +373,7 @@ class BotRunner:
         self._emergency_active = False
         self._last_dump_at = float("-inf")
         self._last_snapshot: WorldSnapshot | None = None
+        self._last_step_ms = 0.0
 
     @property
     def is_running(self) -> bool:
@@ -318,50 +381,180 @@ class BotRunner:
 
     # ---------------- 单步闭环 ----------------
 
+    @property
+    def last_step_ms(self) -> float:
+        """最近一次 step_once 的总耗时（毫秒），只读。"""
+        return self._last_step_ms
+
     def step_once(
         self, now: float | None = None
     ) -> tuple[WorldSnapshot, ActionIntent, InputCommand]:
-        """推进一帧闭环：采集 → 感知 → 裁决 → 执行 → 下发 → 喂狗 → 黑匣子。"""
+        """推进一帧闭环并统计耗时：采集 → 感知 → 裁决 → 执行 → 下发 → 喂狗 → 黑匣子。"""
+        started = time.perf_counter()
+        try:
+            snapshot, intent, cmd, timestamp, entered_lie, quiet = self._step_once_core(now)
+        finally:
+            step_ms = (time.perf_counter() - started) * 1000.0
+            self._last_step_ms = step_ms
+
+        if quiet:
+            # 窗口丢失等待期间：只喂狗，不刷帧日志、不再下发任何指令
+            return snapshot, intent, cmd
+
+        logger.info(
+            "帧处理完成 step_ms=%.2f targets=%d intent=%s reason=%s",
+            step_ms,
+            len(snapshot.targets),
+            intent.intent_type,
+            intent.reason,
+        )
+        if step_ms > SLOW_STEP_MS:
+            logger.debug("本帧耗时超过步长周期：step_ms=%.2f (>%.0f)", step_ms, SLOW_STEP_MS)
+        self._handle_frame_outcome(snapshot, intent, cmd, timestamp, entered_lie, step_ms)
+        return snapshot, intent, cmd
+
+    def _log_dedup(
+        self,
+        level: int,
+        key: str,
+        message: str,
+        *args: object,
+        interval_sec: float = DEFAULT_LOG_DEDUP_SEC,
+    ) -> None:
+        """同一 key 在 interval_sec 内最多打印一次，避免等待期每帧刷屏。"""
+        now = time.monotonic()
+        last = self._log_dedup_at.get(key)
+        if last is not None and now - last < interval_sec:
+            return
+        self._log_dedup_at[key] = now
+        logger.log(level, message, *args)
+
+    def _handle_frame_outcome(
+        self,
+        snapshot: WorldSnapshot,
+        intent: ActionIntent,
+        cmd: InputCommand,
+        timestamp: float,
+        entered_lie: bool,
+        step_ms: float,
+    ) -> None:
+        """黑匣子记录、急停/测谎/定时/手动落盘与盲区提醒（全部非阻塞）。"""
+        emergency = intent.intent_type == "emergency_stop"
+        if self._blackbox is not None:
+            self._blackbox.record(snapshot, intent, cmd, step_ms=step_ms)
+            if emergency and not self._emergency_active:
+                self._dump_blackbox("emergency_stop", timestamp)
+            elif entered_lie:
+                self._dump_blackbox("lie_detect", timestamp)
+
+        if self._manual_dump_probe is not None and bool(self._manual_dump_probe()):
+            self._dump_blackbox("manual_snapshot", timestamp, force=True)
+        if self._periodic_dump_interval_sec is not None and self._blackbox is not None:
+            if self._last_periodic_dump_at is None:
+                self._last_periodic_dump_at = timestamp
+            elif timestamp - self._last_periodic_dump_at >= self._periodic_dump_interval_sec:
+                self._last_periodic_dump_at = timestamp
+                self._dump_blackbox("periodic", timestamp, force=True)
+
+        if emergency and not self._emergency_active and "定位丢失" in intent.reason:
+            self._notify_blind_alert(intent.reason)
+        self._emergency_active = emergency
+
+    def _step_once_core(
+        self, now: float | None = None
+    ) -> tuple[WorldSnapshot, ActionIntent, InputCommand, float, bool, bool]:
         timestamp = time.monotonic() if now is None else float(now)
 
         if self._manual_pause_active():
-            return self._step_manual_pause(timestamp)
+            snapshot, intent, cmd = self._step_manual_pause(timestamp)
+            return snapshot, intent, cmd, timestamp, False, False
         if self._manual_paused:
             self._manual_paused = False
             self._clear_transient_state()
             logger.warning("人工暂停结束：清理瞬态并重锚定位")
 
         snapshot = self._sleep_yield_snapshot(timestamp)
-        if snapshot is None:
-            frame = self._frame_source.read_frame()
-            snapshot = self._perceiver.observe(frame, self._backend.held_keys, timestamp)
+        if snapshot is not None:
+            self._last_snapshot = snapshot
+            intent = self._arbiter.decide(snapshot, now=timestamp)
+            entered_lie = self._apply_lie_transition(snapshot, intent)
+            cmd = self._executor.step(intent, snapshot, now=timestamp)
+            self._backend.apply_command(cmd)
+            self._watchdog.feed_main_loop()
+            return snapshot, intent, cmd, timestamp, entered_lie, False
+
+        frame = self._frame_source.read_frame()
+        if frame is None:
+            return self._step_window_lost(timestamp)
+
+        if self._waiting_window:
+            self._waiting_window = False
+            self._clear_transient_state()
+            logger.info("游戏窗口或画面已恢复，退出等待状态继续运行")
+
+        snapshot = self._perceiver.observe(frame, self._backend.held_keys, timestamp)
         self._last_snapshot = snapshot
         intent = self._arbiter.decide(snapshot, now=timestamp)
-
-        # 进入或退出测谎/让权都清空执行/裁决瞬态并重锚定位，避免旧状态继续冲刺
-        lie_detected = bool(snapshot.lie_detect_triggered) or intent.intent_type == "yield"
-        entered_lie = lie_detected and not self._lie_active
-        if lie_detected != self._lie_active:
-            self._lie_active = lie_detected
-            self._clear_transient_state()
-            logger.warning("测谎/让权状态切换：%s，已清理瞬态并重锚定位", "进入" if lie_detected else "退出")
-            if entered_lie:
-                self._notify_lie_alert(intent.reason)
+        entered_lie = self._apply_lie_transition(snapshot, intent)
 
         cmd = self._executor.step(intent, snapshot, now=timestamp)
         self._backend.apply_command(cmd)
         self._watchdog.feed_main_loop()
 
-        emergency = intent.intent_type == "emergency_stop"
-        if self._blackbox is not None:
-            self._blackbox.record(snapshot, intent, cmd)
-            if emergency and not self._emergency_active:
-                self._dump_blackbox("emergency_stop", timestamp)
-            elif entered_lie:
-                self._dump_blackbox("lie_detect", timestamp)
-        self._emergency_active = emergency
+        return snapshot, intent, cmd, timestamp, entered_lie, False
 
-        return snapshot, intent, cmd
+    def _apply_lie_transition(self, snapshot: WorldSnapshot, intent: ActionIntent) -> bool:
+        """进入或退出测谎/让权都清空执行/裁决瞬态并重锚定位，避免旧状态冲刺。"""
+        lie_detected = bool(snapshot.lie_detect_triggered) or intent.intent_type == "yield"
+        entered_lie = lie_detected and not self._lie_active
+        if lie_detected != self._lie_active:
+            self._lie_active = lie_detected
+            self._clear_transient_state()
+            logger.warning(
+                "测谎/让权状态切换：%s，已清理瞬态并重锚定位",
+                "进入" if lie_detected else "退出",
+            )
+            if entered_lie:
+                self._notify_lie_alert(intent.reason)
+        return entered_lie
+
+    def _step_window_lost(
+        self, timestamp: float
+    ) -> tuple[WorldSnapshot, ActionIntent, InputCommand, float, bool, bool]:
+        """窗口/画面丢失等待状态机：首次进入全释放一次，之后零串口指令只喂狗。"""
+        snapshot = self._perceiver.observe(None, self._backend.held_keys, timestamp)
+        self._last_snapshot = snapshot
+        intent = ActionIntent(
+            P0_EMERGENCY,
+            "emergency_stop",
+            None,
+            None,
+            None,
+            True,
+            True,
+            (),
+            "窗口或画面丢失，等待恢复",
+        )
+        cmd = InputCommand(frozenset(), (), True, timestamp)
+
+        if self._waiting_window:
+            self._watchdog.feed_main_loop()
+            return snapshot, intent, cmd, timestamp, False, True
+
+        self._waiting_window = True
+        self._emergency_active = True
+        self._clear_transient_state()
+        try:
+            self._backend.release_all()
+        except Exception:  # 释放属硬件边界，失败必须显式上报后进入等待
+            logger.exception("窗口丢失时全释放失败")
+        self._log_dedup(
+            logging.WARNING,
+            "window_lost",
+            "游戏窗口或画面丢失，已全部松手并进入等待状态",
+        )
+        self._watchdog.feed_main_loop()
+        return snapshot, intent, cmd, timestamp, False, False
 
     def _manual_pause_active(self) -> bool:
         probe = self._manual_pause_probe
@@ -430,6 +623,15 @@ class BotRunner:
         except Exception:  # 提醒属外部边界，失败只上报不得打断主循环
             logger.exception("测谎桌面提醒回调异常")
 
+    def _notify_blind_alert(self, reason: str) -> None:
+        alert = self._blind_alert
+        if alert is None:
+            return
+        try:
+            alert(reason)
+        except Exception:  # 提醒属外部边界，失败只上报不得打断主循环
+            logger.exception("盲区停手提醒回调异常")
+
     def _sleep_yield_snapshot(self, now: float) -> WorldSnapshot | None:
         """测谎接管期内省算力：跳过读帧与重型视觉，复用上一帧快照推进让权。
 
@@ -469,7 +671,16 @@ class BotRunner:
         steps = 0
         try:
             while not self._stop_event.is_set():
-                self.step_once()
+                try:
+                    self.step_once()
+                except SerialLinkDown:
+                    if not self._tolerate_link_down():
+                        raise
+                    steps += 1
+                    if max_steps is not None and steps >= max_steps:
+                        break
+                    self._wait_next(step_interval_sec)
+                    continue
                 steps += 1
                 if max_steps is not None and steps >= max_steps:
                     break
@@ -481,6 +692,12 @@ class BotRunner:
             raise
         finally:
             self._watchdog.stop()
+            if self._periodic_dump_interval_sec is not None and self._blackbox is not None:
+                try:
+                    if self._blackbox.snapshot_records():
+                        self._dump_blackbox("session_end", time.monotonic(), force=True)
+                except Exception:
+                    logger.exception("会话结束黑匣子落盘失败")
             self._backend.release_all()
             try:
                 self._frame_source.close()
@@ -490,6 +707,29 @@ class BotRunner:
     def stop(self) -> None:
         """外部优雅退出：置位停止事件，主循环下一轮立即收尾。"""
         self._stop_event.set()
+
+    def _tolerate_link_down(self) -> bool:
+        """串口瞬时断开的容忍窗口：能重连且未耗尽时继续喂狗并尝试重连。"""
+        if not getattr(self._backend, "can_reconnect", False):
+            logger.error("串口不支持重连，升级为致命停机")
+            return False
+        if getattr(self._backend, "reconnect_exhausted", True):
+            logger.error("串口重连次数已耗尽，升级为致命停机")
+            return False
+
+        logger.warning("串口链路断开，进入自动重连窗口（持续喂狗防误报）")
+        self._clear_transient_state()
+        self._watchdog.feed_main_loop()
+        try:
+            reconnected = bool(self._backend.try_reconnect())
+        except Exception:  # 重连实现异常不得打断主循环，交给次数上限兜底
+            logger.exception("串口重连调用异常，后续按节流继续尝试")
+            return True
+        if reconnected:
+            logger.info("串口已自动重连，继续主循环")
+        else:
+            logger.warning("本次重连未成功（可能处于节流间隔），下一轮继续尝试")
+        return True
 
     def _wait_next(self, step_interval_sec: float) -> None:
         """分段等待到下一帧截止时间，单次阻塞不超过 20ms（铁律 3）。"""

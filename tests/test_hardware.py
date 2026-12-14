@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import time
+
 import pytest
 
 from core.contracts import InputCommand
@@ -38,6 +41,32 @@ class FakeSerial:
     @property
     def lines(self) -> list[str]:
         return [chunk.decode("ascii") for chunk in self.writes]
+
+
+class FakeTalkingSerial(FakeSerial):
+    """带下行回话的假串口，供后台读线程测试。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._inbox: list[bytes] = []
+        self._pending = b""
+
+    def push(self, line: str) -> None:
+        self._inbox.append((line + "\n").encode("ascii"))
+
+    @property
+    def in_waiting(self) -> int:
+        queued = len(self._inbox[0]) if self._inbox else 0
+        return len(self._pending) + queued
+
+    def readline(self) -> bytes:
+        if not self._pending and self._inbox:
+            self._pending = self._inbox.pop(0)
+        if not self._pending:
+            return b""
+        line, _, rest = self._pending.partition(b"\n")
+        self._pending = rest
+        return line + b"\n"
 
 
 def _cmd(holds: set[str] | frozenset[str] = frozenset(), **kwargs) -> InputCommand:
@@ -169,3 +198,95 @@ def test_serial_close_releases_then_closes():
 
     assert fake.lines[-1] == "R\n"
     assert fake.closed is True
+
+
+# ---------------- 有限次重连与后台读回话 ----------------
+
+def test_serial_reconnect_success_sends_release_and_resets_state(caplog):
+    fake = FakeSerial()
+    fake.fail_on_write = True
+    replacement = FakeSerial()
+    attempts = {"count": 0}
+
+    def reconnect_fn():
+        attempts["count"] += 1
+        return replacement
+
+    backend = LeonardoSerialBackend(
+        port="COM_TEST",
+        serial_port=fake,
+        reconnect_fn=reconnect_fn,
+        reconnect_interval_sec=0.0,
+    )
+
+    with caplog.at_level(logging.INFO, logger="hardware.leonardo_serial"):
+        with pytest.raises(SerialLinkDown):
+            backend.apply_command(_cmd({"right"}))
+
+        assert backend.is_down is True
+        assert any("串口链路断开" in record.getMessage() for record in caplog.records)
+
+        assert backend.try_reconnect(now=10.0) is True
+
+    assert attempts["count"] == 1
+    assert backend.is_down is False
+    assert backend.held_keys == frozenset()
+    assert replacement.lines[0] == "R\n"
+    assert any("串口重连成功" in record.getMessage() for record in caplog.records)
+
+    backend.apply_command(_cmd({"right"}))
+    assert replacement.lines[-1] == "D:right\n"
+    backend.close()
+
+
+def test_serial_reconnect_exhausts_after_max_attempts():
+    fake = FakeSerial()
+    fake.fail_on_write = True
+    attempts = {"count": 0}
+
+    def reconnect_fn():
+        attempts["count"] += 1
+        raise OSError("串口不存在（测试注入）")
+
+    backend = LeonardoSerialBackend(
+        port="COM_TEST",
+        serial_port=fake,
+        reconnect_fn=reconnect_fn,
+        max_reconnect_attempts=3,
+        reconnect_interval_sec=0.0,
+    )
+
+    with pytest.raises(SerialLinkDown):
+        backend.apply_command(_cmd({"right"}))
+
+    for _ in range(3):
+        assert backend.try_reconnect() is False
+
+    assert attempts["count"] == 3
+    assert backend.reconnect_exhausted is True
+    assert backend.try_reconnect() is False, "耗尽后不得再尝试"
+    assert attempts["count"] == 3
+
+
+def test_serial_reader_logs_replies_and_triggers_physical_estop(caplog):
+    fake = FakeTalkingSerial()
+    received: list[str] = []
+
+    with caplog.at_level(logging.INFO, logger="hardware.leonardo_serial"):
+        backend = LeonardoSerialBackend(
+            port="COM_TEST",
+            serial_port=fake,
+            on_physical_estop=received.append,
+        )
+        fake.push("E:pulse_full")
+        fake.push("E:physical_estop")
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not received:
+            time.sleep(0.01)
+
+    assert received == ["E:physical_estop"]
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("控制板回报异常：E:pulse_full" in message for message in messages)
+    assert any("控制板回报异常：E:physical_estop" in message for message in messages)
+    backend.close()

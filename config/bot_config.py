@@ -20,6 +20,7 @@ EDGE_MARGIN_FLOOR = 10.0
 MIN_FAILED_POTIONS_FLOOR = 2
 STUCK_TIMEOUT_FLOOR_SEC = 1.0
 EDGE_BLOCK_TTL_FLOOR_SEC = 5.0
+BLIND_TIMEOUT_FLOOR_SEC = 0.1
 MIN_POTION_THRESHOLD = 0.2
 MAX_POTION_THRESHOLD = 0.95
 
@@ -81,6 +82,7 @@ class SafetyTuning:
     potion_retry_sec: float = 0.5
     max_failed_potions: int = 4
     stuck_timeout_sec: float = 2.5
+    blind_timeout_sec: float = 0.25
     other_player_avoid_radius: float = 160.0
     other_player_penalty: float = 4.0
     edge_margin: float = 15.0
@@ -118,6 +120,7 @@ class BotConfig:
                 edge_margin=max(EDGE_MARGIN_FLOOR, safety.edge_margin),
                 max_failed_potions=max(MIN_FAILED_POTIONS_FLOOR, safety.max_failed_potions),
                 stuck_timeout_sec=max(STUCK_TIMEOUT_FLOOR_SEC, safety.stuck_timeout_sec),
+                blind_timeout_sec=max(BLIND_TIMEOUT_FLOOR_SEC, safety.blind_timeout_sec),
                 potion_hp_threshold=min(
                     MAX_POTION_THRESHOLD, max(MIN_POTION_THRESHOLD, safety.potion_hp_threshold)
                 ),

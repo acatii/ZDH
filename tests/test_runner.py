@@ -8,6 +8,7 @@ ROI 血条直读、MinimapCalibrator 尺寸失配脱图、测谎省算力休眠�
 from __future__ import annotations
 
 import json
+import logging
 import random
 import time
 
@@ -26,8 +27,10 @@ from core.contracts import (
     WorldSnapshot,
 )
 from executor.executor import Executor
-from hardware.backend import MockInputBackend
+from hardware.backend import InputBackend, MockInputBackend
+from hardware.leonardo_serial import SerialLinkDown
 from perception.kinematics_fusion import KinematicsFusionLocator
+from perception.minimap import MinimapScrollTracker
 from runtime.blackbox import BlackboxRecorder
 from runtime.runner import BotRunner, DefaultPerceptionAdapter
 from runtime.watchdog import SafetyWatchdog
@@ -96,6 +99,8 @@ def _snapshot(
     mp: float = 1.0,
     lie: bool = False,
     stale: bool = False,
+    blind: bool = False,
+    blind_duration: float = 0.0,
     captured_at: float = 0.0,
     frame_seq: int = 0,
 ) -> WorldSnapshot:
@@ -114,8 +119,8 @@ def _snapshot(
         vx=0.0,
         vy=0.0,
         loc_source="test",
-        is_blind=False,
-        blind_duration=0.0,
+        is_blind=blind,
+        blind_duration=blind_duration,
         hp_ratio=hp,
         mp_ratio=mp,
         targets=tuple(targets),
@@ -148,6 +153,8 @@ class ScriptedPerceiver:
             mp=state.get("mp", 1.0),
             lie=state.get("lie", False),
             stale=state.get("stale", False),
+            blind=state.get("blind", False),
+            blind_duration=state.get("blind_duration", 0.0),
             captured_at=now,
             frame_seq=0 if frame is None else frame.frame_seq,
         )
@@ -204,6 +211,72 @@ class _StaticMinimapTracker:
         return self._dot
 
 
+class _FlakyBackend(MockInputBackend):
+    """模拟串口中断的输入后端：前 N 次写按键失败，重连成功后恢复。"""
+
+    def __init__(self, failures: int, recoverable: bool = True) -> None:
+        super().__init__()
+        self._remaining_failures = failures
+        self._recoverable = recoverable
+        self._exhausted = False
+        self.reconnects = 0
+
+    @property
+    def can_reconnect(self) -> bool:
+        return self._recoverable
+
+    @property
+    def reconnect_exhausted(self) -> bool:
+        return self._exhausted
+
+    def _raw_key_down(self, key: str) -> None:
+        self._maybe_fail()
+        super()._raw_key_down(key)
+
+    def _raw_pulse(self, key: str, duration_ms: int) -> None:
+        self._maybe_fail()
+        super()._raw_pulse(key, duration_ms)
+
+    def _maybe_fail(self) -> None:
+        if self._remaining_failures > 0:
+            self._remaining_failures -= 1
+            raise SerialLinkDown("模拟串口断开")
+
+    def try_reconnect(self, now: float | None = None) -> bool:
+        self.reconnects += 1
+        if not self._recoverable:
+            self._exhausted = True
+            return False
+        return True
+
+
+class _NullFrameSource(FrameSource):
+    """前 N 帧返回 None（模拟窗口丢失），之后恢复出帧。"""
+
+    def __init__(self, null_frames: int, image: np.ndarray) -> None:
+        self._remaining_null = null_frames
+        self._image = image
+        self._seq = 0
+        self.closed = False
+
+    def read_frame(self) -> FramePacket | None:
+        if self._remaining_null > 0:
+            self._remaining_null -= 1
+            return None
+        self._seq += 1
+        height, width = self._image.shape[:2]
+        return FramePacket(
+            frame_seq=self._seq,
+            captured_at=time.monotonic(),
+            image=self._image,
+            width=width,
+            height=height,
+        )
+
+    def close(self) -> None:
+        self.closed = True
+
+
 def _runner(
     tmp_path,
     perceiver,
@@ -212,7 +285,11 @@ def _runner(
     sleep_on_yield: bool = True,
     lie_detect_probe=None,
     lie_alert=None,
+    blind_alert=None,
     manual_pause_probe=None,
+    manual_dump_probe=None,
+    periodic_dump_interval_sec: float | None = None,
+    backend: InputBackend | None = None,
 ) -> tuple[BotRunner, MockInputBackend, SafetyWatchdog, BlackboxRecorder]:
     skills = _skills()
     config = BotConfig.advanced(
@@ -221,7 +298,7 @@ def _runner(
     arbiter = Arbiter()
     arbiter.bind(ArbiterContext(topology=MapTopology.from_dict(TOPO_DATA), skills=skills, config=config))
     executor = Executor(skills, config, rng=random.Random(11))
-    backend = MockInputBackend()
+    backend = backend if backend is not None else MockInputBackend()
     watchdog = SafetyWatchdog(backend, main_timeout_sec=0.5, heartbeat_interval_sec=0.01)
     recorder = blackbox if blackbox is not None else BlackboxRecorder()
     if source is None:
@@ -244,7 +321,10 @@ def _runner(
         sleep_on_yield=sleep_on_yield,
         lie_detect_probe=lie_detect_probe,
         lie_alert=lie_alert,
+        blind_alert=blind_alert,
         manual_pause_probe=manual_pause_probe,
+        manual_dump_probe=manual_dump_probe,
+        periodic_dump_interval_sec=periodic_dump_interval_sec,
     )
     return runner, backend, watchdog, recorder
 
@@ -496,7 +576,8 @@ def test_runner_manual_pause_stops_output_and_resumes(tmp_path):
         manual_pause_probe=lambda: probe_state["paused"],
     )
 
-    runner.run(max_steps=3, step_interval_sec=0.01)
+    for index in range(3):
+        runner.step_once(now=1.0 + index * 0.01)
 
     assert watchdog.is_estopped is False, "人工暂停必须持续喂狗，不得触发看门狗超时"
     assert backend.events.count(("RELEASE_ALL",)) >= 3
@@ -508,4 +589,264 @@ def test_runner_manual_pause_stops_output_and_resumes(tmp_path):
 
     assert perceiver.calls == 1, "恢复后必须重新走正常感知链路"
     assert ("DOWN", "right") in backend.events, "恢复后必须继续正常挂机走位"
+    assert backend.held_keys == frozenset({"right"})
+
+
+def _hp_bar_frame(fill_ratio: float | None) -> np.ndarray:
+    """构造带血条的帧；fill_ratio=None 表示把血条 ROI 故意遮黑。"""
+    image = np.full((40, 160, 3), 128, dtype=np.uint8)
+    if fill_ratio is None:
+        image[10:20, 10:110] = 0
+    else:
+        filled = int(round(100 * fill_ratio))
+        image[10:20, 10:10 + filled] = (0, 0, 255)
+    return image
+
+
+def test_runner_hp_occluded_marks_unknown_stops_and_recovers(tmp_path, caplog):
+    skills = _skills()
+    config = BotConfig.advanced(MAP_ID, skills, {"humanize.idle_pause_probability": 0.0})
+    arbiter = Arbiter()
+    arbiter.bind(ArbiterContext(topology=MapTopology.from_dict(TOPO_DATA), skills=skills, config=config))
+    executor = Executor(skills, config, rng=random.Random(5))
+    backend = MockInputBackend()
+    watchdog = SafetyWatchdog(backend, main_timeout_sec=0.5, heartbeat_interval_sec=0.01)
+    locator = KinematicsFusionLocator()
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=locator,
+        map_id=MAP_ID,
+        hp_roi=(10, 10, 100, 10),
+        hp_hsv_range=((0, 120, 120), (10, 255, 255)),
+    )
+    source = MockFrameSource(
+        [_hp_bar_frame(0.8), _hp_bar_frame(None), _hp_bar_frame(0.8)]
+    )
+    runner = BotRunner(
+        source,
+        tracker=None,
+        bars=None,
+        locator=locator,
+        arbiter=arbiter,
+        executor=executor,
+        backend=backend,
+        watchdog=watchdog,
+        blackbox=BlackboxRecorder(),
+        blackbox_dir=tmp_path,
+        perceiver=adapter,
+        map_id=MAP_ID,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="runtime.runner"):
+        snapshot1, intent1, _ = runner.step_once(now=1.0)
+        snapshot2, intent2, _ = runner.step_once(now=1.03)
+        held_after_unknown = backend.held_keys
+        snapshot3, intent3, _ = runner.step_once(now=1.06)
+
+    assert snapshot1.hp_ratio == pytest.approx(0.8, abs=0.02)
+    assert intent1.intent_type != "emergency_stop"
+    assert ("DOWN", "right") in backend.events
+
+    assert snapshot2.hp_ratio < 0.0, "血条被遮挡必须显式输出未知血量"
+    assert snapshot2.debug_meta.get("hp_unknown") is True
+    assert intent2.intent_type == "emergency_stop"
+    assert ("RELEASE_ALL",) in backend.events
+    assert any("血量未知" in record.getMessage() for record in caplog.records)
+    assert held_after_unknown == frozenset(), "血量未知必须停止一切按键输出"
+
+    assert snapshot3.hp_ratio == pytest.approx(0.8, abs=0.02)
+    assert intent3.intent_type != "emergency_stop", "血条恢复后必须自动继续挂机"
+    assert backend.held_keys == frozenset({"right"})
+
+
+def test_runner_blind_timeout_stops_once_and_recovers(tmp_path):
+    alerts: list[str] = []
+    perceiver = ScriptedPerceiver(
+        [
+            {"world": (50.0, 0.0)},
+            {"world": (50.0, 0.0), "blind": True, "blind_duration": 0.10},
+            {"world": (50.0, 0.0), "blind": True, "blind_duration": 0.28},
+            {"world": (50.0, 0.0), "blind": True, "blind_duration": 0.40},
+            {"world": (50.0, 0.0)},
+        ]
+    )
+    runner, backend, _watchdog, _recorder = _runner(
+        tmp_path, perceiver, blind_alert=alerts.append
+    )
+
+    runner.step_once(now=1.0)
+    assert ("DOWN", "right") in backend.events
+    held_before_blind = backend.held_keys
+    assert held_before_blind == frozenset({"right"})
+
+    runner.step_once(now=1.03)
+    assert backend.held_keys == held_before_blind, "短盲区必须允许沿用惯性继续输出"
+
+    runner.step_once(now=1.06)
+    assert ("RELEASE_ALL",) in backend.events
+    assert backend.held_keys == frozenset(), "盲区超时必须立即全释放"
+    assert len(alerts) == 1, "盲区急停提醒必须仅在边沿触发一次"
+
+    runner.step_once(now=1.09)
+    assert len(alerts) == 1, "持续盲区不得重复提醒"
+
+    runner.step_once(now=1.12)
+    assert backend.held_keys == frozenset({"right"}), "恢复定位后必须自动继续正常输出"
+
+
+def test_step_once_reports_step_cost_ms(tmp_path, caplog):
+    runner, _backend, _watchdog, _recorder = _runner(
+        tmp_path, ScriptedPerceiver([{"world": (50.0, 0.0)}])
+    )
+
+    assert runner.last_step_ms == 0.0
+    with caplog.at_level(logging.INFO, logger="runtime.runner"):
+        runner.step_once(now=1.0)
+
+    assert runner.last_step_ms >= 0.0
+    assert any("step_ms=" in record.getMessage() for record in caplog.records)
+
+
+# ---------------- 滚动小地图换算 ----------------
+
+def test_adapter_scroll_tracker_outputs_full_world_position():
+    rng = np.random.default_rng(11)
+    full = rng.integers(0, 255, (200, 200, 3), dtype=np.uint8)
+    scroll = MinimapScrollTracker(full)
+    calibrator = MinimapCalibrator(
+        CalibrationProfile(
+            map_id=MAP_ID,
+            content_width=200,
+            content_height=200,
+            origin_x=0.0,
+            origin_y=0.0,
+            scale_x=1.0,
+            scale_y=1.0,
+            bounds=(0.0, 0.0, 200.0, 200.0),
+        )
+    )
+    image = np.full((200, 200, 3), 50, np.uint8)
+    image[10:50, 10:50] = full[80:120, 60:100]
+    frame_box = DetectionBox("minimap_frame", 10, 10, 50, 50, 0.95, "white_frame")
+    dot = DetectionBox("player_dot", 20, 20, 26, 26, 0.9, "yellow_dot")
+    adapter = DefaultPerceptionAdapter(
+        tracker=_StaticMinimapTracker(frame_box, dot),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        calibrator=calibrator,
+        scroll_tracker=scroll,
+    )
+
+    frame = FramePacket(frame_seq=1, captured_at=1.0, image=image, width=200, height=200)
+    snapshot = adapter.observe(frame, frozenset(), now=1.0)
+
+    assert snapshot.map_id == MAP_ID
+    assert snapshot.world_x == pytest.approx(73.0, abs=0.5), "必须是 scroll_x + 点偏移"
+    assert snapshot.world_y == pytest.approx(93.0, abs=0.5)
+
+    blocked = np.full((200, 200, 3), 50, np.uint8)
+    blocked[10:50, 10:50] = 20
+    frame2 = FramePacket(frame_seq=2, captured_at=1.1, image=blocked, width=200, height=200)
+    snapshot2 = adapter.observe(frame2, frozenset(), now=1.1)
+
+    assert snapshot2.map_id == "", "配准失败必须标记脱图"
+
+
+# ---------------- 串口断链容忍与重连 ----------------
+
+def test_runner_tolerates_transient_serial_disconnect(tmp_path):
+    backend = _FlakyBackend(failures=2)
+    runner, _backend, watchdog, _recorder = _runner(
+        tmp_path, ScriptedPerceiver([{"world": (50.0, 0.0)}]), backend=backend
+    )
+
+    runner.run(max_steps=5, step_interval_sec=0.001)
+
+    assert backend.reconnects == 2, "两帧断链应各触发一次重连"
+    assert watchdog.is_estopped is False, "瞬时断链不得触发看门狗急停"
+    assert ("DOWN", "right") in backend.events, "重连后必须继续正常下发按键"
+
+
+def test_runner_stops_when_serial_reconnect_exhausted(tmp_path):
+    backend = _FlakyBackend(failures=1, recoverable=False)
+    runner, _backend, watchdog, _recorder = _runner(
+        tmp_path, ScriptedPerceiver([{"world": (50.0, 0.0)}]), backend=backend
+    )
+
+    with pytest.raises(SerialLinkDown):
+        runner.run(max_steps=3, step_interval_sec=0.001)
+
+    assert watchdog.is_estopped is True, "重连耗尽必须走致命停机"
+    assert list(tmp_path.glob("blackbox_*.jsonl")), "致命停机必须导出黑匣子"
+
+
+# ---------------- 定时分段与手动抓拍黑匣子 ----------------
+
+def test_runner_periodic_dump_contains_three_key_fields(tmp_path):
+    perceiver = ScriptedPerceiver(
+        [{"world": (50.0, 0.0), "monsters": ((60.0, 0.0),)}]
+    )
+    runner, _backend, _watchdog, _recorder = _runner(
+        tmp_path, perceiver, periodic_dump_interval_sec=10.0
+    )
+
+    runner.step_once(now=0.0)
+    runner.step_once(now=5.0)
+    assert list(tmp_path.glob("blackbox_periodic_*.jsonl")) == []
+
+    runner.step_once(now=10.5)
+
+    dumps = list(tmp_path.glob("blackbox_periodic_*.jsonl"))
+    assert len(dumps) == 1
+    lines = dumps[0].read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 3
+    record = json.loads(lines[0])
+    assert record["step_ms"] >= 0.0
+    assert record["target_count"] == 2
+    assert "reason" not in record
+    assert record["intent_reason"], "黑匣子必须记录裁决原因"
+
+
+def test_runner_manual_dump_probe_triggers_snapshot_once(tmp_path):
+    requested = {"value": True}
+    runner, _backend, _watchdog, _recorder = _runner(
+        tmp_path,
+        ScriptedPerceiver([{"world": (50.0, 0.0)}]),
+        manual_dump_probe=lambda: requested["value"],
+    )
+
+    runner.step_once(now=1.0)
+    dumps = list(tmp_path.glob("blackbox_manual_snapshot_*.jsonl"))
+    assert len(dumps) == 1
+
+    requested["value"] = False
+    runner.step_once(now=1.03)
+    assert len(list(tmp_path.glob("blackbox_manual_snapshot_*.jsonl"))) == 1
+
+
+# ---------------- 窗口丢失等待状态机 ----------------
+
+def test_runner_window_lost_waits_without_serial_traffic(tmp_path, caplog):
+    source = _NullFrameSource(10, np.full((16, 16, 3), 128, dtype=np.uint8))
+    runner, backend, watchdog, _recorder = _runner(
+        tmp_path, ScriptedPerceiver([{"world": (50.0, 0.0)}]), source=source
+    )
+
+    with caplog.at_level(logging.WARNING, logger="runtime.runner"):
+        for index in range(10):
+            runner.step_once(now=1.0 + index * 0.03)
+        events_while_waiting = list(backend.events)
+
+        assert watchdog.is_estopped is False, "等待期持续喂狗不得超时"
+
+        for index in range(10, 14):
+            runner.step_once(now=1.0 + index * 0.03)
+
+    assert events_while_waiting.count(("RELEASE_ALL",)) == 1, "等待期间只能全释放一次"
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum(1 for message in messages if "已全部松手并进入等待状态" in message) == 1
+    assert ("DOWN", "right") in backend.events, "画面恢复后必须继续正常输出"
+    assert ("RELEASE_ALL",) in backend.events
     assert backend.held_keys == frozenset({"right"})

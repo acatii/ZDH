@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from arbiter.arbiter import Arbiter, ArbiterContext
@@ -220,6 +222,8 @@ def _snapshot(
     vx: float = 0.0,
     lie: bool = False,
     stale: bool = False,
+    blind: bool = False,
+    blind_duration: float = 0.0,
 ) -> WorldSnapshot:
     player = DetectionBox("player", 100, 100, 120, 140, 0.9, "test")
     targets: list[DetectionBox] = [player]
@@ -240,8 +244,8 @@ def _snapshot(
         vx=vx,
         vy=0.0,
         loc_source="test",
-        is_blind=False,
-        blind_duration=0.0,
+        is_blind=blind,
+        blind_duration=blind_duration,
         hp_ratio=hp,
         mp_ratio=mp,
         targets=tuple(targets),
@@ -265,6 +269,52 @@ def _memory_with_safe_spot(node_id: str = "p_right", x: float = 520.0, visits: i
     for index in range(visits):
         memory.observe(node_id, x, [], now=float(index))
     return memory
+
+
+# ---------------- 血量未知保护 ----------------
+
+def test_hp_unknown_forces_emergency_stop_without_potion_failures():
+    skills = _basic_skills()
+    arbiter = Arbiter()
+    arbiter.bind(_context(skills))
+
+    unknown = replace(_snapshot(hp=-1.0), debug_meta={"hp_unknown": True})
+    intent = arbiter.decide(unknown, now=1.0)
+    assert intent.intent_type == "emergency_stop"
+    assert "血量未知" in intent.reason
+    assert arbiter.state.failed_potions == 0, "血量未知不得计入喝药失败"
+
+    negative = _snapshot(hp=-1.0)
+    intent_negative = arbiter.decide(negative, now=1.05)
+    assert intent_negative.intent_type == "emergency_stop"
+    assert "血量未知" in intent_negative.reason
+    assert arbiter.state.failed_potions == 0
+
+    recovered = _snapshot(hp=0.8, monsters=((60.0, 0.0),))
+    intent_recovered = arbiter.decide(recovered, now=1.1)
+    assert intent_recovered.intent_type != "emergency_stop", "恢复有效血量后必须自动放行"
+    assert arbiter.state.failed_potions == 0
+
+
+# ---------------- 定位盲区超时保护 ----------------
+
+def test_blind_timeout_floor_allows_inertia_then_hard_stops():
+    skills = _basic_skills()
+    arbiter = Arbiter()
+    arbiter.bind(_context(skills))
+
+    short_blind = _snapshot(monsters=((60.0, 0.0),), blind=True, blind_duration=0.10)
+    intent_short = arbiter.decide(short_blind, now=1.0)
+    assert intent_short.intent_type != "emergency_stop", "短盲区必须允许惯性推演继续"
+
+    expired = _snapshot(blind=True, blind_duration=0.25)
+    intent_expired = arbiter.decide(expired, now=1.2)
+    assert intent_expired.intent_type == "emergency_stop"
+    assert "盲区" in intent_expired.reason
+
+    recovered = _snapshot(monsters=((60.0, 0.0),))
+    intent_recovered = arbiter.decide(recovered, now=1.4)
+    assert intent_recovered.intent_type != "emergency_stop", "恢复定位后必须自动放行"
 
 
 # ---------------- 配置护栏 ----------------

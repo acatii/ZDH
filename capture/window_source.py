@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 RECT = tuple[int, int, int, int]
 GrabFn = Callable[[RECT], np.ndarray | None]
+DEFAULT_LOG_DEDUP_SEC = 5.0
 
 _GRAB_DEPENDENCY_HINT = (
     "缺少抓屏依赖：请先执行 pip install mss（推荐）或 pip install pillow 后重试"
@@ -112,6 +113,8 @@ class WindowFrameSource(FrameSource):
         self._frame_seq = 0
         self._closed = False
         self._sct = None
+        self._window_lost = False
+        self._last_log_at: dict[str, float] = {}
 
         if grab_fn is None:
             self._grab_fn: GrabFn = self._build_default_grabber()
@@ -152,6 +155,15 @@ class WindowFrameSource(FrameSource):
 
     # ---------------- 采集 ----------------
 
+    def _log_dedup(self, key: str, message: str, *args: object) -> None:
+        """同一 key 在 DEFAULT_LOG_DEDUP_SEC 内最多打印一次警告，避免每帧刷屏。"""
+        now = time.monotonic()
+        last = self._last_log_at.get(key)
+        if last is not None and now - last < DEFAULT_LOG_DEDUP_SEC:
+            return
+        self._last_log_at[key] = now
+        logger.warning(message, *args)
+
     def read_frame(self) -> FramePacket | None:
         if self._closed:
             return None
@@ -163,7 +175,7 @@ class WindowFrameSource(FrameSource):
         try:
             image = self._grab_fn(rect)
         except Exception as exc:  # 抓屏属于系统边界，失败必须显式记录后安全返回
-            logger.warning("窗口抓屏失败（hwnd=%s）：%s", self._hwnd, exc)
+            self._log_dedup("grab_error", "窗口抓屏失败（hwnd=%s）：%s", self._hwnd, exc)
             return None
         if image is None or image.size == 0:
             return None
@@ -183,13 +195,28 @@ class WindowFrameSource(FrameSource):
         )
 
     def _resolve_rect(self) -> RECT | None:
+        """窗口丢失/恢复状态机：进入与退出各只打印一次，等待期间不重复告警。"""
+        rect = self._resolve_rect_raw()
+        if rect is None:
+            if not self._window_lost:
+                self._window_lost = True
+                logger.warning(
+                    "未找到游戏窗口或窗口已最小化（标题=%r），进入等待恢复状态",
+                    self._window_title,
+                )
+            return None
+        if self._window_lost:
+            self._window_lost = False
+            logger.info("游戏窗口已恢复（标题=%r），继续采集", self._window_title)
+        return rect
+
+    def _resolve_rect_raw(self) -> RECT | None:
         if self._client_rect_fn is not None:
             return self._validate_rect(self._client_rect_fn())
 
         if self._hwnd is None:
             self._hwnd = _find_hwnd_by_title(self._window_title)
             if self._hwnd is None:
-                logger.warning("未找到标题含 %r 的窗口", self._window_title)
                 return None
 
         rect = _client_rect(self._hwnd)
