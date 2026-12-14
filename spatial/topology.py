@@ -55,7 +55,7 @@ class TopologyEdge:
 
 
 class MapTopology:
-    """地图骨架图：节点吸附 + A* 最短路。"""
+    """地图骨架图：节点吸附 + A* 最短路 + 全点对静态代价缓存。"""
 
     def __init__(
         self,
@@ -79,6 +79,41 @@ class MapTopology:
                 raise ValueError(f"边引用了未知平台：{edge.edge_id}")
             self._edges[edge.edge_id] = edge
             self._outgoing[edge.from_node].append(edge)
+
+        # 静态全点对最小代价：Floyd-Warshall 一次算好，供选点做 O(1) 路程评估
+        self._all_pairs_cost: dict[tuple[str, str], float] = self._build_all_pairs_cost()
+
+    def _build_all_pairs_cost(self) -> dict[tuple[str, str], float]:
+        node_ids = tuple(self._nodes)
+        inf = float("inf")
+        dist: dict[tuple[str, str], float] = {
+            (src, dst): inf for src in node_ids for dst in node_ids
+        }
+        for node_id in node_ids:
+            dist[(node_id, node_id)] = 0.0
+        for edge in self._edges.values():
+            key = (edge.from_node, edge.to_node)
+            if edge.base_cost < dist[key]:
+                dist[key] = edge.base_cost
+
+        for mid in node_ids:
+            for src in node_ids:
+                src_mid = dist[(src, mid)]
+                if src_mid == inf:
+                    continue
+                for dst in node_ids:
+                    mid_dst = dist[(mid, dst)]
+                    if mid_dst == inf:
+                        continue
+                    candidate = src_mid + mid_dst
+                    if candidate < dist[(src, dst)]:
+                        dist[(src, dst)] = candidate
+
+        return {
+            key: value
+            for key, value in dist.items()
+            if value < inf and key[0] != key[1]
+        }
 
     # ---------------- 加载 ----------------
 
@@ -110,7 +145,14 @@ class MapTopology:
             ]
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"地图骨架 JSON 非法：{exc}") from exc
-        return cls(nodes, edges, map_id=str(data.get("map_id", "")))
+
+        base = cls(nodes, edges, map_id=str(data.get("map_id", "")))
+        if not bool(data.get("auto_derive_drops", False)):
+            return base
+        derived = base.derive_drop_edges()
+        if not derived:
+            return base
+        return cls(nodes, [*edges, *derived], map_id=base.map_id)
 
     @classmethod
     def from_json_file(cls, path: str) -> MapTopology:
@@ -132,6 +174,81 @@ class MapTopology:
 
     def node(self, node_id: str) -> PlatformNode | None:
         return self._nodes.get(node_id)
+
+    def min_cost(self, from_node_id: str, to_node_id: str) -> float | None:
+        """静态全点对最小代价；同平台 0.0，未知平台或不可达返回 None。"""
+        if from_node_id not in self._nodes or to_node_id not in self._nodes:
+            return None
+        if from_node_id == to_node_id:
+            return 0.0
+        return self._all_pairs_cost.get((from_node_id, to_node_id))
+
+    # ---------------- 自动下跳推导 ----------------
+
+    def derive_drop_edges(
+        self,
+        max_drop_dy: float = 220.0,
+        min_overlap_x: float = 20.0,
+        base_cost: float = 1.2,
+    ) -> list[TopologyEdge]:
+        """由平台几何自动推导可穿透下跳边（action="drop_down"），不改动当前图。
+
+        条件：上层平台 pass_through=True；下方平台落差 0 < dy <= max_drop_dy；
+        x 区间重叠宽度 >= min_overlap_x；且 A -> B 尚无现成下跳边。
+        触发区间取重叠区间，落点取重叠区间中点。
+        """
+        if max_drop_dy <= 0:
+            raise ValueError(f"最大下跳落差必须为正：{max_drop_dy}")
+        if min_overlap_x <= 0:
+            raise ValueError(f"最小重叠宽度必须为正：{min_overlap_x}")
+        if base_cost <= 0:
+            raise ValueError(f"下跳边代价必须为正：{base_cost}")
+
+        existing_drop_pairs = {
+            (edge.from_node, edge.to_node)
+            for edge in self._edges.values()
+            if edge.action == "drop_down"
+        }
+        used_ids = set(self._edges)
+        derived: list[TopologyEdge] = []
+
+        for upper in self._nodes.values():
+            if not upper.pass_through:
+                continue
+            for lower in self._nodes.values():
+                if upper.node_id == lower.node_id:
+                    continue
+                drop_dy = lower.y - upper.y
+                if not 0.0 < drop_dy <= max_drop_dy:
+                    continue
+                overlap_lo = max(upper.x_min, lower.x_min)
+                overlap_hi = min(upper.x_max, lower.x_max)
+                if overlap_hi - overlap_lo < min_overlap_x:
+                    continue
+                if (upper.node_id, lower.node_id) in existing_drop_pairs:
+                    continue
+
+                edge_id = f"auto_drop_{upper.node_id}_{lower.node_id}"
+                suffix = 2
+                while edge_id in used_ids:
+                    edge_id = f"auto_drop_{upper.node_id}_{lower.node_id}_{suffix}"
+                    suffix += 1
+                used_ids.add(edge_id)
+                derived.append(
+                    TopologyEdge(
+                        edge_id=edge_id,
+                        from_node=upper.node_id,
+                        to_node=lower.node_id,
+                        action="drop_down",
+                        trigger_x_min=overlap_lo,
+                        trigger_x_max=overlap_hi,
+                        target_x=(overlap_lo + overlap_hi) / 2.0,
+                        base_cost=base_cost,
+                    )
+                )
+
+        derived.sort(key=lambda edge: edge.edge_id)
+        return derived
 
     def locate_node(
         self,
