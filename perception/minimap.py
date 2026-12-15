@@ -612,7 +612,7 @@ class WhiteFrameDetector:
         edge_fraction = self._edge_fraction(white_mask, frame_box)
         dark_fraction = self._dark_fraction(gray, frame_box)
         if edge_fraction >= WHITE_MIN_EDGE_FRACTION and dark_fraction >= WHITE_MIN_DARK_FRACTION:
-            logger.info(
+            logger.debug(
                 "白框本帧未检出，复用上一帧内容区（edge=%.2f dark=%.2f）", edge_fraction, dark_fraction
             )
             x1, y1, x2, y2 = self._last_box
@@ -733,7 +733,7 @@ class YellowDotTracker:
                 self._miss_count = 0
                 logger.info("黄点连续低分，已通过质检重新缓存模板")
                 return self._to_box(relocked, offset_x, offset_y, 1.0, "minimap_dot_relock")
-        logger.info("黄点匹配失败：连续 miss=%d", self._miss_count)
+        logger.debug("黄点匹配失败：连续 miss=%d", self._miss_count)
         return None
 
     # ---------------- 候选提取 ----------------
@@ -791,7 +791,7 @@ class YellowDotTracker:
                 return box
 
         self._pending = updated
-        logger.info("黄点多候选（%d 个），挂起鉴伪等待运动确认", len(candidates))
+        logger.debug("黄点多候选（%d 个），挂起鉴伪等待运动确认", len(candidates))
         return None
 
     def _fallback_by_radius(
