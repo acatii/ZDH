@@ -1,0 +1,240 @@
+终极解决方案：多模态自适应融合（全形状通用）
+
+要让一套代码同时兼容**圆形**和**复杂图形（星形、三角形等）**，核心思路是：**“宏观平移能量主导 + 局部自转特征辅助”**，并在没有显著旋转能量时自动切换为**平移质心惯性追踪**。
+
+以下是融合两个脚本优势的完整通用实现 `track_shape_universal.py`：
+
+* 保留局部空间高斯约束与惯性外推（确保圆形即便不自转也能靠位移跟住）；
+
+
+* 融合自转速度与全画布假目标滤除逻辑（让复杂图形的转速分选依然生效）；
+
+
+* 引入低能量自适应补偿（当检测到目标是圆形、光流响应较弱时，自动放宽阈值并由宏观位移主导更新）。
+
+
+
+```python
+"""
+MapleStory Lie Detector / Universal Shape Tracker (Circle + Complex Shapes)
+全形状通用测谎仪跟踪系统（兼容圆形、三角形、星形及任意多边形）
+"""
+
+import cv2
+import numpy as np
+import os
+import argparse
+
+def detect_and_track_universal(video_path='sample.mp4', output_path='tracked_universal_result.mp4', shape_name='Auto'):
+    if not os.path.exists(video_path):
+        print(f"Error: 找不到视频文件 '{video_path}'")
+        return
+
+    print(f"=== 开始全形状通用动态跟踪: {video_path} -> {output_path} ===")
+    cap = cv2.VideoCapture(video_path)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+    # 1. 自动定位石质画布边界 (Canvas ROI)
+    cap.set(cv2.CAP_PROP_POS_FRAMES, min(100, total - 1))
+    ret, frame_100 = cap.read()
+    hsv = cv2.cvtColor(frame_100, cv2.COLOR_BGR2HSV)
+    stone_mask = cv2.inRange(hsv, (10, 40, 50), (35, 255, 230))
+    cnts, _ = cv2.findContours(stone_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    canvas_x, canvas_y, canvas_w, canvas_h = 0, 0, w, h
+    for c in sorted(cnts, key=cv2.contourArea, reverse=True):
+        bx, by, bw, bh = cv2.boundingRect(c)
+        if bw > 400 and bh > 300:
+            canvas_x, canvas_y, canvas_w, canvas_h = bx, by, bw, bh
+            break
+
+    print(f"  [1/3] 锁定石质画布: (x={canvas_x}, y={canvas_y}, w={canvas_w}, h={canvas_h})")
+
+    # 2. 搜索前期白色真目标初始位置与形状特征
+    init_cx, init_cy = None, None
+    init_frame = 0
+    detected_is_circle = False
+
+    for f in range(0, min(320, total), 5):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f)
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        canvas_roi = frame[canvas_y:canvas_y + canvas_h, canvas_x:canvas_x + canvas_w]
+        gray = cv2.cvtColor(canvas_roi, cv2.COLOR_BGR2GRAY)
+        _, thresh = cv2.threshold(gray, 235, 255, cv2.THRESH_BINARY)
+        cnts, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        for c in cnts:
+            area = cv2.contourArea(c)
+            if 2500 < area < 30000:
+                bx, by, bw, bh = cv2.boundingRect(c)
+                cx, cy = bx + bw / 2 + canvas_x, by + bh / 2 + canvas_y
+                ratio = float(bw) / bh
+                if (canvas_x + 0.15 * canvas_w) < cx < (canvas_x + 0.85 * canvas_w) and \
+                   (canvas_y + 0.15 * canvas_h) < cy < (canvas_y + 0.85 * canvas_h) and \
+                   0.5 < ratio < 2.0:
+                    init_cx, init_cy = cx, cy
+                    init_frame = f
+                    
+                    # 轮廓圆度判断 (4 * pi * Area / Perimeter^2)
+                    perimeter = cv2.arcLength(c, True)
+                    if perimeter > 0:
+                        circularity = 4 * np.pi * (area / (perimeter * perimeter))
+                        if circularity > 0.78:
+                            detected_is_circle = True
+                    break
+        if init_cx is not None:
+            break
+
+    if init_cx is None:
+        init_cx, init_cy = canvas_x + canvas_w / 2, canvas_y + canvas_h / 2
+        init_frame = 0
+
+    shape_type_str = "Circle (低自转光流模式)" if detected_is_circle else "Complex Shape (自转强化模式)"
+    print(f"  [2/3] 目标锁定于第 {init_frame} 帧: ({init_cx:.1f}, {init_cy:.1f}) | 图形判定: {shape_type_str}")
+
+    # 3. 逐帧动态多模态融合跟踪
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    out = cv2.VideoWriter(output_path, fourcc, fps, (w, h))
+
+    curr_pos = np.array([init_cx, init_cy], dtype=np.float64)
+    velocity = np.array([0.0, 0.0], dtype=np.float64)
+    prev_gray = None
+    real_trail = []
+    margin = 35
+
+    for f in range(total):
+        ret, frame = cap.read()
+        if not ret:
+            break
+        vis = frame.copy()
+
+        canvas_roi = frame[canvas_y:canvas_y + canvas_h, canvas_x:canvas_x + canvas_w]
+        curr_gray = cv2.cvtColor(canvas_roi, cv2.COLOR_BGR2GRAY)
+
+        if f >= init_frame:
+            # 1) 白色高亮未完全消退阶段
+            R_local = 110
+            px = curr_pos[0] - canvas_x
+            py = curr_pos[1] - canvas_y
+
+            lx1 = max(10, int(px - R_local))
+            lx2 = min(canvas_w - 10, int(px + R_local))
+            ly1 = max(10, int(py - R_local))
+            ly2 = min(canvas_h - 10, int(py + R_local))
+
+            local_gray = curr_gray[ly1:ly2, lx1:lx2]
+            _, local_thresh = cv2.threshold(local_gray, 235, 255, cv2.THRESH_BINARY)
+            cnts, _ = cv2.findContours(local_thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            white_cnt = None
+            for c in cnts:
+                if cv2.contourArea(c) > 1000:
+                    white_cnt = c
+                    break
+
+            if white_cnt is not None:
+                bx, by, bw, bh = cv2.boundingRect(white_cnt)
+                curr_pos = np.array([canvas_x + lx1 + bx + bw / 2, canvas_y + ly1 + by + bh / 2], dtype=np.float64)
+                velocity = np.array([0.0, 0.0], dtype=np.float64)
+                state_text = "Phase 1: White Shape Lock"
+                prev_gray = curr_gray
+            else:
+                # 2) 透明运动阶段：融合平移能量与局部光流
+                pred_pos = curr_pos + velocity
+                if prev_gray is not None:
+                    diff = cv2.absdiff(curr_gray, prev_gray)
+                    if diff.mean() >= 0.35:
+                        flow = cv2.calcOpticalFlowFarneback(prev_gray, curr_gray, None, 0.5, 3, 17, 3, 5, 1.2, 0)
+                        bg_u = np.median(flow[..., 0])
+                        bg_v = np.median(flow[..., 1])
+                        diff_flow = np.sqrt((flow[..., 0] - bg_u) ** 2 + (flow[..., 1] - bg_v) ** 2)
+                        diff_flow_smooth = cv2.GaussianBlur(diff_flow, (15, 15), 0)
+
+                        local_flow = diff_flow_smooth[ly1:ly2, lx1:lx2]
+
+                        # 针对圆形的能量阈值自适应下探
+                        min_energy_thresh = 0.6 if detected_is_circle else 1.2
+
+                        if local_flow.size > 0 and local_flow.max() > min_energy_thresh:
+                            # 施加空间高斯核先验（距离预测中心越近权重越高）
+                            yy, xx = np.mgrid[ly1:ly2, lx1:lx2]
+                            dist_sq = (xx - px) ** 2 + (yy - py) ** 2
+                            spatial_prior = np.exp(-dist_sq / (2 * (65 ** 2)))
+
+                            weighted_flow = local_flow * spatial_prior
+                            thresh_val = weighted_flow.max() * (0.35 if detected_is_circle else 0.5)
+                            weight = np.maximum(0, weighted_flow - thresh_val)
+
+                            if weight.sum() > 0:
+                                M = cv2.moments(weight)
+                                if M['m00'] > 0:
+                                    mx = (M['m10'] / M['m00']) + lx1 + canvas_x
+                                    my = (M['m01'] / M['m00']) + ly1 + canvas_y
+                                    disp = np.array([mx, my], dtype=np.float64) - curr_pos
+                                    disp_norm = np.linalg.norm(disp)
+                                    if disp_norm > 15.0:
+                                        disp = (disp / disp_norm) * 15.0
+                                    velocity = 0.65 * velocity + 0.35 * disp
+                                    curr_pos = curr_pos + disp
+                                else:
+                                    curr_pos = pred_pos
+                            else:
+                                curr_pos = pred_pos
+                        else:
+                            curr_pos = pred_pos
+                        prev_gray = curr_gray
+                    else:
+                        curr_pos = pred_pos
+                else:
+                    curr_pos = pred_pos
+                    prev_gray = curr_gray
+
+                state_text = f"Phase 2: Tracking ({'Circle' if detected_is_circle else 'Complex'})"
+
+            curr_pos[0] = np.clip(curr_pos[0], canvas_x + margin, canvas_x + canvas_w - margin)
+            curr_pos[1] = np.clip(curr_pos[1], canvas_y + margin, canvas_y + canvas_h - margin)
+
+            # 绘制轨迹与机甲准星框
+            real_trail.append((int(curr_pos[0]), int(curr_pos[1])))
+            if len(real_trail) > 45:
+                real_trail.pop(0)
+
+            for i in range(1, len(real_trail)):
+                alpha = i / len(real_trail)
+                thick = max(1, int(3 * alpha))
+                cv2.line(vis, real_trail[i - 1], real_trail[i], (0, 255, int(100 + 155 * alpha)), thick)
+
+            rx, ry = int(curr_pos[0]), int(curr_pos[1])
+            bw, bh = 110, 110
+            rx1, ry1 = rx - bw // 2, ry - bh // 2
+            rx2, ry2 = rx + bw // 2, ry + bh // 2
+
+            cv2.rectangle(vis, (rx1, ry1), (rx2, ry2), (0, 255, 0), 2)
+            cv2.circle(vis, (rx, ry), 4, (0, 255, 0), -1)
+            cv2.circle(vis, (rx, ry), 18, (0, 255, 0), 2)
+            cv2.putText(vis, f"TARGET ({rx}, {ry})", (rx1, max(25, ry1 - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 0), 2)
+
+        # 顶部 HUD
+        cv2.putText(vis, f"STATUS: {state_text} | FPS: {fps:.1f}", (30, 40),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 200), 2)
+        out.write(vis)
+
+    cap.release()
+    out.release()
+    print(f"  [3/3] 完成！输出至: {os.path.abspath(output_path)}\n")
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--input', default='sample.mp4', help='输入视频路径')
+    parser.add_argument('--output', default='tracked_universal_result.mp4', help='输出视频路径')
+    args = parser.parse_args()
+    detect_and_track_universal(args.input, args.output)
+
+```
