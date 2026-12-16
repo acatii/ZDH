@@ -9,9 +9,11 @@ import time
 
 import cv2
 import numpy as np
+import pytest
 
 import run_bot
 from capture.source import FrameSource
+from config.physics_profile import load_physics_profile
 from core.contracts import DetectionBox, FramePacket, WorldSnapshot
 from hardware.backend import MockInputBackend
 from runtime.hotkeys import (
@@ -23,6 +25,7 @@ from runtime.hotkeys import (
     check_hotkey_accessibility,
 )
 from runtime.runner import DefaultPerceptionAdapter
+from spatial.topology import MapTopology
 
 
 # ---------------- HotkeyToggle ----------------
@@ -77,7 +80,7 @@ class _StubPerceiver:
             captured_at=float(now),
             map_id=run_bot.DEFAULT_MAP_ID,
             world_x=50.0,
-            world_y=0.0,
+            world_y=560.0,
             vx=0.0,
             vy=0.0,
             loc_source="test",
@@ -134,6 +137,55 @@ def test_build_runner_rejects_real_mode_without_serial_port():
         assert "串口" in str(exc)
     else:  # pragma: no cover - 明确失败路径
         raise AssertionError("实机模式缺少串口必须显式报错")
+
+
+def test_build_runner_loads_default_map_skills_and_physics(tmp_path):
+    runner = run_bot.build_runner(
+        dry_run=True, frame_source=_FakeSource(), blackbox_dir=tmp_path
+    )
+
+    context = runner._arbiter._context
+    physics = load_physics_profile(run_bot.DEFAULT_PHYSICS_PATH)
+    assert runner._map_id == "default"
+    assert context is not None and context.physics is not None
+    assert context.pixel_scale_x == pytest.approx(physics.pixel_scale)
+    assert context.obs_lag_sec == pytest.approx(physics.obs_lag)
+    assert runner._executor._obs_lag_sec == pytest.approx(physics.obs_lag)
+    assert len(context.skills.attacks) == 4, "默认必须加载真实技能档案而非占位单技能"
+    assert context.skills.attack("slash") is not None
+
+
+def test_build_runner_degrades_when_default_skill_file_missing(tmp_path, caplog, monkeypatch):
+    monkeypatch.setattr(run_bot, "DEFAULT_SKILL_PATH", tmp_path / "missing_skill.json")
+
+    with caplog.at_level(logging.WARNING):
+        runner = run_bot.build_runner(
+            dry_run=True, frame_source=_FakeSource(), blackbox_dir=tmp_path
+        )
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("降级为内置单技能" in message for message in messages)
+    assert len(runner._arbiter._context.skills.attacks) == 1
+
+
+def test_build_runner_keeps_injected_topology_without_loading_default_map(tmp_path):
+    topology = MapTopology.from_dict(
+        {
+            "map_id": "custom_map",
+            "nodes": [{"node_id": "p0", "x_min": 0.0, "x_max": 100.0, "y": 50.0}],
+            "edges": [],
+        }
+    )
+
+    runner = run_bot.build_runner(
+        dry_run=True,
+        frame_source=_FakeSource(),
+        topology=topology,
+        map_id="custom_map",
+        blackbox_dir=tmp_path,
+    )
+
+    assert runner._map_id == "custom_map", "外部注入拓扑时不得被默认地图覆盖地图 ID"
 
 
 # ---------------- 识别器自动探测与降级 ----------------
@@ -196,7 +248,9 @@ def test_build_runner_logs_target_count_with_custom_detector(tmp_path, caplog):
     assert calls["count"] == 2
 
 
-def test_build_runner_warns_about_placeholder_map(tmp_path, caplog):
+def test_build_runner_warns_about_placeholder_map(tmp_path, caplog, monkeypatch):
+    monkeypatch.setattr(run_bot, "DEFAULT_MAP_PATH", tmp_path / "missing_default_map.json")
+
     with caplog.at_level(logging.WARNING):
         run_bot.build_runner(
             dry_run=True, frame_source=_FakeSource(), blackbox_dir=tmp_path

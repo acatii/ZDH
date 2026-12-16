@@ -1,0 +1,59 @@
+{
+  "map_id": "default",
+  "description": "内置默认地图骨架（三层两绳一门）：仅保证结构完整、可通过 MapTopology 校验",
+  "calibration_source": "内置估计（未实机标定）",
+  "notes": [
+    "坐标未实机标定：平台 x 区间、绳子 x、传送门触发点均为按常见布局估计的相对值（未实机标定）。",
+    "上线前必须用 python tools/calibrate_map.py --map-id default --output maps/default_map.json 实测替换。",
+    "未附带完整小地图美术资源（minimap_image）：滚动小地图配准默认关闭，跨图滚动会丢失定位。"
+  ],
+  "auto_derive_drops": true,
+  "nodes": [
+    { "node_id": "p0", "x_min": 0.0, "x_max": 1000.0, "y": 560.0, "pass_through": true },
+    { "node_id": "p1", "x_min": 120.0, "x_max": 460.0, "y": 400.0, "pass_through": true },
+    { "node_id": "p2", "x_min": 540.0, "x_max": 900.0, "y": 400.0, "pass_through": true },
+    { "node_id": "p3", "x_min": 200.0, "x_max": 780.0, "y": 240.0, "pass_through": true }
+  ],
+  "edges": [
+    {
+      "edge_id": "climb_p0_p1",
+      "from_node": "p0",
+      "to_node": "p1",
+      "action": "climb",
+      "trigger_x_min": 252.0,
+      "trigger_x_max": 268.0,
+      "target_x": 260.0,
+      "base_cost": 1.0
+    },
+    {
+      "edge_id": "climb_p0_p2",
+      "from_node": "p0",
+      "to_node": "p2",
+      "action": "climb",
+      "trigger_x_min": 692.0,
+      "trigger_x_max": 708.0,
+      "target_x": 700.0,
+      "base_cost": 1.0
+    },
+    {
+      "edge_id": "climb_p1_p3",
+      "from_node": "p1",
+      "to_node": "p3",
+      "action": "climb",
+      "trigger_x_min": 312.0,
+      "trigger_x_max": 328.0,
+      "target_x": 320.0,
+      "base_cost": 1.0
+    },
+    {
+      "edge_id": "portal_p3_p2",
+      "from_node": "p3",
+      "to_node": "p2",
+      "action": "portal",
+      "trigger_x_min": 690.0,
+      "trigger_x_max": 710.0,
+      "target_x": 700.0,
+      "base_cost": 2.0
+    }
+  ]
+}

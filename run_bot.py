@@ -17,6 +17,12 @@
     3. 两者都没有时不会主动攻击，日志会给出醒目警告。
     把模型放到 models/best.pt，或把怪物截图（png/jpg/bmp）放到 models/templates/ 即可。
 
+档案默认路径（缺失时给中文提示并安全降级，不会静默用猜测值）：
+    config/physics_profile.json  物理参数（tools/calibrate_physics.py --write 生成）
+    config/skills/warrior.json   技能射程/锁定/恢复（未实测项标「待实机标定」）
+    maps/default_map.json        平台/绳子/传送门骨架（未实机标定坐标已显式标注）
+    标定步骤见 docs/calibration_guide.md。
+
 热键：
     F9  暂停 / 恢复挂机（物理急停锁存时按 F9 解除并恢复）
     F10 优雅退出（收尾释放所有按键）
@@ -48,7 +54,19 @@ from arbiter.arbiter import Arbiter, ArbiterContext
 from capture.source import FrameSource
 from capture.window_source import WindowFrameSource
 from config.bot_config import BotConfig
-from config.skill_profile import AttackKind, AttackSkillSpec, JobSkillProfile
+from config.physics_profile import (
+    DEFAULT_PHYSICS_PATH,
+    PhysicsProfile,
+    load_physics_profile,
+)
+from config.skill_profile import (
+    DEFAULT_SKILL_PATH,
+    SKILL_STATUS_MEASURED,
+    AttackKind,
+    AttackSkillSpec,
+    JobSkillProfile,
+    load_job_profile,
+)
 from config.vitals import (
     DEFAULT_VITALS,
     VitalsProfile,
@@ -91,6 +109,7 @@ DEFAULT_STEP_INTERVAL_SEC = 0.03
 DEFAULT_MODEL_PATH = Path("models/best.pt")
 DEFAULT_TEMPLATE_DIR = Path("models/templates")
 DEFAULT_CONFIG_PATH = Path("config/default_bot.json")
+DEFAULT_MAP_PATH = Path("maps/default_map.json")
 VALID_MODES = ("standard", "advanced")
 
 TargetDetectorFn = Callable[[FramePacket], tuple[DetectionBox, ...]]
@@ -393,6 +412,11 @@ def _load_scroll_tracker(
     """按 JSON 中的 minimap_image 加载完整小地图，用于滚动配准。"""
     raw = map_data.get("minimap_image")
     if not isinstance(raw, str) or not raw:
+        logger.warning(
+            "地图未附带完整小地图美术资源（minimap_image 缺失）：滚动小地图配准已关闭，"
+            "滚动/切图后会丢失定位；请用 python tools/calibrate_map.py 生成小地图 PNG，"
+            "并在地图 JSON 中填写 minimap_image"
+        )
         return None
     candidates = [Path(map_path).resolve().parent / raw, Path(raw)]
     for candidate in candidates:
@@ -437,6 +461,9 @@ def build_runner(
     map_path: str | Path | None = None,
     config_path: str | Path | None = None,
     detect_interval: int | None = None,
+    physics_path: str | Path | None = None,
+    skill_path: str | Path | None = None,
+    physics: PhysicsProfile | None = None,
 ) -> BotRunner:
     """按参数装配完整 BotRunner；dry_run 时使用 MockInputBackend 不触碰真实键鼠。
 
@@ -478,24 +505,81 @@ def build_runner(
         )
     resolved_detect_interval = _resolve_detect_interval(detect_interval, config_data)
 
-    map_data = _load_map_data(map_path) if map_path is not None else None
+    resolved_map_path = Path(map_path) if map_path is not None else DEFAULT_MAP_PATH
+    map_data = _load_map_data(resolved_map_path) if map_path is not None else None
+    if map_data is None and topology is None:
+        if resolved_map_path.is_file():
+            map_data = _load_map_data(resolved_map_path)
+            logger.info("已加载默认地图：%s", resolved_map_path)
+        else:
+            logger.warning(
+                "⚠️ 默认地图不存在：%s，已降级为单平台占位地图（0~1000），不会爬绳或换层！"
+                "请先用 tools/calibrate_map.py 标定并放到该路径，或用 --map 指定真实地图",
+                resolved_map_path,
+            )
     resolved_map_id = map_id
     if map_data is not None:
         raw_map_id = str(map_data.get("map_id") or "").strip()
         if raw_map_id:
             resolved_map_id = raw_map_id
 
-    profile = skills if skills is not None else _default_skills()
+    resolved_physics = (
+        physics
+        if physics is not None
+        else load_physics_profile(physics_path if physics_path is not None else DEFAULT_PHYSICS_PATH)
+    )
+    measured_fields = resolved_physics.measured_fields()
+    logger.info(
+        "物理档案：%d/%d 字段已实测（obs_lag=%.3fs pixel_scale=%.3f 世界单位/像素）%s",
+        len(measured_fields),
+        len(resolved_physics.values),
+        resolved_physics.obs_lag,
+        resolved_physics.pixel_scale,
+        (
+            "；未实测量：" + ",".join(sorted(set(resolved_physics.values) - set(measured_fields)))
+            if len(measured_fields) < len(resolved_physics.values)
+            else ""
+        ),
+    )
+
+    profile = skills
+    if profile is None:
+        resolved_skill_path = Path(skill_path) if skill_path is not None else DEFAULT_SKILL_PATH
+        if resolved_skill_path.is_file():
+            profile, skill_statuses = load_job_profile(resolved_skill_path)
+            logger.info(
+                "已加载技能档案：%s（%d 个攻击技能）",
+                resolved_skill_path,
+                len(profile.attacks),
+            )
+            unverified = sorted(
+                skill_id
+                for skill_id, status in skill_statuses.items()
+                if status != SKILL_STATUS_MEASURED
+            )
+            if unverified:
+                logger.warning(
+                    "⚠️ 技能档案 %s 中 %d 个技能标注为「待实机标定」：%s；"
+                    "射程/施法锁定/恢复时间均为估计值，请按 docs/calibration_guide.md 实测后改为「实测」",
+                    resolved_skill_path,
+                    len(unverified),
+                    ",".join(unverified),
+                )
+        elif skill_path is not None:
+            raise ValueError(f"技能档案不存在：{resolved_skill_path}；请检查 --skills 路径")
+        else:
+            profile = _default_skills()
+            logger.warning(
+                "⚠️ 默认技能档案不存在：%s，已降级为内置单技能（a_default，射程为估计值）；"
+                "请放入职业档案或参考 docs/calibration_guide.md",
+                resolved_skill_path,
+            )
     if topology is not None:
         topo = topology
     elif map_data is not None:
         topo = MapTopology.from_dict(map_data)
     else:
         topo = MapTopology.from_dict(_default_topology_data(resolved_map_id))
-        logger.warning(
-            "⚠️ 当前使用单平台占位地图（0~1000），不会爬绳或换层！"
-            "请先用 tools/calibrate_map.py 标定并通过 --map 加载真实地图"
-        )
     config = (
         BotConfig.standard(resolved_map_id, profile)
         if mode == "standard"
@@ -539,7 +623,21 @@ def build_runner(
     scroll_tracker: MinimapScrollTracker | None = None
     if map_data is not None:
         calibrator = _build_calibrator(resolved_map_id, map_data.get("calibration"))
-        scroll_tracker = _load_scroll_tracker(map_data, map_path)
+        scroll_tracker = _load_scroll_tracker(map_data, resolved_map_path)
+        calibration_source = str(map_data.get("calibration_source") or "").strip()
+        if calibrator is None:
+            logger.warning(
+                "⚠️ 地图 %s 未提供可用标定（calibration 缺失或非法）：小地图像素→世界坐标换算已关闭，"
+                "只靠运动学推算；请用 python tools/calibrate_map.py 重新标定并写回地图 JSON",
+                resolved_map_id,
+            )
+        elif calibration_source and calibration_source != "实测":
+            logger.warning(
+                "⚠️ 地图 %s 的标定来源为「%s」：平台/绳子/传送门坐标未实机标定，"
+                "小地图内容尺寸不匹配时会触发脱图保护；请用 tools/calibrate_map.py 重新标定",
+                resolved_map_id,
+                calibration_source,
+            )
 
     if perceiver is None:
         logger.info(
@@ -575,8 +673,13 @@ def build_runner(
     logger.info("怪框推理间隔 detect_interval=%d", resolved_detect_interval)
 
     arbiter = Arbiter()
-    arbiter.bind(ArbiterContext(topology=topo, skills=profile, config=config))
-    executor = Executor(profile, config, rng=random.Random())
+    context = ArbiterContext(
+        topology=topo, skills=profile, config=config, physics=resolved_physics
+    )
+    arbiter.bind(context)
+    executor = Executor(
+        profile, config, obs_lag_sec=context.obs_lag_sec, rng=random.Random()
+    )
     watchdog = SafetyWatchdog(backend)
 
     pause_probe = manual_pause_probe
@@ -699,7 +802,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--map",
         default=None,
-        help="地图 JSON 路径（含拓扑与标定，可选 minimap_image 滚动小地图）",
+        help="地图 JSON 路径（含拓扑与标定，可选 minimap_image 滚动小地图；"
+        "不传则自动加载 maps/default_map.json）",
+    )
+    parser.add_argument(
+        "--skills",
+        default=None,
+        help="职业技能档案 JSON；不传则自动加载 config/skills/warrior.json",
+    )
+    parser.add_argument(
+        "--physics",
+        default=None,
+        help="物理参数档案 JSON；不传则自动加载 config/physics_profile.json",
     )
     parser.add_argument("--lie-template", default=None, help="可选测谎弹窗模板图路径")
     parser.add_argument(
@@ -806,6 +920,8 @@ def main(argv: list[str] | None = None) -> int:
             mp_roi=args.mp_roi,
             mp_hsv_range=args.mp_hsv,
             detect_interval=args.detect_interval,
+            skill_path=args.skills,
+            physics_path=args.physics,
         )
     except ValueError as exc:
         parser.error(str(exc))

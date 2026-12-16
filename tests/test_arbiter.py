@@ -9,6 +9,12 @@ import pytest
 from arbiter.arbiter import Arbiter, ArbiterContext
 from arbiter.state import FatigueMode
 from config.bot_config import BotConfig, ConfigMode
+from config.physics_profile import (
+    DEFAULT_OBS_LAG_SEC,
+    SOURCE_MEASURED,
+    PhysicsProfile,
+    default_physics_profile,
+)
 from config.skill_profile import (
     AttackKind,
     AttackSkillSpec,
@@ -830,3 +836,88 @@ def test_idle_pause_yields_to_emergency_and_lie_detection():
     assert emergency.priority == 0 and emergency.intent_type == "emergency_stop"
     assert survival.priority == 2 and survival.intent_type == "potion"
 
+
+# ---------------- 物理档案注入 ----------------
+
+def _physics_profile(**overrides: float) -> PhysicsProfile:
+    base = default_physics_profile()
+    values = dict(base.values)
+    sources = dict(base.sources)
+    for name, value in overrides.items():
+        values[name] = float(value)
+        sources[name] = SOURCE_MEASURED
+    return PhysicsProfile(
+        schema_version=base.schema_version,
+        values=values,
+        sources=sources,
+        degraded_fields=base.degraded_fields,
+    )
+
+
+def test_context_reads_pixel_scale_and_obs_lag_from_physics_profile():
+    skills = _basic_skills()
+    physics = _physics_profile(pixel_scale=2.5, obs_lag=0.12)
+    ctx = ArbiterContext(
+        topology=_topology(),
+        skills=skills,
+        config=BotConfig.standard(MAP_ID, skills),
+        physics=physics,
+    )
+
+    assert ctx.pixel_scale_x == pytest.approx(2.5)
+    assert ctx.pixel_scale_y == pytest.approx(2.5)
+    assert ctx.obs_lag_sec == pytest.approx(0.12)
+    assert ctx.physics is physics
+
+
+def test_context_explicit_values_override_physics_profile():
+    skills = _basic_skills()
+    ctx = ArbiterContext(
+        topology=_topology(),
+        skills=skills,
+        config=BotConfig.standard(MAP_ID, skills),
+        physics=_physics_profile(pixel_scale=2.5, obs_lag=0.12),
+        pixel_scale_x=3.0,
+        obs_lag_sec=0.02,
+    )
+
+    assert ctx.pixel_scale_x == pytest.approx(3.0)
+    assert ctx.pixel_scale_y == pytest.approx(2.5), "未显式给的 y 向仍取档案"
+    assert ctx.obs_lag_sec == pytest.approx(0.02)
+
+
+def test_context_without_profile_uses_schema_defaults_instead_of_magic_numbers():
+    skills = _basic_skills()
+    ctx = ArbiterContext(
+        topology=_topology(), skills=skills, config=BotConfig.standard(MAP_ID, skills)
+    )
+
+    assert ctx.pixel_scale_x == pytest.approx(default_physics_profile().pixel_scale)
+    assert ctx.obs_lag_sec == pytest.approx(DEFAULT_OBS_LAG_SEC)
+
+
+def test_context_rejects_non_positive_pixel_scale():
+    skills = _basic_skills()
+    with pytest.raises(ValueError, match="像素比例必须为正"):
+        ArbiterContext(
+            topology=_topology(),
+            skills=skills,
+            config=BotConfig.standard(MAP_ID, skills),
+            pixel_scale_x=0.0,
+        )
+
+
+def test_world_point_uses_profile_pixel_scale():
+    skills = _basic_skills()
+    ctx = ArbiterContext(
+        topology=_topology(),
+        skills=skills,
+        config=BotConfig.standard(MAP_ID, skills),
+        physics=_physics_profile(pixel_scale=2.0),
+    )
+    arbiter = Arbiter()
+    box = DetectionBox("monster", 112, 112, 128, 128, 0.8, "test")
+
+    point = arbiter._world_point(box, _snapshot(world=(50.0, 0.0)), ctx)
+
+    assert point == pytest.approx((70.0, 0.0)), "10px 偏移按档案比例放大为 20 世界单位"

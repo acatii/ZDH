@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 
 from arbiter.state import ArbiterState, FatigueMode
 from config.bot_config import BotConfig
+from config.physics_profile import PhysicsProfile, default_physics_profile
 from config.skill_profile import (
     AttackKind,
     AttackSkillSpec,
@@ -53,17 +54,36 @@ OTHER_PLAYER_LABELS = frozenset({"other_player", "player_other", "other"})
 
 @dataclass(frozen=True, slots=True)
 class ArbiterContext:
-    """裁决所需的只读上下文：地图、技能、配置，以及可选的记忆/锁存。"""
+    """裁决所需的只读上下文：地图、技能、配置、物理档案，以及可选的记忆/锁存。
+
+    pixel_scale 与 obs_lag 不再硬编码：优先取显式入参，其次取物理档案，
+    档案缺失时退到内置估计档案（其来源已标记为「内置估计」并由加载器告警）。
+    """
 
     topology: MapTopology
     skills: JobSkillProfile
     config: BotConfig
     memory: MapExperienceMemory | None = None
     latch: PathLatch | None = None
-    pixel_scale_x: float = 1.0
-    pixel_scale_y: float = 1.0
+    physics: PhysicsProfile | None = None
+    pixel_scale_x: float | None = None
+    pixel_scale_y: float | None = None
+    obs_lag_sec: float | None = None
     goal_x: float | None = None
     goal_y: float | None = None
+
+    def __post_init__(self) -> None:
+        baseline = self.physics if self.physics is not None else default_physics_profile()
+        scale_x = baseline.pixel_scale if self.pixel_scale_x is None else float(self.pixel_scale_x)
+        scale_y = baseline.pixel_scale if self.pixel_scale_y is None else float(self.pixel_scale_y)
+        lag = baseline.obs_lag if self.obs_lag_sec is None else float(self.obs_lag_sec)
+        if scale_x <= 0.0 or scale_y <= 0.0:
+            raise ValueError(f"像素比例必须为正：pixel_scale=({scale_x}, {scale_y})")
+        if lag < 0.0:
+            raise ValueError(f"观测延迟不得为负：obs_lag_sec={lag}")
+        object.__setattr__(self, "pixel_scale_x", scale_x)
+        object.__setattr__(self, "pixel_scale_y", scale_y)
+        object.__setattr__(self, "obs_lag_sec", lag)
 
 
 class Arbiter:

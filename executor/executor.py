@@ -14,6 +14,7 @@ import logging
 import random
 
 from config.bot_config import BotConfig
+from config.physics_profile import DEFAULT_OBS_LAG_SEC
 from config.skill_profile import JobSkillProfile
 from core.contracts import ActionIntent, InputCommand, WorldSnapshot
 from core.failcodes import FailCode
@@ -53,7 +54,7 @@ class Executor:
         self,
         skills: JobSkillProfile,
         config: BotConfig,
-        obs_lag_sec: float = 0.04,
+        obs_lag_sec: float = DEFAULT_OBS_LAG_SEC,
         rng: random.Random | None = None,
     ) -> None:
         self._skills = skills
