@@ -1048,4 +1048,3 @@ class PathLatch:
             return None
         self._path = planned
         return list(planned)
-
