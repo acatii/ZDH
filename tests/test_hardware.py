@@ -290,3 +290,60 @@ def test_serial_reader_logs_replies_and_triggers_physical_estop(caplog):
     assert any("控制板回报异常：E:pulse_full" in message for message in messages)
     assert any("控制板回报异常：E:physical_estop" in message for message in messages)
     backend.close()
+
+
+# ---------------- 物理急停回话 → BotRunner 接线 ----------------
+
+def test_physical_estop_relay_calls_runner_and_force_pauses():
+    import run_bot
+
+    calls: list[str] = []
+
+    class _StubRunner:
+        def request_estop(self, reason: str) -> bool:
+            calls.append(reason)
+            return True
+
+    class _StubHotkeys:
+        paused = False
+
+        def force_pause(self) -> None:
+            self.paused = True
+
+    hotkeys = _StubHotkeys()
+    relay = run_bot.PhysicalEstopRelay(hotkeys=hotkeys)
+    relay.bind(_StubRunner())
+
+    fake = FakeTalkingSerial()
+    backend = LeonardoSerialBackend(
+        port="COM_TEST", serial_port=fake, on_physical_estop=relay
+    )
+    try:
+        fake.push("E:physical_estop")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not calls:
+            time.sleep(0.01)
+    finally:
+        backend.close()
+
+    assert calls and "physical_estop" in calls[0]
+    assert hotkeys.paused is True, "物理急停后必须强制进入暂停，等待 F9 恢复"
+
+
+def test_physical_estop_before_runner_bind_is_delivered():
+    import run_bot
+
+    calls: list[str] = []
+
+    class _StubRunner:
+        def request_estop(self, reason: str) -> bool:
+            calls.append(reason)
+            return True
+
+    relay = run_bot.PhysicalEstopRelay()
+    relay("E:physical_estop")
+    assert calls == []
+
+    relay.bind(_StubRunner())
+    assert calls and "physical_estop" in calls[0], "早到的急停必须在绑定后补发"
+

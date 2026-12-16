@@ -126,3 +126,69 @@ def test_stop_halts_protection_thread():
     mark = len(backend.events)
     _spin(0.12)
     assert backend.events[mark:] == [], "看门狗停止后仍在发事件"
+
+
+# ---------------- 软/硬超时分级 ----------------
+
+def test_soft_timeout_does_not_release_until_hard_timeout():
+    backend = MockInputBackend()
+    watchdog = SafetyWatchdog(
+        backend,
+        main_timeout_sec=0.05,
+        hard_timeout_sec=0.25,
+        heartbeat_interval_sec=0.01,
+        poll_interval_sec=0.005,
+    )
+    watchdog.start()
+    try:
+        _spin(0.12)
+        assert ("RELEASE_ALL",) not in backend.events, (
+            "软超时只应告警，给同步推理慢帧留宽限，不得每帧松手"
+        )
+
+        assert _wait_until(
+            lambda: ("RELEASE_ALL",) in backend.events, timeout=1.0
+        ), "硬超时持续静默必须全释放"
+    finally:
+        watchdog.stop()
+
+
+def test_hard_timeout_releases_only_once_per_episode():
+    backend = MockInputBackend()
+    watchdog = SafetyWatchdog(
+        backend,
+        main_timeout_sec=0.03,
+        hard_timeout_sec=0.08,
+        heartbeat_interval_sec=0.01,
+        poll_interval_sec=0.005,
+    )
+    watchdog.start()
+    try:
+        assert _wait_until(lambda: ("RELEASE_ALL",) in backend.events, timeout=1.0)
+        mark = len(backend.events)
+        _spin(0.10)
+        assert backend.events[mark:].count(("RELEASE_ALL",)) == 0, (
+            "同一静默episode 不允许每 20ms 重复全释放刷串口"
+        )
+    finally:
+        watchdog.stop()
+
+
+def test_clear_estop_resumes_heartbeat():
+    backend = MockInputBackend()
+    watchdog = SafetyWatchdog(
+        backend, main_timeout_sec=0.5, heartbeat_interval_sec=0.01
+    )
+    watchdog.start()
+    try:
+        watchdog.trigger_estop("物理急停测试")
+        assert _wait_until(lambda: ("RELEASE_ALL",) in backend.events)
+        watchdog.clear_estop()
+        assert watchdog.is_estopped is False
+
+        mark = len(backend.events)
+        assert _wait_until(
+            lambda: ("HEARTBEAT",) in backend.events[mark:], timeout=1.0
+        ), "解除急停后必须恢复心跳"
+    finally:
+        watchdog.stop()
