@@ -9,6 +9,12 @@ import pytest
 from arbiter.arbiter import Arbiter, ArbiterContext
 from arbiter.state import FatigueMode
 from config.bot_config import BotConfig, ConfigMode
+from config.physics_profile import (
+    DEFAULT_OBS_LAG_SEC,
+    SOURCE_MEASURED,
+    PhysicsProfile,
+    default_physics_profile,
+)
 from config.skill_profile import (
     AttackKind,
     AttackSkillSpec,
@@ -382,7 +388,7 @@ def test_p0_fires_when_potions_keep_failing():
     priorities = [arbiter.decide(snapshot, now=t, context=ctx).priority for t in (0.0, 0.6, 1.2, 1.8, 2.4)]
     final = arbiter.decide(snapshot, now=3.0, context=ctx)
 
-    assert priorities[0] == 1
+    assert priorities[0] == 2
     assert 0 in priorities
     assert final.priority == 0
     assert final.intent_type == "emergency_stop"
@@ -393,8 +399,9 @@ def test_low_hp_triggers_potion_pulse():
     arbiter = Arbiter()
     intent = arbiter.decide(_snapshot(hp=0.3, mp=1.0), now=0.0, context=_context(_basic_skills()))
 
-    assert intent.priority == 1
+    assert intent.priority == 2
     assert intent.intent_type == "potion"
+    assert intent.force_preempt is False, "喝药必须作为旁路动作，不得抢占原子动作"
     assert intent.side_actions == ("1",)
 
 
@@ -404,8 +411,77 @@ def test_lie_detection_yields_without_attacking():
 
     intent = arbiter.decide(snapshot, now=0.0, context=_context(_basic_skills()))
 
-    assert intent.priority == 3
+    assert intent.priority == 1
     assert intent.intent_type == "yield"
+    assert intent.debug_meta["fail_code"] == "F003_LIE_DETECT"
+
+
+def test_priority_matrix_emergency_lie_potion_unstuck_combat_idle():
+    """P0 急停 > P1 测谎 > P2 喝药 > P3 脱困 > P4 战斗 > P5 待机。"""
+    from arbiter.arbiter import (
+        P0_EMERGENCY,
+        P1_YIELD,
+        P2_SURVIVAL,
+        P3_UNSTUCK,
+        P4_COMBAT,
+        P5_IDLE,
+    )
+
+    assert (
+        P0_EMERGENCY
+        < P1_YIELD
+        < P2_SURVIVAL
+        < P3_UNSTUCK
+        < P4_COMBAT
+        < P5_IDLE
+    )
+
+    skills = _basic_skills()
+    emergency = Arbiter().decide(
+        _snapshot(map_id="kerning", hp=0.1, lie=True),
+        now=0.0,
+        context=_context(skills),
+    )
+    lie = Arbiter().decide(
+        _snapshot(hp=0.1, monsters=((50.0, 0.0),), lie=True),
+        now=0.0,
+        context=_context(skills),
+    )
+    potion = Arbiter().decide(
+        _snapshot(hp=0.1, monsters=((50.0, 0.0),)),
+        now=0.0,
+        context=_context(skills),
+    )
+    attack = Arbiter().decide(
+        _snapshot(monsters=((50.0, 0.0),)), now=0.0, context=_context(skills)
+    )
+
+    config = BotConfig.advanced(
+        MAP_ID,
+        skills,
+        overrides={
+            "safety.stuck_timeout_sec": 1.0,
+            "fatigue.energy_drain_per_sec": 0.0,
+            "humanize.idle_pause_probability": 0.0,
+        },
+    )
+    ctx = _context(skills, config=config)
+    stuck_arbiter = Arbiter()
+    stuck_arbiter.decide(_snapshot(), now=0.0, context=ctx)
+    stuck_arbiter.decide(_snapshot(), now=1.0, context=ctx)
+    unstuck = stuck_arbiter.decide(_snapshot(), now=2.1, context=ctx)
+
+    idle = Arbiter().decide(
+        _snapshot(world=(9999.0, 9999.0), hp=1.0), now=0.0, context=_context(skills)
+    )
+
+    assert emergency.intent_type == "emergency_stop" and emergency.priority == 0
+    assert lie.intent_type == "yield" and lie.priority == 1
+    assert potion.intent_type == "potion" and potion.priority == 2
+    assert unstuck.intent_type == "unstuck" and unstuck.priority == 3
+    assert unstuck.debug_meta["fail_code"] == "F001_STUCK"
+    assert attack.intent_type == "attack" and attack.priority == 4
+    assert idle.intent_type == "idle" and idle.priority == 5
 
 
 # ---------------- 战斗与技能 ----------------
@@ -447,7 +523,7 @@ def test_dash_is_blocked_near_cliff_edge():
 
 def test_sequence_combo_casts_followup_inside_window():
     arbiter = Arbiter()
-    ctx = _context(_combo_skills())
+    ctx = _context(_combo_skills(), config=_steady_config(_combo_skills()))
     monsters = ((40.0, 0.0), (70.0, 0.0), (100.0, 0.0))
     snapshot = _snapshot(monsters=monsters)
 
@@ -460,7 +536,7 @@ def test_sequence_combo_casts_followup_inside_window():
 
 def test_stack_unlock_combo_spams_followup_after_full_stacks():
     arbiter = Arbiter()
-    ctx = _context(_combo_skills())
+    ctx = _context(_combo_skills(), config=_steady_config(_combo_skills()))
     snapshot = _snapshot(monsters=((50.0, 0.0),))
 
     first = arbiter.decide(snapshot, now=0.0, context=ctx)
@@ -512,7 +588,7 @@ def test_pet_feed_due_joins_side_actions():
     assert "pet_feed" in intent.side_actions
 
 
-def test_fatigue_rests_at_safe_spot_after_boundary_yield():
+def test_fatigue_rests_in_place_after_boundary_yield():
     memory = _memory_with_safe_spot()
     ctx = _context(_basic_skills(), memory=memory)
     arbiter = Arbiter(initial_energy=0.1)
@@ -521,8 +597,9 @@ def test_fatigue_rests_at_safe_spot_after_boundary_yield():
 
     assert arbiter.state.mode is FatigueMode.RESTING
     assert intent.intent_type == "rest"
-    assert intent.target_id == "p_right"
-    assert intent.target_x == pytest.approx(550.0)
+    assert intent.target_x is None, "就地休息不得再走向安全点"
+    assert intent.target_y is None
+    assert intent.target_id == "p_left"
 
 
 def test_rest_yields_to_nearby_monster():
@@ -536,7 +613,7 @@ def test_rest_yields_to_nearby_monster():
     assert intent.intent_type == "attack"
 
 
-def test_damage_interrupts_rest_and_penalizes_safe_spot():
+def test_damage_interrupts_rest_and_starts_clear_cooldown():
     memory = _memory_with_safe_spot()
     ctx = _context(_basic_skills(), memory=memory)
     arbiter = Arbiter(initial_energy=0.1)
@@ -547,7 +624,11 @@ def test_damage_interrupts_rest_and_penalizes_safe_spot():
     intent = arbiter.decide(_snapshot(hp=0.6, mp=1.0), now=1.0, context=ctx)
 
     assert arbiter.state.mode is not FatigueMode.RESTING
-    assert memory.pick_safe_rest_spot(50.0, 0.0, _topology()) is None
+    assert arbiter.state.rest_interrupts == 1
+    assert arbiter.state.last_rest_exit_reason == "monster"
+    assert arbiter.state.rest_cooldown_active(1.0) is True
+    # 就地休息不再占用记忆里的安全点，因此安全分不应被扣
+    assert memory.pick_safe_rest_spot(50.0, 0.0, _topology()) is not None
     assert intent.intent_type != "rest"
 
 
@@ -577,15 +658,18 @@ def test_blocked_edge_is_forgotten_after_ttl():
 # ---------------- Step 5A 补全 ----------------
 
 def _steady_config(skills: JobSkillProfile, **overrides) -> BotConfig:
-    """精力不消耗的稳定配置：便于观察战斗/走神等单点行为。"""
-    base = {"fatigue.energy_drain_per_sec": 0.0}
+    """精力不消耗、不走神的稳定配置：便于观察战斗/走位等单点行为。"""
+    base = {
+        "fatigue.energy_drain_per_sec": 0.0,
+        "humanize.idle_pause_probability": 0.0,
+    }
     base.update(overrides)
     return BotConfig.advanced(MAP_ID, skills, overrides=base)
 
 
 def test_stack_unlock_can_release_followup_twice_in_window():
     arbiter = Arbiter()
-    ctx = _context(_combo_skills())
+    ctx = _context(_combo_skills(), config=_steady_config(_combo_skills()))
     snapshot = _snapshot(monsters=((50.0, 0.0),))
 
     arbiter.decide(snapshot, now=0.0, context=ctx)
@@ -690,6 +774,16 @@ def test_whiff_against_unchanged_target_triggers_reposition():
     assert intent is not None
     assert intent.intent_type == "reposition"
     assert intent.target_x == pytest.approx(520.0)
+    assert intent.debug_meta["fail_code"] == "F002_WHIFF"
+
+
+def test_frame_stale_carries_stable_fail_code():
+    intent = Arbiter().decide(
+        _snapshot(stale=True), now=0.0, context=_context(_basic_skills())
+    )
+
+    assert intent.intent_type == "emergency_stop"
+    assert intent.debug_meta["fail_code"] == "F004_FRAME_STALE"
 
 
 def test_buff_requiring_standstill_waits_until_stopped():
@@ -704,7 +798,7 @@ def test_buff_requiring_standstill_waits_until_stopped():
 
 
 def test_idle_pause_uses_rng_and_cools_down():
-    import random
+    from core.random_source import RandomSource
 
     skills = _basic_skills()
     config = BotConfig.advanced(
@@ -717,7 +811,7 @@ def test_idle_pause_uses_rng_and_cools_down():
         },
     )
     ctx = _context(skills, config=config)
-    arbiter = Arbiter(rng=random.Random(1))
+    arbiter = Arbiter(random_source=RandomSource(seed=1))
 
     first = arbiter.decide(_snapshot(), now=0.0, context=ctx)
     during = arbiter.decide(_snapshot(), now=0.1, context=ctx)
@@ -729,25 +823,102 @@ def test_idle_pause_uses_rng_and_cools_down():
 
 
 def test_idle_pause_yields_to_emergency_and_lie_detection():
-    import random
-
     skills = _basic_skills()
     config = BotConfig.advanced(
         MAP_ID, skills, overrides={"humanize.idle_pause_probability": 0.5}
     )
     ctx = _context(skills, config=config)
 
-    lie = Arbiter(rng=random.Random(1)).decide(
-        _snapshot(lie=True), now=0.0, context=ctx
-    )
-    emergency = Arbiter(rng=random.Random(1)).decide(
-        _snapshot(map_id="kerning"), now=0.0, context=ctx
-    )
-    survival = Arbiter(rng=random.Random(1)).decide(
-        _snapshot(hp=0.3), now=0.0, context=ctx
-    )
+    lie = Arbiter().decide(_snapshot(lie=True), now=0.0, context=ctx)
+    emergency = Arbiter().decide(_snapshot(map_id="kerning"), now=0.0, context=ctx)
+    survival = Arbiter().decide(_snapshot(hp=0.3), now=0.0, context=ctx)
 
-    assert lie.priority == 3 and lie.intent_type == "yield"
+    assert lie.priority == 1 and lie.intent_type == "yield"
     assert emergency.priority == 0 and emergency.intent_type == "emergency_stop"
-    assert survival.priority == 1 and survival.intent_type == "potion"
+    assert survival.priority == 2 and survival.intent_type == "potion"
 
+
+# ---------------- 物理档案注入 ----------------
+
+def _physics_profile(**overrides: float) -> PhysicsProfile:
+    base = default_physics_profile()
+    values = dict(base.values)
+    sources = dict(base.sources)
+    for name, value in overrides.items():
+        values[name] = float(value)
+        sources[name] = SOURCE_MEASURED
+    return PhysicsProfile(
+        schema_version=base.schema_version,
+        values=values,
+        sources=sources,
+        degraded_fields=base.degraded_fields,
+    )
+
+
+def test_context_reads_pixel_scale_and_obs_lag_from_physics_profile():
+    skills = _basic_skills()
+    physics = _physics_profile(pixel_scale=2.5, obs_lag=0.12)
+    ctx = ArbiterContext(
+        topology=_topology(),
+        skills=skills,
+        config=BotConfig.standard(MAP_ID, skills),
+        physics=physics,
+    )
+
+    assert ctx.pixel_scale_x == pytest.approx(2.5)
+    assert ctx.pixel_scale_y == pytest.approx(2.5)
+    assert ctx.obs_lag_sec == pytest.approx(0.12)
+    assert ctx.physics is physics
+
+
+def test_context_explicit_values_override_physics_profile():
+    skills = _basic_skills()
+    ctx = ArbiterContext(
+        topology=_topology(),
+        skills=skills,
+        config=BotConfig.standard(MAP_ID, skills),
+        physics=_physics_profile(pixel_scale=2.5, obs_lag=0.12),
+        pixel_scale_x=3.0,
+        obs_lag_sec=0.02,
+    )
+
+    assert ctx.pixel_scale_x == pytest.approx(3.0)
+    assert ctx.pixel_scale_y == pytest.approx(2.5), "未显式给的 y 向仍取档案"
+    assert ctx.obs_lag_sec == pytest.approx(0.02)
+
+
+def test_context_without_profile_uses_schema_defaults_instead_of_magic_numbers():
+    skills = _basic_skills()
+    ctx = ArbiterContext(
+        topology=_topology(), skills=skills, config=BotConfig.standard(MAP_ID, skills)
+    )
+
+    assert ctx.pixel_scale_x == pytest.approx(default_physics_profile().pixel_scale)
+    assert ctx.obs_lag_sec == pytest.approx(DEFAULT_OBS_LAG_SEC)
+
+
+def test_context_rejects_non_positive_pixel_scale():
+    skills = _basic_skills()
+    with pytest.raises(ValueError, match="像素比例必须为正"):
+        ArbiterContext(
+            topology=_topology(),
+            skills=skills,
+            config=BotConfig.standard(MAP_ID, skills),
+            pixel_scale_x=0.0,
+        )
+
+
+def test_world_point_uses_profile_pixel_scale():
+    skills = _basic_skills()
+    ctx = ArbiterContext(
+        topology=_topology(),
+        skills=skills,
+        config=BotConfig.standard(MAP_ID, skills),
+        physics=_physics_profile(pixel_scale=2.0),
+    )
+    arbiter = Arbiter()
+    box = DetectionBox("monster", 112, 112, 128, 128, 0.8, "test")
+
+    point = arbiter._world_point(box, _snapshot(world=(50.0, 0.0)), ctx)
+
+    assert point == pytest.approx((70.0, 0.0)), "10px 偏移按档案比例放大为 20 世界单位"

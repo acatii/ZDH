@@ -1,0 +1,44 @@
+name: CI
+
+# 只跑 Linux 纯逻辑单测；Windows 实机链路（真实串口/热键/抓屏）不进 CI，
+# 必须在有 Arduino 与游戏客户端的 Windows 机器上按 docs/packaging_plan.md 第 6 节验收。
+on:
+  push:
+    branches: ["main", "feat/**"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-unit:
+    name: Linux 纯逻辑单测（Python 3.13）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.13（启用 pip 缓存）
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            pyproject.toml
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: 依赖一致性自检
+        run: python -m pytest -q tests/test_packaging.py
+
+      - name: 全量纯逻辑单测
+        run: python -m pytest -q
+
+      - name: 打包准备静态检查（不构建 exe）
+        run: python packaging/build_exe.py --check-only
