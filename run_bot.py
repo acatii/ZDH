@@ -23,6 +23,11 @@
     maps/default_map.json        平台/绳子/传送门骨架（未实机标定坐标已显式标注）
     标定步骤见 docs/calibration_guide.md。
 
+固件版本：
+    连接 Leonardo 后自动发送 V 查询并校验最低版本；
+    --firmware-policy warn（默认，告警并降级兼容）或 block（全释放+硬锁输入），
+    刷机与真机验证方法见 docs/firmware_flashing.md。
+
 热键：
     F9  暂停 / 恢复挂机（物理急停锁存时按 F9 解除并恢复）
     F10 优雅退出（收尾释放所有按键）
@@ -76,7 +81,13 @@ from config.vitals import (
 from core.contracts import DetectionBox, FramePacket
 from executor.executor import Executor
 from hardware.backend import InputBackend, MockInputBackend
-from hardware.leonardo_serial import LeonardoSerialBackend
+from hardware.leonardo_serial import (
+    FIRMWARE_MIN_VERSION,
+    FIRMWARE_POLICIES,
+    FIRMWARE_POLICY_WARN,
+    LeonardoSerialBackend,
+    format_firmware_version,
+)
 from perception.kinematics_fusion import KinematicsFusionLocator
 from perception.minimap import (
     MinimapScrollTracker,
@@ -92,6 +103,7 @@ from perception.target_detector import (
 from runtime.alerts import DesktopAlertNotifier
 from runtime.blackbox import BlackboxRecorder
 from runtime.hotkeys import HotkeyToggle, check_hotkey_accessibility
+from runtime.paths import ensure_workdir, resolve_resource
 from runtime.runner import BotRunner, DefaultPerceptionAdapter, PerceptionAdapter
 from runtime.watchdog import SafetyWatchdog
 from spatial.calibration import CalibrationProfile, MinimapCalibrator
@@ -342,19 +354,24 @@ def _resolve_target_detector(
     detector: TargetDetectorFn | None = None
     if model_path is not None:
         detector = HybridTargetDetector(config=detector_config, model_path=model_path)
-    elif DEFAULT_MODEL_PATH.exists():
-        logger.info("自动加载默认 YOLO 模型：%s", DEFAULT_MODEL_PATH)
-        detector = HybridTargetDetector(config=detector_config, model_path=DEFAULT_MODEL_PATH)
+    else:
+        default_model = resolve_resource(DEFAULT_MODEL_PATH)
+        if default_model is not None:
+            logger.info("自动加载默认 YOLO 模型：%s", default_model)
+            detector = HybridTargetDetector(config=detector_config, model_path=default_model)
     if detector is not None:
         return detector
 
     resolved_templates = Path(template_dir) if template_dir is not None else DEFAULT_TEMPLATE_DIR
-    if resolved_templates.is_dir():
-        template_detector = TemplateTargetDetector(template_dir=resolved_templates)
+    template_search = (
+        Path(template_dir) if template_dir is not None else resolve_resource(DEFAULT_TEMPLATE_DIR)
+    )
+    if template_search is not None and template_search.is_dir():
+        template_detector = TemplateTargetDetector(template_dir=template_search)
         if template_detector.has_templates:
             logger.warning(
                 "未指定 YOLO 模型，已降级启用模板识别（目录：%s），仅支持基础打怪",
-                resolved_templates,
+                template_search,
             )
             return HybridTargetDetector(
                 config=detector_config, infer_fn=template_detector
@@ -519,6 +536,7 @@ def build_runner(
     physics_path: str | Path | None = None,
     skill_path: str | Path | None = None,
     physics: PhysicsProfile | None = None,
+    firmware_policy: str = FIRMWARE_POLICY_WARN,
 ) -> BotRunner:
     """按参数装配完整 BotRunner；dry_run 时使用 MockInputBackend 不触碰真实键鼠。
 
@@ -661,7 +679,16 @@ def build_runner(
         if not serial_port:
             raise ValueError("实机模式必须提供串口（--serial-port），或改用 --dry-run")
         backend = LeonardoSerialBackend(
-            serial_port, on_physical_estop=estop_relay
+            serial_port,
+            on_physical_estop=estop_relay,
+            firmware_policy=firmware_policy,
+        )
+        logger.info(
+            "串口已连接：%s；已发出固件版本查询 V（最低要求 v%s，策略 %s），"
+            "握手结果由后台读线程异步打印",
+            serial_port,
+            format_firmware_version(FIRMWARE_MIN_VERSION),
+            firmware_policy,
         )
 
     source = frame_source if frame_source is not None else WindowFrameSource(window_title=window_title)
@@ -909,6 +936,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="按小时切分日志保留天数（默认 3）",
     )
     parser.add_argument("--mode", choices=VALID_MODES, default="standard", help="配置预设")
+    parser.add_argument(
+        "--firmware-policy",
+        choices=FIRMWARE_POLICIES,
+        default=FIRMWARE_POLICY_WARN,
+        help=(
+            "控制板固件版本不匹配时的策略：warn=中文告警并降级为兼容模式（默认），"
+            "block=中文报错并全释放+硬锁输入；版本查询见 docs/firmware_flashing.md"
+        ),
+    )
     parser.add_argument("--dry-run", action="store_true", help="安全演练：不发送真实键鼠")
     return parser
 
@@ -949,6 +985,8 @@ def _make_resume_handler(
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+    # 冻结（exe）运行时把工作目录切到 exe 同目录，保证 logs/config/models/maps 外置生效
+    ensure_workdir()
     configure_logging(args.log_dir, args.log_retention_days)
     if not args.dry_run and not args.serial_port:
         parser.error("实机模式必须提供 --serial-port，或改用 --dry-run")
@@ -997,6 +1035,7 @@ def main(argv: list[str] | None = None) -> int:
             detect_interval=args.detect_interval,
             skill_path=args.skills,
             physics_path=args.physics,
+            firmware_policy=args.firmware_policy,
         )
     except ValueError as exc:
         parser.error(str(exc))

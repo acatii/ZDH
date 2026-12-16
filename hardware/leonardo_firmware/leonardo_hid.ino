@@ -3,10 +3,16 @@
 //   D:<key>        按下     U:<key>    松开
 //   P:<key>:<ms>   定长脉冲  R          全释放
 //   H              心跳保活
+//   V              版本查询（回 V:<major>.<minor>.<patch>，协议向后兼容）
 // 严禁使用 delay()：所有定时一律靠 millis() 时间戳推进，保证串口解析不阻塞。
+// 旧版主机不认识 V: 回话，只会当成普通回话打印，因此保持向后兼容。
 
 #include <Keyboard.h>
 #include <Mouse.h>
+
+// 固件版本：与主机 hardware/leonardo_serial.py 的 FIRMWARE_MIN_VERSION 对应。
+// 升级协议或修复固件缺陷时递增；主机低于最低版本会告警或按策略阻断。
+const char FW_VERSION[] = "1.1.0";
 
 const unsigned long SERIAL_BAUD = 115200;
 const unsigned long HOST_TIMEOUT_MS = 400;   // 主机静默超时：超过则自动全释放
@@ -126,6 +132,12 @@ void servicePulses(unsigned long now) {
   }
 }
 
+// 版本上报：主机发 V（或开机握手）时回一行 V:<major>.<minor>.<patch>
+void reportVersion() {
+  Serial.print(F("V:"));
+  Serial.println(F(FW_VERSION));
+}
+
 void handleLine(char *line) {
   if (line[0] == '\0') return;
 
@@ -136,6 +148,10 @@ void handleLine(char *line) {
   }
   if (strcmp(line, "H") == 0) {
     return;  // 心跳已在上层刷新 lastHostMsgMs
+  }
+  if (strcmp(line, "V") == 0) {
+    reportVersion();
+    return;
   }
   if (line[0] == 'D' && line[1] == ':') {
     handleDown(line + 2);

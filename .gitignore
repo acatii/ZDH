@@ -6,3 +6,6 @@ venv/
 *.egg-info/
 .screenshots/
 *.log
+# 打包产物（exe 留到最后构建，不入库）
+build/
+dist/

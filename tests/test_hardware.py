@@ -226,7 +226,9 @@ def test_serial_protocol_lines_are_exact():
     backend.heartbeat()
     backend.release_all()
 
-    assert fake.lines == ["D:right\n", "P:potion:50\n", "U:right\n", "H\n", "R\n"]
+    assert fake.lines == ["V\n", "D:right\n", "P:potion:50\n", "U:right\n", "H\n", "R\n"], (
+        "首行 V 为连接时的固件版本查询，其后必须与旧协议逐字节一致"
+    )
 
 
 def test_serial_pulse_duration_is_clamped():
@@ -236,6 +238,7 @@ def test_serial_pulse_duration_is_clamped():
     backend.apply_command(_cmd(pulses=(("attack", 1), ("jump", 99999))))
 
     assert fake.lines == [
+        "V\n",
         f"P:attack:{PULSE_MIN_MS}\n",
         f"P:jump:{PULSE_MAX_MS}\n",
     ]
@@ -248,7 +251,7 @@ def test_serial_rejects_key_that_breaks_protocol():
     with pytest.raises(ValueError):
         backend.apply_command(_cmd({"bad:key"}))
 
-    assert fake.lines == []
+    assert fake.lines == ["V\n"], "非法键名必须在发出任何键鼠指令前被拦下（只允许握手查询）"
 
 
 def test_serial_write_failure_raises_and_latches_down():

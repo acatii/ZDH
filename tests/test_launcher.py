@@ -511,9 +511,12 @@ def test_build_runner_wires_physical_estop_relay(tmp_path, monkeypatch):
     captured: dict[str, object] = {}
 
     class _FakeSerialBackend(MockInputBackend):
-        def __init__(self, port, on_physical_estop=None) -> None:
+        def __init__(
+            self, port, on_physical_estop=None, firmware_policy="warn"
+        ) -> None:
             super().__init__()
             captured["callback"] = on_physical_estop
+            captured["firmware_policy"] = firmware_policy
 
     monkeypatch.setattr(run_bot, "LeonardoSerialBackend", _FakeSerialBackend)
     runner = run_bot.build_runner(
@@ -522,7 +525,10 @@ def test_build_runner_wires_physical_estop_relay(tmp_path, monkeypatch):
         frame_source=_FakeSource(),
         perceiver=_StubPerceiver(),
         blackbox_dir=tmp_path,
+        firmware_policy="block",
     )
+
+    assert captured["firmware_policy"] == "block", "固件策略必须透传到串口后端"
 
     runner.step_once(now=1.0)
     assert runner._backend.held_keys == frozenset({"right"})
