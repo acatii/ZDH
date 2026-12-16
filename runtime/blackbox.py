@@ -46,6 +46,8 @@ class BlackboxRecord:
     step_ms: float = 0.0
     fail_code: str = ""
     fail_codes: tuple[str, ...] = ()
+    energy_gap: float = 0.0
+    random_draws: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +142,15 @@ class BlackboxRecorder:
         """追加一帧闭环记录并淘汰过期项；只有内存操作，绝不写盘。"""
         timestamp = float(snapshot.captured_at)
         fail_codes = _intent_fail_codes(intent)
+        meta = intent.debug_meta or {}
+        raw_gap = meta.get("energy_gap", 0.0)
+        energy_gap = float(raw_gap) if isinstance(raw_gap, (int, float)) else 0.0
+        raw_draws = meta.get("random_draws")
+        random_draws = (
+            tuple(str(item) for item in raw_draws)
+            if isinstance(raw_draws, (list, tuple))
+            else ()
+        )
         record = BlackboxRecord(
             timestamp=timestamp,
             world_x=float(snapshot.world_x),
@@ -156,6 +167,8 @@ class BlackboxRecorder:
             step_ms=float(step_ms),
             fail_code=fail_codes[0] if fail_codes else "",
             fail_codes=fail_codes,
+            energy_gap=energy_gap,
+            random_draws=random_draws,
         )
         with self._lock:
             self._records.append(record)

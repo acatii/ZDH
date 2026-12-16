@@ -30,6 +30,8 @@ BRAKE_GAIN_SEC = 0.12
 PULSE_MS_MIN = 45
 PULSE_MS_MAX = 85
 FACING_ALIGN_MS = 45
+NUDGE_PULSE_MIN_MS = 20
+NUDGE_PULSE_MAX_MS = 200
 
 DASH_ISOLATE_SEC = 0.35
 AIR_LOCK_SEC = 0.25
@@ -135,6 +137,13 @@ class Executor:
             pulses.append((key, self._pulse_ms()))
             emitted.add(key)
 
+        # P5 微调脉冲：时长 = 基础毫秒 × 疲劳系数，系数只从 debug_meta 读取
+        for key, duration_ms in self._nudge_pulses(intent):
+            if key in emitted:
+                continue
+            pulses.append((key, duration_ms))
+            emitted.add(key)
+
         if intent.intent_type == "attack":
             attack_holds, attack_pulses = self._handle_attack(intent, snapshot, timestamp)
             holds |= attack_holds
@@ -223,6 +232,26 @@ class Executor:
         self._attack_hold_since = None
         self._last_holds = set()
         return InputCommand(frozenset(), tuple(pulses), False, now)
+
+    # ---------------- P5 微调脉冲 ----------------
+
+    def _nudge_pulses(self, intent: ActionIntent) -> tuple[tuple[str, int], ...]:
+        """只认 debug_meta 里的微调参数：本层绝不回读上层裁决状态。
+
+        非 P5（idle/rest）意图或缺少参数时一律不发，保证安全动作不受影响。
+        """
+        if intent.intent_type not in ("idle", "rest"):
+            return ()
+        key = intent.debug_meta.get("nudge_key")
+        base = intent.debug_meta.get("nudge_pulse_ms")
+        if not isinstance(key, str) or not key:
+            return ()
+        if not isinstance(base, (int, float)):
+            return ()
+        raw_factor = intent.debug_meta.get("humanize_k_dur", 1.0)
+        factor = float(raw_factor) if isinstance(raw_factor, (int, float)) else 1.0
+        duration = int(round(max(0.0, float(base)) * max(0.0, factor)))
+        return ((key, min(NUDGE_PULSE_MAX_MS, max(NUDGE_PULSE_MIN_MS, duration))),)
 
     # ---------------- 走位 ----------------
 

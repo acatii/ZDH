@@ -14,8 +14,9 @@ import random
 import time
 from dataclasses import dataclass, replace
 
+from arbiter.humanize import FatigueFactors, fatigue_factors
 from arbiter.state import ArbiterState, FatigueMode
-from config.bot_config import BotConfig
+from config.bot_config import BotConfig, FatigueTuning
 from config.physics_profile import PhysicsProfile, default_physics_profile
 from config.skill_profile import (
     AttackKind,
@@ -27,6 +28,7 @@ from config.skill_profile import (
 )
 from core.contracts import ActionIntent, DetectionBox, WorldSnapshot
 from core.failcodes import FailCode
+from core.random_source import RandomSource
 from spatial.memory import MapExperienceMemory
 from spatial.positioning import select_aoe_station
 from spatial.topology import MapTopology, PathLatch, PlatformNode
@@ -41,6 +43,7 @@ P4_COMBAT = 4
 P5_IDLE = 5
 
 REST_CLEAR_RADIUS = 120.0
+REST_ALERT_RADIUS = 120.0
 SETTLE_SPEED = 12.0
 SAFE_BUFF_RADIUS = 120.0
 STICKY_BAND = 8.0
@@ -95,19 +98,39 @@ class Arbiter:
         initial_energy: float = 1.0,
         latch: PathLatch | None = None,
         rng: random.Random | None = None,
+        random_source: RandomSource | None = None,
     ) -> None:
         self._state = ArbiterState(initial_energy)
         self._latch = latch if latch is not None else PathLatch()
         self._context: ArbiterContext | None = None
         self._last_planned_edge: str | None = None
-        # 默认固定种子保证可复现；主循环可注入 random.Random() 获得真随机
-        self._rng = rng if rng is not None else random.Random(DEFAULT_RNG_SEED)
+        # 拟人化随机统一走 RandomSource：(seed, stream, tag, tick, index) 可回放；
+        # 仍兼容旧的 rng 入参，但只用来派生一个稳定种子。
+        if random_source is not None:
+            self._random = random_source
+        elif rng is not None:
+            self._random = RandomSource(rng.getrandbits(63))
+        else:
+            self._random = RandomSource(DEFAULT_RNG_SEED)
+        self._factors: FatigueFactors = fatigue_factors(self._state.energy)
 
     # ---------------- 对外 ----------------
 
     @property
     def state(self) -> ArbiterState:
         return self._state
+
+    @property
+    def random_source(self) -> RandomSource:
+        return self._random
+
+    def freeze_energy(self, now: float | None = None) -> None:
+        """急停/失焦/人工接管期间冻结精力（只推进时间戳，不加减）。"""
+        self._state.freeze_energy(time.monotonic() if now is None else float(now))
+
+    def resume_energy(self, now: float | None = None) -> None:
+        """解除精力冻结并从当前时刻重新计时。"""
+        self._state.resume_energy(time.monotonic() if now is None else float(now))
 
     def bind(self, context: ArbiterContext) -> None:
         self._context = context
@@ -150,12 +173,13 @@ class Arbiter:
         timestamp = time.monotonic() if now is None else float(now)
         cfg = ctx.config
         state = self._state
+        self._random.next_tick()
 
         # 血量未知（-1.0 或显式标记）时不得喂给受击/喝药统计，避免误判掉血与喝药失败
         hp_known = snapshot.hp_ratio >= 0.0 and not bool(snapshot.debug_meta.get("hp_unknown"))
         damaged = state.observe_vitals(snapshot.hp_ratio, snapshot.mp_ratio, timestamp) if hp_known else False
-        if damaged and state.mode is FatigueMode.RESTING:
-            self._interrupt_rest(ctx)
+        # P0 条件先算出来：急停帧要冻结精力，并立即退出休息
+        emergency = self._decide_p0(snapshot, cfg)
 
         monsters = self._monsters_world(snapshot, ctx)
         others = self._other_players_world(snapshot, ctx)
@@ -170,12 +194,22 @@ class Arbiter:
             ]
             ctx.memory.observe(node.node_id, snapshot.world_x, same_floor_xs, timestamp)
 
-        state.advance_energy(timestamp, cfg.fatigue)
-        self._update_fatigue_mode(snapshot, monsters, cfg, timestamp, ctx)
+        state.advance_energy(timestamp, cfg.fatigue, frozen=emergency is not None)
+        self._factors = fatigue_factors(state.energy)
+        self._update_fatigue_mode(
+            snapshot,
+            monsters,
+            node,
+            cfg,
+            timestamp,
+            emergency=emergency is not None,
+            damaged=damaged,
+            hp_known=hp_known,
+        )
         stuck = state.update_position(timestamp, snapshot.world_x, snapshot.world_y)
 
         intent = (
-            self._decide_p0(snapshot, cfg)
+            emergency
             or self._decide_p3(snapshot)
             or self._decide_p1(snapshot, cfg, timestamp)
             or self._decide_p2(cfg, node, timestamp, stuck)
@@ -183,8 +217,28 @@ class Arbiter:
             or self._decide_p5(snapshot, ctx, node, timestamp)
         )
 
+        intent = self._attach_observation(intent)
         state.set_activity(_ACTIVITY_BY_INTENT.get(intent.intent_type, "idle"), timestamp)
         return intent
+
+    def _attach_observation(self, intent: ActionIntent) -> ActionIntent:
+        """把本帧的 energy gap 与随机抽样五元组挂到 debug_meta，供黑匣子复盘。"""
+        meta = dict(intent.debug_meta)
+        gap = self._state.consume_energy_gap()
+        if gap > 0.0:
+            meta["energy_gap"] = round(gap, 6)
+            meta["energy_gap_total"] = round(self._state.energy_gap_total, 6)
+        draws = self._random.drain()
+        # 只把「真正影响拟人动作」的抽样挂到黑匣子：走神/P5 微调帧，或休息相关抽样；
+        # 其余逐帧探针抽样只写 DEBUG 日志，避免污染战斗/走位意图的 debug_meta。
+        if draws and (
+            intent.intent_type in ("hold", "rest", "idle")
+            or any(draw.stream == "rest" for draw in draws)
+        ):
+            meta["random_draws"] = [draw.to_token() for draw in draws]
+        if not meta:
+            return intent
+        return replace(intent, debug_meta=meta)
 
     # ---------------- P0 ~ P3 ----------------
 
@@ -729,7 +783,9 @@ class Arbiter:
             if state.patrol_sweep_due(now, SWEEP_INTERVAL_SEC):
                 state.mark_sweep(now)
                 margin = min(cfg.safety.edge_margin, (node.x_max - node.x_min) / 4.0)
-                sweep_x = self._rng.uniform(node.x_min + margin, node.x_max - margin)
+                sweep_x = self._random.uniform(
+                    node.x_min + margin, node.x_max - margin, stream="arbiter", tag="sweep_x"
+                )
                 logger.info("无怪溜达清地板：目标 x=%.1f", sweep_x)
                 return (sweep_x, node.y)
 
@@ -739,21 +795,42 @@ class Arbiter:
         return None
 
     def _maybe_idle_pause(self, cfg: BotConfig, now: float) -> ActionIntent | None:
-        """拟人走神停顿：无紧急打断时按概率短停，带冷却防连抽。"""
+        """拟人走神停顿：10Hz 节流 + 疲劳系数，带冷却防连抽。
+
+        - 概率 / 时长只在这里受疲劳系数影响（k_prob / k_dur）；
+        - 停顿结束的那一帧补算精力（energy gap），发呆本身不计恢复；
+        - 该逻辑只在 P4 战斗路径内，P0/P1/P2/P3 永不经过这里。
+        """
         state = self._state
         humanize = cfg.humanize
+
         if state.idle_pause_active(now):
             return ActionIntent(
                 P4_COMBAT, "hold", None, None, None, False, False, (), "拟人走神停顿中"
             )
+
+        paused = state.end_idle_pause(now, humanize.idle_pause_cooldown_sec)
+        if paused > 0.0:
+            gap = state.apply_idle_energy_gap(paused, cfg.fatigue)
+            logger.debug("走神停顿结束 %.2fs，补算精力 %.4f（发呆不计恢复）", paused, gap)
+
+        if not state.idle_probe_due(now, humanize.idle_pause_probe_interval_sec):
+            return None
         if not state.idle_pause_allowed(now):
             return None
-        if self._rng.random() >= humanize.idle_pause_probability:
+
+        factors = self._factors
+        probability = min(0.5, humanize.idle_pause_probability * factors.k_prob)
+        if not self._random.chance(probability, stream="humanize", tag="idle_pause_prob"):
             return None
         low, high = humanize.idle_pause_duration
-        duration = self._rng.uniform(min(low, high), max(low, high))
+        duration = self._random.uniform(
+            min(low, high), max(low, high), stream="humanize", tag="idle_pause_dur"
+        ) * factors.k_dur
+        if duration <= 0.0:
+            return None
         state.start_idle_pause(now, duration)
-        logger.debug("拟人走神停顿 %.2fs", duration)
+        logger.debug("拟人走神停顿 %.2fs（k_dur=%.2f）", duration, factors.k_dur)
         return ActionIntent(
             P4_COMBAT,
             "hold",
@@ -764,7 +841,19 @@ class Arbiter:
             False,
             (),
             f"拟人走神停顿 {duration:.2f}s",
+            debug_meta={
+                "idle_pause_sec": round(duration, 4),
+                "humanize_factor": self._factor_meta(factors),
+            },
         )
+
+    @staticmethod
+    def _factor_meta(factors: FatigueFactors) -> dict[str, float]:
+        return {
+            "k_prob": round(factors.k_prob, 4),
+            "k_dur": round(factors.k_dur, 4),
+            "energy": round(factors.energy, 4),
+        }
 
     def _reposition_goal(
         self,
@@ -812,23 +901,6 @@ class Arbiter:
         state = self._state
         side = self._collect_side(ctx, now)
         if state.mode is FatigueMode.RESTING:
-            spot = state.rest_spot
-            if spot is not None:
-                node_id, spot_x, spot_y = spot
-                return self._attach_side(
-                    ActionIntent(
-                        P5_IDLE,
-                        "rest",
-                        spot_x,
-                        spot_y,
-                        node_id,
-                        False,
-                        False,
-                        (),
-                        f"精力不足（{state.energy:.2f}），前往安全休息点 {node_id}",
-                    ),
-                    side,
-                )
             return self._attach_side(
                 ActionIntent(
                     P5_IDLE,
@@ -839,13 +911,49 @@ class Arbiter:
                     False,
                     False,
                     (),
-                    "精力不足且无达标安全点，原地回神",
+                    f"就地休息：精力 {state.energy:.2f}，附近无怪且已站稳",
                 ),
                 side,
             )
+        nudge = self._maybe_p5_nudge(ctx.config, now)
+        if nudge is not None:
+            return self._attach_side(nudge, side)
         return self._attach_side(
             ActionIntent(P5_IDLE, "idle", None, None, None, False, False, (), "待机：无战斗目标"),
             side,
+        )
+
+    def _maybe_p5_nudge(self, cfg: BotConfig, now: float) -> ActionIntent | None:
+        """P5 微调脉冲：待机时偶尔轻点一下方向，降低机械感。
+
+        脉冲时长 = 基础毫秒 × 疲劳系数 k_dur，经 debug_meta 交给 Executor；
+        Executor 只读 debug_meta，绝不回读 Arbiter 状态。
+        """
+        state = self._state
+        humanize = cfg.humanize
+        if humanize.nudge_pulse_ms <= 0:
+            return None
+        if not state.p5_nudge_due(now, humanize.nudge_interval_sec):
+            return None
+        state.mark_p5_nudge(now)
+        factors = self._factors
+        key = "left" if self._random.chance(0.5, stream="humanize", tag="p5_nudge_dir") else "right"
+        return ActionIntent(
+            P5_IDLE,
+            "idle",
+            None,
+            None,
+            None,
+            False,
+            False,
+            (),
+            f"P5 微调脉冲 {key}（{humanize.nudge_pulse_ms}ms × k_dur={factors.k_dur:.2f}）",
+            debug_meta={
+                "nudge_key": key,
+                "nudge_pulse_ms": int(humanize.nudge_pulse_ms),
+                "humanize_k_dur": round(factors.k_dur, 4),
+                "humanize_factor": self._factor_meta(factors),
+            },
         )
 
     # ---------------- 状态机辅助 ----------------
@@ -854,46 +962,70 @@ class Arbiter:
         self,
         snapshot: WorldSnapshot,
         monsters: list[tuple[float, float]],
+        node: PlatformNode | None,
         cfg: BotConfig,
         now: float,
-        ctx: ArbiterContext,
+        *,
+        emergency: bool,
+        damaged: bool,
+        hp_known: bool,
     ) -> None:
         state = self._state
         fatigue = cfg.fatigue
         if state.mode is FatigueMode.RESTING:
-            started = state.rest_started_at if state.rest_started_at is not None else now
-            elapsed = max(0.0, now - started)
+            reason = self._rest_exit_reason(
+                snapshot,
+                monsters,
+                node,
+                cfg,
+                emergency=emergency,
+                damaged=damaged,
+                hp_known=hp_known,
+            )
+            if reason is not None:
+                self._leave_rest(reason, cfg, now)
+                return
+            elapsed = state.rest_elapsed(now)
             if elapsed < fatigue.min_rest_sec:
-                return  # 最短休息时长未到：继续休息（受击打断除外）
+                return  # 最短休息时长未到：继续就地休息
             if state.energy >= fatigue.recover_energy_threshold:
-                logger.info("精力恢复到 %.2f，结束休息", state.energy)
-                state.exit_rest()
+                jitter = self._wake_jitter(fatigue)
+                energy = state.wake_from_rest(fatigue, jitter)
+                logger.info("精力恢复到 %.2f，结束就地休息", energy)
             elif elapsed >= fatigue.max_rest_sec:
-                logger.info("休息已达上限 %.1fs，先回到工作状态", elapsed)
-                state.exit_rest()
+                logger.info("就地休息已达上限 %.1fs，先回到工作状态", elapsed)
+                state.wake_from_rest(fatigue)
             return
         if state.energy <= fatigue.rest_energy_threshold:
-            if not self._rest_boundary_ok(snapshot, monsters):
+            if state.rest_cooldown_active(now):
+                # 打断后的"先清怪"共享冷却：宁可继续巡逻也不立刻再睡
+                logger.debug(
+                    "休息冷却中（剩余 %.1fs），暂不进入就地休息",
+                    state.rest_cooldown_remaining(now),
+                )
                 state.set_mode(FatigueMode.PATROL)
                 return
-            spot = None
-            if ctx.memory is not None:
-                spot = ctx.memory.pick_safe_rest_spot(
-                    snapshot.world_x, snapshot.world_y, ctx.topology
-                )
-            logger.info("精力不足 %.2f，进入安全休息（spot=%s）", state.energy, spot)
-            state.enter_rest(spot, now)
+            if not self._rest_gate_ok(snapshot, monsters, node):
+                state.set_mode(FatigueMode.PATROL)
+                return
+            logger.info("精力不足 %.2f，就地休息（无怪、已站稳、未离地）", state.energy)
+            state.enter_rest(None, now)
             return
         if state.energy <= fatigue.patrol_energy_threshold:
             state.set_mode(FatigueMode.PATROL)
         else:
             state.set_mode(FatigueMode.FOCUSED)
 
-    def _rest_boundary_ok(
-        self, snapshot: WorldSnapshot, monsters: list[tuple[float, float]]
+    def _rest_gate_ok(
+        self,
+        snapshot: WorldSnapshot,
+        monsters: list[tuple[float, float]],
+        node: PlatformNode | None,
     ) -> bool:
-        """边界让权：脚边无怪且站稳才允许收工去休息。"""
+        """就地安全门控：附近无怪、速度足够低、落地或已出绳。"""
         if abs(snapshot.vx) > SETTLE_SPEED:
+            return False
+        if not self._is_grounded(snapshot, node):
             return False
         for monster_x, monster_y in monsters:
             if (
@@ -903,13 +1035,73 @@ class Arbiter:
                 return False
         return True
 
-    def _interrupt_rest(self, ctx: ArbiterContext) -> None:
-        spot = self._state.rest_spot
-        if spot is not None and ctx.memory is not None:
-            node_id, spot_x, _spot_y = spot
-            ctx.memory.penalize_safe_spot(node_id, spot_x)
-            logger.warning("休息点 %s 受击，扣减安全清净分", node_id)
-        self._state.exit_rest()
+    def _rest_exit_reason(
+        self,
+        snapshot: WorldSnapshot,
+        monsters: list[tuple[float, float]],
+        node: PlatformNode | None,
+        cfg: BotConfig,
+        *,
+        emergency: bool,
+        damaged: bool,
+        hp_known: bool,
+    ) -> str | None:
+        """四类退出：急停 / 低血 / 来怪（含受击）/ 离地。"""
+        if emergency:
+            return "emergency_stop"
+        if hp_known and snapshot.hp_ratio < cfg.safety.potion_hp_threshold:
+            return "low_hp"
+        if damaged:
+            return "monster"
+        for monster_x, monster_y in monsters:
+            if (
+                abs(monster_x - snapshot.world_x) + abs(monster_y - snapshot.world_y)
+                <= REST_ALERT_RADIUS
+            ):
+                return "monster"
+        if not self._is_grounded(snapshot, node):
+            return "airborne"
+        return None
+
+    def _is_grounded(self, snapshot: WorldSnapshot, node: PlatformNode | None) -> bool:
+        """落地判定：在绳上/空中/脚点不在平台上都视为离地。"""
+        if bool(snapshot.debug_meta.get("on_rope")):
+            return False
+        if bool(snapshot.debug_meta.get("airborne")):
+            return False
+        if abs(snapshot.vy) > SETTLE_SPEED:
+            return False
+        if node is None:
+            return False
+        return abs(snapshot.world_y - node.y) <= SAME_FLOOR_TOLERANCE
+
+    def _leave_rest(self, reason: str, cfg: BotConfig, now: float) -> None:
+        """离开就地休息：急停不补回（当帧起能量冻结）；其余按比例补回并进入清怪冷却。"""
+        state = self._state
+        if reason == "emergency_stop":
+            # 不在这里锁存 freeze：decide() 已对本帧传 frozen=True，
+            # 急停条件消失后精力会自动恢复结算，避免永久冻结。
+            state.exit_rest()
+            state.last_rest_exit_reason = reason
+            logger.warning("急停打断就地休息：能量冻结，等待解除")
+            return
+        energy = state.interrupt_rest(now, cfg.fatigue, reason)
+        low, high = cfg.fatigue.rest_interrupt_cooldown
+        cooldown = self._random.uniform(low, high, stream="rest", tag="interrupt_cooldown")
+        state.set_rest_cooldown(now + cooldown)
+        logger.info(
+            "就地休息被打断（%s）：按已休息时长补回精力至 %.2f，清怪冷却 %.1fs",
+            reason,
+            energy,
+            cooldown,
+        )
+
+    def _wake_jitter(self, fatigue: FatigueTuning) -> float:
+        """自然睡醒的随机抖动；下限恒为 0，因此回血值永远 >= recover 阈值。"""
+        ceiling = float(fatigue.rest_wake_jitter)
+        if ceiling <= 0.0:
+            return 0.0
+        return self._random.uniform(0.0, ceiling, stream="rest", tag="wake_jitter")
 
     def _advance_combo(self, skills: JobSkillProfile, cast_skill_id: str, now: float) -> None:
         state = self._state

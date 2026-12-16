@@ -462,6 +462,7 @@ def test_priority_matrix_emergency_lie_potion_unstuck_combat_idle():
         overrides={
             "safety.stuck_timeout_sec": 1.0,
             "fatigue.energy_drain_per_sec": 0.0,
+            "humanize.idle_pause_probability": 0.0,
         },
     )
     ctx = _context(skills, config=config)
@@ -522,7 +523,7 @@ def test_dash_is_blocked_near_cliff_edge():
 
 def test_sequence_combo_casts_followup_inside_window():
     arbiter = Arbiter()
-    ctx = _context(_combo_skills())
+    ctx = _context(_combo_skills(), config=_steady_config(_combo_skills()))
     monsters = ((40.0, 0.0), (70.0, 0.0), (100.0, 0.0))
     snapshot = _snapshot(monsters=monsters)
 
@@ -535,7 +536,7 @@ def test_sequence_combo_casts_followup_inside_window():
 
 def test_stack_unlock_combo_spams_followup_after_full_stacks():
     arbiter = Arbiter()
-    ctx = _context(_combo_skills())
+    ctx = _context(_combo_skills(), config=_steady_config(_combo_skills()))
     snapshot = _snapshot(monsters=((50.0, 0.0),))
 
     first = arbiter.decide(snapshot, now=0.0, context=ctx)
@@ -587,7 +588,7 @@ def test_pet_feed_due_joins_side_actions():
     assert "pet_feed" in intent.side_actions
 
 
-def test_fatigue_rests_at_safe_spot_after_boundary_yield():
+def test_fatigue_rests_in_place_after_boundary_yield():
     memory = _memory_with_safe_spot()
     ctx = _context(_basic_skills(), memory=memory)
     arbiter = Arbiter(initial_energy=0.1)
@@ -596,8 +597,9 @@ def test_fatigue_rests_at_safe_spot_after_boundary_yield():
 
     assert arbiter.state.mode is FatigueMode.RESTING
     assert intent.intent_type == "rest"
-    assert intent.target_id == "p_right"
-    assert intent.target_x == pytest.approx(550.0)
+    assert intent.target_x is None, "就地休息不得再走向安全点"
+    assert intent.target_y is None
+    assert intent.target_id == "p_left"
 
 
 def test_rest_yields_to_nearby_monster():
@@ -611,7 +613,7 @@ def test_rest_yields_to_nearby_monster():
     assert intent.intent_type == "attack"
 
 
-def test_damage_interrupts_rest_and_penalizes_safe_spot():
+def test_damage_interrupts_rest_and_starts_clear_cooldown():
     memory = _memory_with_safe_spot()
     ctx = _context(_basic_skills(), memory=memory)
     arbiter = Arbiter(initial_energy=0.1)
@@ -622,7 +624,11 @@ def test_damage_interrupts_rest_and_penalizes_safe_spot():
     intent = arbiter.decide(_snapshot(hp=0.6, mp=1.0), now=1.0, context=ctx)
 
     assert arbiter.state.mode is not FatigueMode.RESTING
-    assert memory.pick_safe_rest_spot(50.0, 0.0, _topology()) is None
+    assert arbiter.state.rest_interrupts == 1
+    assert arbiter.state.last_rest_exit_reason == "monster"
+    assert arbiter.state.rest_cooldown_active(1.0) is True
+    # 就地休息不再占用记忆里的安全点，因此安全分不应被扣
+    assert memory.pick_safe_rest_spot(50.0, 0.0, _topology()) is not None
     assert intent.intent_type != "rest"
 
 
@@ -652,15 +658,18 @@ def test_blocked_edge_is_forgotten_after_ttl():
 # ---------------- Step 5A 补全 ----------------
 
 def _steady_config(skills: JobSkillProfile, **overrides) -> BotConfig:
-    """精力不消耗的稳定配置：便于观察战斗/走神等单点行为。"""
-    base = {"fatigue.energy_drain_per_sec": 0.0}
+    """精力不消耗、不走神的稳定配置：便于观察战斗/走位等单点行为。"""
+    base = {
+        "fatigue.energy_drain_per_sec": 0.0,
+        "humanize.idle_pause_probability": 0.0,
+    }
     base.update(overrides)
     return BotConfig.advanced(MAP_ID, skills, overrides=base)
 
 
 def test_stack_unlock_can_release_followup_twice_in_window():
     arbiter = Arbiter()
-    ctx = _context(_combo_skills())
+    ctx = _context(_combo_skills(), config=_steady_config(_combo_skills()))
     snapshot = _snapshot(monsters=((50.0, 0.0),))
 
     arbiter.decide(snapshot, now=0.0, context=ctx)
@@ -789,7 +798,7 @@ def test_buff_requiring_standstill_waits_until_stopped():
 
 
 def test_idle_pause_uses_rng_and_cools_down():
-    import random
+    from core.random_source import RandomSource
 
     skills = _basic_skills()
     config = BotConfig.advanced(
@@ -802,7 +811,7 @@ def test_idle_pause_uses_rng_and_cools_down():
         },
     )
     ctx = _context(skills, config=config)
-    arbiter = Arbiter(rng=random.Random(1))
+    arbiter = Arbiter(random_source=RandomSource(seed=1))
 
     first = arbiter.decide(_snapshot(), now=0.0, context=ctx)
     during = arbiter.decide(_snapshot(), now=0.1, context=ctx)
@@ -814,23 +823,15 @@ def test_idle_pause_uses_rng_and_cools_down():
 
 
 def test_idle_pause_yields_to_emergency_and_lie_detection():
-    import random
-
     skills = _basic_skills()
     config = BotConfig.advanced(
         MAP_ID, skills, overrides={"humanize.idle_pause_probability": 0.5}
     )
     ctx = _context(skills, config=config)
 
-    lie = Arbiter(rng=random.Random(1)).decide(
-        _snapshot(lie=True), now=0.0, context=ctx
-    )
-    emergency = Arbiter(rng=random.Random(1)).decide(
-        _snapshot(map_id="kerning"), now=0.0, context=ctx
-    )
-    survival = Arbiter(rng=random.Random(1)).decide(
-        _snapshot(hp=0.3), now=0.0, context=ctx
-    )
+    lie = Arbiter().decide(_snapshot(lie=True), now=0.0, context=ctx)
+    emergency = Arbiter().decide(_snapshot(map_id="kerning"), now=0.0, context=ctx)
+    survival = Arbiter().decide(_snapshot(hp=0.3), now=0.0, context=ctx)
 
     assert lie.priority == 1 and lie.intent_type == "yield"
     assert emergency.priority == 0 and emergency.intent_type == "emergency_stop"

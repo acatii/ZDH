@@ -831,7 +831,7 @@ class BotRunner:
         if self._resume_pending:
             self._resume_pending = False
             self._estop_entered = False
-            self._clear_transient_state()
+            self._clear_transient_state(timestamp)
             logger.warning("急停解除后恢复挂机：已清理瞬态并重锚定位")
 
         if paused:
@@ -839,7 +839,7 @@ class BotRunner:
             return snapshot, intent, cmd, timestamp, False, False
         if self._manual_paused:
             self._manual_paused = False
-            self._clear_transient_state()
+            self._clear_transient_state(timestamp)
             logger.warning("人工暂停结束：清理瞬态并重锚定位")
 
         snapshot = self._sleep_yield_snapshot(timestamp)
@@ -863,7 +863,7 @@ class BotRunner:
 
         if self._waiting_window:
             self._waiting_window = False
-            self._clear_transient_state()
+            self._clear_transient_state(timestamp)
             logger.info("游戏窗口或画面已恢复，退出等待状态继续运行")
 
         snapshot = self._perceiver.observe(frame, self._backend.held_keys, timestamp)
@@ -927,7 +927,7 @@ class BotRunner:
             self._lie_exit.reset()
             if not self._lie_active:
                 self._lie_active = True
-                self._clear_transient_state()
+                self._clear_transient_state(now)
                 self._backend.mute()
                 logger.warning("测谎/让权进入：已静音、清理瞬态并重锚定位")
                 self._notify_lie_alert(intent.reason)
@@ -950,7 +950,7 @@ class BotRunner:
 
         self._lie_active = False
         self._lie_exit.reset()
-        self._clear_transient_state()
+        self._clear_transient_state(now)
         self._backend.unmute()
         logger.warning("测谎/让权退出：连续未检出已满 300ms/5 帧，恢复挂机")
         return False, False
@@ -975,16 +975,19 @@ class BotRunner:
         cmd = InputCommand(frozenset(), (), True, timestamp)
 
         if self._waiting_window:
+            # 失焦期间冻结精力：只推进时间戳，不消耗也不恢复
+            self._arbiter.freeze_energy(timestamp)
             self._watchdog.feed_main_loop()
             return snapshot, intent, cmd, timestamp, False, True
 
         self._waiting_window = True
         self._emergency_active = True
-        self._clear_transient_state()
+        self._clear_transient_state(timestamp)
         try:
             self._backend.release_all()
         except Exception:  # 释放属硬件边界，失败必须显式上报后进入等待
             logger.exception("窗口丢失时全释放失败")
+        self._arbiter.freeze_energy(timestamp)
         self._log_dedup(
             logging.WARNING,
             "window_lost",
@@ -999,8 +1002,9 @@ class BotRunner:
         """人工接管：不读帧不做视觉，直接让权全释放并持续喂狗。"""
         if not self._manual_paused:
             self._manual_paused = True
-            self._clear_transient_state()
+            self._clear_transient_state(now)
             logger.warning("人工暂停接管：停手让权")
+        self._arbiter.freeze_energy(now)
 
         snapshot = self._last_snapshot
         if snapshot is None:
@@ -1026,8 +1030,10 @@ class BotRunner:
         """急停锁存期间：不读帧、不做视觉、不再下发任何按键，只保持让权与喂狗。"""
         if not self._estop_entered:
             self._estop_entered = True
-            self._clear_transient_state()
+            self._clear_transient_state(timestamp)
             logger.error("急停锁存中：停止一切输出，等待 F9 或人工解除（%s）", self._estop_reason)
+        # 急停期间冻结精力：不消耗也不恢复，解除后从当前时刻继续计时
+        self._arbiter.freeze_energy(timestamp)
 
         snapshot = self._last_snapshot
         if snapshot is None:
@@ -1077,10 +1083,12 @@ class BotRunner:
             frame_stale=False,
         )
 
-    def _clear_transient_state(self) -> None:
+    def _clear_transient_state(self, now: float | None = None) -> None:
         """清空执行/裁决瞬态并重锚定位，防止旧坐标余量继续冲刺。"""
         self._executor.reset()
         self._arbiter.reset_transient()
+        # 解冻精力并从当前时刻重新计时：暂停/急停时长不会被一次性补算
+        self._arbiter.resume_energy(time.monotonic() if now is None else float(now))
         self._locator.reanchor(self._locator.world_x, self._locator.world_y)
 
     def _notify_lie_alert(self, reason: str) -> None:
@@ -1206,7 +1214,7 @@ class BotRunner:
         if not self._link_down_dumped:
             self._link_down_dumped = True
             self._dump_blackbox("serial_disconnect", now, force=True, critical=True)
-        self._clear_transient_state()
+        self._clear_transient_state(now)
         self._watchdog.feed_main_loop()
         try:
             reconnected = bool(self._backend.try_reconnect())
