@@ -11,7 +11,8 @@ from core.failcodes import (
 
 
 def test_eight_real_fail_codes_and_unknown_are_stable():
-    expected = {
+    # 已发布的值永久冻结：只允许追加新码，绝不允许改动/删除既有取值
+    published = {
         "F001_STUCK",
         "F002_WHIFF",
         "F003_LIE_DETECT",
@@ -20,11 +21,15 @@ def test_eight_real_fail_codes_and_unknown_are_stable():
         "F006_PORT_COOLDOWN",
         "F007_CLIMB_RETRY_EXHAUSTED",
         "F008_POST_CAST_CONFLICT",
-        "F999_UNKNOWN",
     }
-    assert {code.value for code in FailCode} == expected
+    added = {"F009_ANCHOR_DEGRADED"}
+    assert published <= {code.value for code in FailCode}
+    assert {code.value for code in FailCode} == published | added | {"F999_UNKNOWN"}
+    assert FailCode.ANCHOR_DEGRADED.value == "F009_ANCHOR_DEGRADED"
     assert set(FAIL_CODE_LABELS) == set(FailCode)
+    assert FAIL_CODE_LABELS[FailCode.ANCHOR_DEGRADED] == "玩家锚点降级"
     assert as_fail_code("F001_STUCK") is FailCode.STUCK
+    assert as_fail_code("F009_ANCHOR_DEGRADED") is FailCode.ANCHOR_DEGRADED
     assert as_fail_code("NOPE") is FailCode.UNKNOWN
 
 

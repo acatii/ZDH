@@ -553,3 +553,19 @@ def test_build_runner_wires_physical_estop_relay(tmp_path, monkeypatch):
     assert runner.is_estopped is True
     assert runner._backend.held_keys == frozenset(), "物理急停必须清空持键缓存"
     assert ("RELEASE_ALL",) in runner._backend.events
+
+
+def test_build_runner_passes_anchor_hold_window_to_perceiver(tmp_path):
+    """P1 修复：名字丢失容忍窗可配置，并透传到默认感知适配器（默认 2.5s）。"""
+    runner = run_bot.build_runner(
+        dry_run=True,
+        frame_source=_FakeSource(),
+        blackbox_dir=tmp_path,
+        anchor_hold_sec=3.0,
+    )
+    assert isinstance(runner._perceiver, DefaultPerceptionAdapter)
+    assert runner._perceiver._anchor_hold_sec == pytest.approx(3.0)
+
+    default_parser = run_bot._build_arg_parser()
+    parsed = default_parser.parse_args(["--dry-run"])
+    assert parsed.anchor_hold_sec == pytest.approx(2.5), "默认容忍窗必须是 2~3s 区间内的 2.5s"

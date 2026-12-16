@@ -12,7 +12,7 @@ from enum import Enum
 
 
 class FailCode(str, Enum):
-    """八个真实失败触发点 + 未知异常兜底码；值一旦发布不得更改。"""
+    """九个真实失败触发点 + 未知异常兜底码；已发布的值不得更改。"""
 
     STUCK = "F001_STUCK"
     WHIFF = "F002_WHIFF"
@@ -22,6 +22,7 @@ class FailCode(str, Enum):
     PORT_COOLDOWN = "F006_PORT_COOLDOWN"
     CLIMB_RETRY_EXHAUSTED = "F007_CLIMB_RETRY_EXHAUSTED"
     POST_CAST_CONFLICT = "F008_POST_CAST_CONFLICT"
+    ANCHOR_DEGRADED = "F009_ANCHOR_DEGRADED"
     UNKNOWN = "F999_UNKNOWN"
 
 
@@ -34,6 +35,7 @@ FAIL_CODE_LABELS: dict[FailCode, str] = {
     FailCode.PORT_COOLDOWN: "端口冷却",
     FailCode.CLIMB_RETRY_EXHAUSTED: "爬绳重试耗尽",
     FailCode.POST_CAST_CONFLICT: "后摇冲突",
+    FailCode.ANCHOR_DEGRADED: "玩家锚点降级",
     FailCode.UNKNOWN: "未知异常兜底",
 }
 

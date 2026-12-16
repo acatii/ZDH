@@ -127,7 +127,12 @@ from runtime.alerts import DesktopAlertNotifier
 from runtime.blackbox import BlackboxRecorder
 from runtime.hotkeys import HotkeyToggle, check_hotkey_accessibility
 from runtime.paths import ensure_workdir, resolve_resource
-from runtime.runner import BotRunner, DefaultPerceptionAdapter, PerceptionAdapter
+from runtime.runner import (
+    PLAYER_ANCHOR_HOLD_SEC,
+    BotRunner,
+    DefaultPerceptionAdapter,
+    PerceptionAdapter,
+)
 from runtime.watchdog import SafetyWatchdog
 from spatial.calibration import CalibrationProfile, MinimapCalibrator
 from spatial.topology import ConnectivityReport, MapTopology, apply_override
@@ -657,8 +662,13 @@ def _load_scroll_tracker(
     if not isinstance(raw, str) or not raw:
         logger.warning(
             "地图未附带完整小地图美术资源（minimap_image 缺失）：滚动小地图配准已关闭，"
-            "滚动/切图后会丢失定位；请用 python tools/calibrate_map.py 生成小地图 PNG，"
-            "并在地图 JSON 中填写 minimap_image"
+            "滚动/切图后会丢失定位。补救步骤：\n"
+            "  1) 截一张当前地图的小地图区域（或在游戏里滚到地图边缘各截一张）；\n"
+            "  2) python tools/calibrate_map.py --images 截图.png --map-id %s --output %s\n"
+            "     （该工具会同时写出 maps/<map_id>_minimap.png 并写回 minimap_image 字段）；\n"
+            "  3) 确认输出目录下有 PNG 后重新启动本程序",
+            map_data.get("map_id", "my_map"),
+            map_path,
         )
         return None
     candidates = [Path(map_path).resolve().parent / raw, Path(raw)]
@@ -710,6 +720,7 @@ def build_runner(
     physics: PhysicsProfile | None = None,
     firmware_policy: str = FIRMWARE_POLICY_WARN,
     config_overrides: dict[str, Any] | None = None,
+    anchor_hold_sec: float = PLAYER_ANCHOR_HOLD_SEC,
 ) -> BotRunner:
     """按参数装配完整 BotRunner；dry_run 时使用 MockInputBackend 不触碰真实键鼠。
 
@@ -941,8 +952,15 @@ def build_runner(
         if calibrator is None:
             logger.warning(
                 "⚠️ 地图 %s 未提供可用标定（calibration 缺失或非法）：小地图像素→世界坐标换算已关闭，"
-                "只靠运动学推算；请用 python tools/calibrate_map.py 重新标定并写回地图 JSON",
+                "只靠运动学推算，长时间运行会漂移到平台外（表现为「有怪却待机」）。可操作步骤：\n"
+                "  1) 站到地图里按 F11（或用截图工具）抓一张含小地图的游戏画面；\n"
+                "  2) python tools/calibrate_map.py --images 截图.png --map-id %s --output %s\n"
+                "     （标完点 s 保存，工具会写出坐标标定与小地图 PNG）；\n"
+                "  3) 重新用 --map %s 启动，日志出现「标定已加载」即生效",
                 resolved_map_id,
+                resolved_map_id,
+                resolved_map_path,
+                resolved_map_path,
             )
         elif calibration_source and calibration_source != "实测":
             logger.warning(
@@ -980,6 +998,7 @@ def build_runner(
             mp_hsv_range=effective_vitals.mp_hsv_range,
             target_detector=detector,
             lie_detect_probe=lie_probe,
+            anchor_hold_sec=anchor_hold_sec,
         )
     else:
         logger.info("使用外部注入感知适配器，跳过血蓝 ROI 注入")
@@ -1161,6 +1180,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--lie-template", default=None, help="可选测谎弹窗模板图路径")
     parser.add_argument(
+        "--anchor-hold-sec",
+        type=float,
+        default=PLAYER_ANCHOR_HOLD_SEC,
+        help=(
+            "玩家名字标签被遮挡时，沿用上次锚点位置的容忍秒数（默认 2.5，建议 2~3）。"
+            "超过该时长锚点显式失效并标记低置信，命中判定改用放宽射程"
+        ),
+    )
+    parser.add_argument(
         "--blackbox-dir",
         default=None,
         help="黑匣子导出目录；不传则自动放在 <--log-dir>/blackbox",
@@ -1285,6 +1313,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if not args.dry_run and not options.serial_port:
         parser.error("实机模式必须提供 --serial-port，或改用 --dry-run")
+    if not 0.2 <= args.anchor_hold_sec <= 10.0:
+        parser.error(f"--anchor-hold-sec 必须落在 0.2~10.0 秒：{args.anchor_hold_sec}")
 
     accessible, hint = check_hotkey_accessibility()
     if not accessible:
@@ -1333,6 +1363,7 @@ def main(argv: list[str] | None = None) -> int:
             physics_path=args.physics,
             firmware_policy=args.firmware_policy,
             config_overrides=options.safety_overrides,
+            anchor_hold_sec=args.anchor_hold_sec,
         )
     except ValueError as exc:
         parser.error(str(exc))

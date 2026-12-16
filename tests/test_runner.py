@@ -484,7 +484,7 @@ def test_default_perception_adapter_reads_hp_bar_from_roi():
 
 
 def test_player_anchor_holds_last_position_when_name_tag_occluded_and_expires():
-    """名字被遮挡时先用上次位置续接，超过 1s 才显式失效回退，恢复后立即切回真实位置。"""
+    """名字被遮挡时先用上次位置续接，超过默认 2.5s 才显式失效回退，恢复后立即切回真实位置。"""
     name_tag = DetectionBox("player", 160, 376, 230, 402, 0.99, "template")
     monster = DetectionBox("monster", 150, 20, 170, 60, 0.9, "test")
     state = {"visible": True}
@@ -504,9 +504,9 @@ def test_player_anchor_holds_last_position_when_name_tag_occluded_and_expires():
     def observe(seq: int, now: float):
         return adapter.observe(
             FramePacket(seq, now, image, 200, 100, False), frozenset(), now
-        ).player_box
+        )
 
-    first = observe(1, 100.0)
+    first = observe(1, 100.0).player_box
     assert first is not None
     assert (first.x1, first.y1) == (
         160 + PLAYER_NAME_TAG_OFFSET_X,
@@ -514,24 +514,94 @@ def test_player_anchor_holds_last_position_when_name_tag_occluded_and_expires():
     )
 
     state["visible"] = False
-    held = observe(2, 100.5)
+    held = observe(2, 100.5).player_box
     assert held is not None
     assert (held.x1, held.y1) == (first.x1, first.y1), (
         "名字被遮挡的瞬间必须沿用上次识别到的位置，不能立刻掉回画面中心"
     )
     assert held.source == "player_hold", "续接状态必须显式标出来，不能伪装成实时识别"
 
-    expired = observe(3, 101.5)
+    # 1.5s / 2.4s 都还在新的 2.5s 容忍窗内：实机 1s 就失效会让怪物坐标整体偏移
+    still_held = observe(3, 102.4).player_box
+    assert still_held is not None and still_held.source == "player_hold"
+    assert observe(3, 102.4).debug_meta["player_anchor"] == "hold"
+
+    expired_snapshot = observe(4, 102.6)
+    expired = expired_snapshot.player_box
     assert expired is not None
     assert (
         (expired.x1 + expired.x2) / 2.0,
         (expired.y1 + expired.y2) / 2.0,
     ) == (100.0, 50.0), "丢失超过容忍上限必须显式失效并回退到画面中心降级锚点"
+    assert expired_snapshot.debug_meta["player_anchor"] == "center", (
+        "回退到画面中心必须在快照里显式标记，裁决层据此放宽命中判定"
+    )
 
     state["visible"] = True
-    recovered = observe(4, 101.6)
+    recovered = observe(5, 102.7).player_box
     assert recovered is not None
     assert (recovered.x1, recovered.y1) == (first.x1, first.y1), "名字恢复后要立刻切回真实识别位置"
+
+
+def test_player_anchor_hold_window_is_configurable():
+    """容忍窗可配置：自定义 0.8s 时，0.9s 就必须判定失效（不再依赖写死的 1.0s）。"""
+    name_tag = DetectionBox("player", 160, 376, 230, 402, 0.99, "template")
+    monster = DetectionBox("monster", 150, 20, 170, 60, 0.9, "test")
+    state = {"visible": True}
+
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        target_detector=lambda _frame: (monster, name_tag) if state["visible"] else (monster,),
+        anchor_hold_sec=0.8,
+    )
+    image = np.zeros((100, 200, 3), dtype=np.uint8)
+
+    def observe(seq: int, now: float):
+        return adapter.observe(FramePacket(seq, now, image, 200, 100, False), frozenset(), now).player_box
+
+    assert observe(1, 100.0) is not None
+    state["visible"] = False
+    held = observe(2, 100.7)
+    assert held is not None and held.source == "player_hold"
+    expired = observe(3, 100.9)
+    assert expired is not None and expired.source == "camera_center"
+
+    with pytest.raises(ValueError, match="玩家锚点容忍窗必须为正"):
+        DefaultPerceptionAdapter(
+            tracker=object(),
+            bars=None,
+            locator=KinematicsFusionLocator(),
+            anchor_hold_sec=0.0,
+        )
+
+
+def test_target_details_log_is_rate_limited(caplog):
+    """P2 诊断：目标明细带类别/坐标/置信度，且每秒最多一行，不刷屏。"""
+    monster = DetectionBox("monster", 150, 20, 170, 60, 0.87, "template")
+    player = DetectionBox("player", 100, 100, 120, 140, 0.95, "test")
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        target_detector=lambda _frame: (monster, player),
+    )
+    image = np.zeros((100, 200, 3), dtype=np.uint8)
+    caplog.set_level(logging.INFO, logger="runtime.runner")
+
+    for seq, now in ((1, 100.0), (2, 100.2), (3, 100.9)):
+        adapter.observe(FramePacket(seq, now, image, 200, 100, False), frozenset(), now)
+    adapter.observe(FramePacket(4, 101.1, image, 200, 100, False), frozenset(), 101.1)
+
+    details = [record for record in caplog.records if "目标明细" in record.getMessage()]
+    assert len(details) == 2, "同一秒内的多帧只允许打印一行目标明细"
+    message = details[0].getMessage()
+    assert "monster@(160,40)" in message
+    assert "conf=0.87" in message
+    assert "player@(110,120)" in message
 
 
 def test_player_anchor_prefers_player_detection_and_falls_back_to_camera_center():

@@ -922,3 +922,295 @@ def test_world_point_uses_profile_pixel_scale():
     point = arbiter._world_point(box, _snapshot(world=(50.0, 0.0)), ctx)
 
     assert point == pytest.approx((70.0, 0.0)), "10px 偏移按档案比例放大为 20 世界单位"
+
+
+# ---------------- 锚点降级（P0：看到怪却不打）与技能门限降级 ----------------
+
+def _world_skills() -> JobSkillProfile:
+    """按实机 warrior.json 的射程构造技能：slash 前 120 / thrust 前 170 / spin 四周 90。"""
+    return JobSkillProfile(
+        attacks=(
+            AttackSkillSpec(
+                skill_id="slash",
+                key="1",
+                kind=AttackKind.FRONT_AOE,
+                range_front=120.0,
+                range_back=0.0,
+                range_up=60.0,
+                range_down=70.0,
+                damage_weight=1.0,
+                cooldown_sec=0.9,
+                cast_lock_sec=0.3,
+            ),
+            AttackSkillSpec(
+                skill_id="thrust",
+                key="ctrl",
+                kind=AttackKind.FRONT_SINGLE,
+                range_front=170.0,
+                range_back=0.0,
+                range_up=60.0,
+                range_down=60.0,
+                damage_weight=2.2,
+                cooldown_sec=0.75,
+                cast_lock_sec=0.35,
+                can_hold=False,
+            ),
+            AttackSkillSpec(
+                skill_id="spin",
+                key="shift",
+                kind=AttackKind.CENTERED_AOE,
+                range_front=90.0,
+                range_back=90.0,
+                range_up=50.0,
+                range_down=50.0,
+                damage_weight=1.4,
+                cooldown_sec=1.6,
+                cast_lock_sec=0.45,
+                can_hold=False,
+            ),
+        )
+    )
+
+
+def _anchored_snapshot(
+    offsets: tuple[tuple[float, float], ...],
+    *,
+    truth: tuple[float, float] = (760.0, 420.0),
+    anchor: tuple[float, float] = (760.0, 420.0),
+    source: str = "test",
+    anchor_state: str | None = None,
+    world: tuple[float, float] = (50.0, 0.0),
+) -> WorldSnapshot:
+    """按「真实角色位置 truth / 锚点框中心 anchor」构造快照，模拟锚点偏移。"""
+    player = DetectionBox(
+        "player",
+        int(anchor[0]) - 10,
+        int(anchor[1]) - 20,
+        int(anchor[0]) + 10,
+        int(anchor[1]) + 20,
+        1.0,
+        source,
+    )
+    targets: list[DetectionBox] = [player]
+    for dx, dy in offsets:
+        cx, cy = truth[0] + dx, truth[1] - dy
+        targets.append(
+            DetectionBox("monster", int(cx) - 8, int(cy) - 10, int(cx) + 8, int(cy) + 10, 0.85, "template")
+        )
+    meta: dict[str, object] = {}
+    if anchor_state is not None:
+        meta["player_anchor"] = anchor_state
+    return WorldSnapshot(
+        frame_seq=0,
+        captured_at=0.0,
+        map_id=MAP_ID,
+        world_x=world[0],
+        world_y=world[1],
+        vx=0.0,
+        vy=0.0,
+        loc_source="test",
+        is_blind=False,
+        blind_duration=0.0,
+        hp_ratio=1.0,
+        mp_ratio=1.0,
+        targets=tuple(targets),
+        player_box=player,
+        lie_detect_triggered=False,
+        frame_stale=False,
+        debug_meta=meta,
+    )
+
+
+def test_degraded_camera_center_anchor_still_attacks_visible_monsters():
+    """P0 回归：锚点回退画面中心时坐标整体偏移 180~240px，放宽命中框后必须照样出招。"""
+    skills = _world_skills()
+    ctx = _context(skills, config=_steady_config(skills))
+    # 真实角色 (760,420)，回退锚点 (640,360)：屏幕偏移被算成 +180/+240，实为 +60/+60
+    degraded = _anchored_snapshot(
+        ((60.0, 0.0), (60.0, 20.0)),
+        anchor=(640.0, 360.0),
+        source="camera_center",
+        anchor_state="center",
+    )
+
+    intent = Arbiter().decide(degraded, now=0.0, context=ctx)
+
+    assert intent.intent_type == "attack", "坐标不可信也必须能打，不能全程待机"
+    assert intent.priority == 4
+    assert intent.debug_meta["anchor_trust"] == "degraded"
+    assert intent.debug_meta["range_relax"] == pytest.approx(2.0)
+    assert intent.debug_meta["fail_code"] == "F009_ANCHOR_DEGRADED"
+
+
+def test_degraded_anchor_fail_code_is_edge_triggered_only():
+    """持续降级期间只写 debug_meta，不再逐帧抛失败码，避免日志刷屏。"""
+    skills = _world_skills()
+    ctx = _context(skills, config=_steady_config(skills))
+    snapshot = _anchored_snapshot(
+        ((60.0, 0.0),), anchor=(640.0, 360.0), source="camera_center", anchor_state="center"
+    )
+    arbiter = Arbiter()
+
+    first = arbiter.decide(snapshot, now=0.0, context=ctx)
+    second = arbiter.decide(snapshot, now=2.0, context=ctx)
+
+    assert first.debug_meta["fail_code"] == "F009_ANCHOR_DEGRADED"
+    assert "fail_code" not in second.debug_meta
+    assert second.debug_meta["anchor_trust"] == "degraded"
+
+
+def test_hold_anchor_relaxes_range_and_live_anchor_does_not():
+    """名字遮挡续接（低置信）时轻微放宽；实时可信时绝不放宽，射程不足就该待机。"""
+    skills = _world_skills()
+    ctx = _context(skills, config=_steady_config(skills))
+    far = ((200.0, 0.0),)  # 超出 thrust 170，但在 1.25 倍放宽内（212.5）
+
+    live = Arbiter().decide(
+        _anchored_snapshot(far, world=(9999.0, 9999.0)), now=0.0, context=ctx
+    )
+    held = Arbiter().decide(
+        _anchored_snapshot(far, source="player_hold", anchor_state="hold"),
+        now=0.0,
+        context=ctx,
+    )
+
+    assert live.intent_type == "idle"
+    assert "射程不足" in live.reason
+    assert live.debug_meta["skill_reject"]["slash"] == "射程不足"
+    assert held.intent_type == "attack"
+    assert held.target_id == "thrust"
+    assert held.debug_meta["anchor_trust"] == "hold"
+
+
+def test_missing_anchor_box_is_explicit_and_rate_limited(caplog):
+    """没有锚点时显式失效：不猜坐标、不出招，并且告警限频而不是逐帧刷屏。"""
+    import logging
+
+    skills = _world_skills()
+    ctx = _context(skills, config=_steady_config(skills))
+    snapshot = replace(
+        _anchored_snapshot(((60.0, 0.0),), world=(9999.0, 9999.0)), player_box=None
+    )
+    arbiter = Arbiter()
+    caplog.set_level(logging.WARNING, logger="arbiter.arbiter")
+
+    first = arbiter.decide(snapshot, now=0.0, context=ctx)
+    arbiter.decide(snapshot, now=0.5, context=ctx)
+    arbiter.decide(snapshot, now=6.0, context=ctx)
+
+    assert first.intent_type == "idle"
+    warnings = [record for record in caplog.records if "放弃把" in record.getMessage()]
+    assert len(warnings) == 2, "5 秒内只允许告警一次"
+
+
+def test_single_target_skill_is_not_skipped_when_multiple_monsters():
+    """多怪时单体技能不再被 single_target_max=1 整条跳过（最近目标兜底）。"""
+    single_only = JobSkillProfile(
+        attacks=(
+            AttackSkillSpec(
+                skill_id="thrust",
+                key="ctrl",
+                kind=AttackKind.FRONT_SINGLE,
+                range_front=170.0,
+                range_back=0.0,
+                range_up=60.0,
+                range_down=60.0,
+                damage_weight=2.2,
+                cooldown_sec=0.75,
+                cast_lock_sec=0.35,
+                can_hold=False,
+            ),
+        )
+    )
+    ctx = _context(single_only, config=_steady_config(single_only))
+    snapshot = _anchored_snapshot(((60.0, 0.0), (100.0, 0.0), (140.0, 0.0)))
+
+    intent = Arbiter().decide(snapshot, now=0.0, context=ctx)
+
+    assert intent.intent_type == "attack"
+    assert intent.target_id == "thrust"
+
+
+def test_aoe_still_preferred_over_penalised_single_target():
+    """单体只是降权兜底：群攻能打到更多怪时依然优先群攻。"""
+    skills = _world_skills()
+    ctx = _context(skills, config=_steady_config(skills))
+    snapshot = _anchored_snapshot(((60.0, 0.0), (100.0, 0.0), (140.0, 0.0)))
+
+    intent = Arbiter().decide(snapshot, now=0.0, context=ctx)
+
+    assert intent.target_id == "slash", "三只怪都在 slash 射程内，应优先群攻"
+
+
+def test_aoe_threshold_downgrade_allows_single_hit():
+    """没有别的技能可用时，群攻门限从 hits>=2 降级到 hits>=1，并记录降级原因。"""
+    aoe_only = JobSkillProfile(
+        attacks=(
+            AttackSkillSpec(
+                skill_id="slash",
+                key="1",
+                kind=AttackKind.FRONT_AOE,
+                range_front=120.0,
+                range_back=0.0,
+                range_up=60.0,
+                range_down=70.0,
+                damage_weight=1.0,
+                cooldown_sec=0.9,
+                cast_lock_sec=0.3,
+            ),
+        )
+    )
+    ctx = _context(aoe_only, config=_steady_config(aoe_only))
+    snapshot = _anchored_snapshot(((50.0, 0.0),))
+
+    intent = Arbiter().decide(snapshot, now=0.0, context=ctx)
+
+    assert intent.intent_type == "attack"
+    assert intent.target_id == "slash"
+    assert intent.debug_meta["skill_reject"]["slash"] == "数量门限(命中 1 < 2)"
+
+
+def test_idle_reason_explains_why_monsters_are_not_attacked():
+    """待机不再只写「无战斗目标」：有怪时把射程/门限/冷却与锚点状态写进 reason。"""
+    skills = _world_skills()
+    ctx = _context(skills, config=_steady_config(skills))
+    snapshot = _anchored_snapshot(((600.0, 0.0),), world=(9999.0, 9999.0))
+
+    intent = Arbiter().decide(snapshot, now=0.0, context=ctx)
+
+    assert intent.intent_type == "idle"
+    assert "视野内 1 只怪" in intent.reason
+    assert "射程不足" in intent.reason
+    assert "不在任何平台" in intent.reason, "定位未标定导致的不可导航也必须写进 reason"
+    assert set(intent.debug_meta["skill_reject"]) == {"slash", "thrust", "spin"}
+
+
+def test_anchor_degrade_cycle_never_goes_fully_idle_while_monsters_visible():
+    """复刻实机 2 分 17 秒的「识别→惯性续接→回退画面中心」循环：每个阶段都必须能出招。
+
+    修复前：回退画面中心阶段怪物坐标整体偏 100~200px，命中数恒为 0，整段 idle；
+    修复后：锚点降级期间按放宽射程判定，三个阶段的攻击帧数都必须 > 0。
+    """
+    skills = _world_skills()
+    ctx = _context(skills, config=_steady_config(skills))
+    arbiter = Arbiter()
+    dt = 1.0 / 12.0
+    counts: dict[str, dict[str, int]] = {"live": {}, "hold": {}, "center": {}}
+
+    for index in range(144):
+        phase = index % 48
+        mode = "live" if phase < 24 else ("hold" if phase < 36 else "center")
+        source = {"live": "test", "hold": "player_hold", "center": "camera_center"}[mode]
+        anchor = (760.0, 420.0) if mode != "center" else (640.0, 360.0)
+        snapshot = _anchored_snapshot(
+            ((60.0, 0.0), (120.0, 0.0)),
+            anchor=anchor,
+            source=source,
+            anchor_state=None if mode == "live" else mode,
+            world=(9999.0, 9999.0),
+        )
+        intent = arbiter.decide(snapshot, now=index * dt, context=ctx)
+        counts[mode][intent.intent_type] = counts[mode].get(intent.intent_type, 0) + 1
+
+    for mode in ("live", "hold", "center"):
+        assert counts[mode].get("attack", 0) > 0, f"{mode} 阶段出现「看到怪却全程待机」：{counts[mode]}"

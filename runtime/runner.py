@@ -54,7 +54,17 @@ PLAYER_NAME_TAG_OFFSET_X = -13
 PLAYER_NAME_TAG_OFFSET_Y = -42
 #: 玩家名字标签被遮挡时，最多沿用「上一次识别到的位置」多久（秒）。
 #: 超时必须显式失效并回退降级锚点，绝不无限期拿旧位置假装角色还在那里。
-PLAYER_ANCHOR_HOLD_SEC = 1.0
+#: 实机 2 分 17 秒数据显示名字被技能特效遮挡常在 1s 以上，1.0s 会频繁掉回画面中心，
+#: 导致怪物世界坐标整体偏移 100~200px；这里放宽到 2.5s（可配置）。
+PLAYER_ANCHOR_HOLD_SEC = 2.5
+#: 锚点状态（写入 WorldSnapshot.debug_meta["player_anchor"]，供裁决层判定坐标可信度）
+ANCHOR_STATE_LIVE = "live"
+ANCHOR_STATE_HOLD = "hold"
+ANCHOR_STATE_CENTER = "center"
+ANCHOR_STATE_MISSING = "missing"
+#: 目标明细日志限频（秒）与单行最多打印多少个框
+TARGET_LOG_INTERVAL_SEC = 1.0
+TARGET_LOG_MAX_ITEMS = 8
 DEFAULT_MAX_SLOW_INTERVAL_SCALE = 8.0
 STATS_MAX_SAMPLES = 2048
 LIE_EXIT_CONFIRM_SEC = 0.30
@@ -195,9 +205,12 @@ class DefaultPerceptionAdapter:
         target_detector: Callable[[FramePacket], tuple[DetectionBox, ...]] | None = None,
         lie_detect_probe: Callable[[FramePacket | None, float], bool] | None = None,
         scroll_tracker: MinimapScrollTracker | None = None,
+        anchor_hold_sec: float = PLAYER_ANCHOR_HOLD_SEC,
     ) -> None:
         if stale_after_sec <= 0:
             raise ValueError(f"帧陈旧阈值必须为正：{stale_after_sec}")
+        if anchor_hold_sec <= 0:
+            raise ValueError(f"玩家锚点容忍窗必须为正：{anchor_hold_sec}")
         if (hp_roi is None) != (hp_hsv_range is None):
             raise ValueError("hp_roi 与 hp_hsv_range 必须同时配置")
         if (mp_roi is None) != (mp_hsv_range is None):
@@ -222,6 +235,9 @@ class DefaultPerceptionAdapter:
         self._last_hp = -1.0
         self._last_mp = 1.0
         self._center_anchor_logged = False
+        self._anchor_hold_sec = float(anchor_hold_sec)
+        self._anchor_state = ANCHOR_STATE_MISSING
+        self._last_target_log_at: float | None = None
         # 玩家锚点「识别一次后惯性续接」：名字被遮挡时不立刻掉回画面中心，先沿用上次位置
         self._anchor_box: DetectionBox | None = None
         self._anchor_seen_at: float | None = None
@@ -296,7 +312,7 @@ class DefaultPerceptionAdapter:
             frame.captured_at > 0.0
             and (float(now) - float(frame.captured_at)) > self._stale_after_sec
         )
-        targets = self._detect_targets(frame)
+        targets = self._detect_targets(frame, float(now))
         return self._build_snapshot(
             frame.frame_seq,
             float(frame.captured_at),
@@ -394,12 +410,39 @@ class DefaultPerceptionAdapter:
             logger.info("血条读取已恢复：hp=%.2f", self._last_hp)
             self._hp_unknown_logged = False
 
-    def _detect_targets(self, frame: FramePacket) -> tuple[DetectionBox, ...]:
+    def _detect_targets(
+        self, frame: FramePacket, now: float | None = None
+    ) -> tuple[DetectionBox, ...]:
         if self._target_detector is None:
             return ()
         boxes = tuple(self._target_detector(frame))
         logger.debug("识别到目标数量 targets=%d", len(boxes))
+        self._log_target_details(boxes, now)
         return boxes
+
+    def _log_target_details(
+        self, boxes: tuple[DetectionBox, ...], now: float | None
+    ) -> None:
+        """限频打印目标明细（类别/中心坐标/尺寸/置信度），便于用户确认是否误检。
+
+        逐帧打印会刷屏，因此每 TARGET_LOG_INTERVAL_SEC 最多一行，且只列前 N 个框；
+        没有目标时不打印（避免与「无目标」日志重复）。
+        """
+        if not boxes:
+            return
+        timestamp = time.monotonic() if now is None else float(now)
+        last = self._last_target_log_at
+        if last is not None and timestamp - last < TARGET_LOG_INTERVAL_SEC:
+            return
+        self._last_target_log_at = timestamp
+        shown = boxes[:TARGET_LOG_MAX_ITEMS]
+        detail = "; ".join(
+            f"{box.label}@({(box.x1 + box.x2) // 2},{(box.y1 + box.y2) // 2})"
+            f"[{box.x2 - box.x1}x{box.y2 - box.y1}]conf={box.confidence:.2f}"
+            for box in shown
+        )
+        more = "" if len(boxes) <= len(shown) else f" …另 {len(boxes) - len(shown)} 个"
+        logger.info("目标明细 targets=%d：%s%s", len(boxes), detail, more)
 
     def _player_anchor(
         self, targets: tuple[DetectionBox, ...], frame: FramePacket, now: float
@@ -411,7 +454,7 @@ class DefaultPerceptionAdapter:
 
         名字可能被技能特效/怪物/NPC 遮挡：识别到一次就缓存身体框，之后每帧先用缓存续接
         （镜头跟随角色，屏幕位置基本不动，所以按「零速度惯性」保持原位置），
-        连续超过 PLAYER_ANCHOR_HOLD_SEC 都找不回才显式失效、告警并回退到降级锚点。
+        连续超过 anchor_hold_sec（默认 2.5s）都找不回才显式失效、告警并回退到降级锚点。
         一个怪框都没有且没有缓存时返回 None，让上层放弃换算而不是猜坐标。
         """
         players = [box for box in targets if box.label in PLAYER_LABELS]
@@ -429,6 +472,7 @@ class DefaultPerceptionAdapter:
                 )
             self._anchor_box = anchor
             self._anchor_seen_at = float(now)
+            self._anchor_state = ANCHOR_STATE_LIVE
             if self._anchor_hold_logged or self._anchor_lost_logged:
                 logger.info("玩家锚点已恢复实时识别")
             self._anchor_hold_logged = False
@@ -437,19 +481,23 @@ class DefaultPerceptionAdapter:
 
         held = self._hold_anchor(float(now))
         if held is not None:
+            self._anchor_state = ANCHOR_STATE_HOLD
             return held
 
         if not targets:
+            self._anchor_state = ANCHOR_STATE_MISSING
             return None
         height, width = frame.image.shape[:2]
         if not self._center_anchor_logged:
             logger.warning(
-                "未识别到玩家框，按「镜头居中」用画面中心 (%d,%d) 当玩家锚点换算怪物坐标；"
-                "若角色不在画面中心，请提供能识别玩家位置的模型",
+                "未识别到玩家框，按「镜头居中」用画面中心 (%d,%d) 当玩家锚点换算怪物坐标（低置信）；"
+                "若角色不在画面中心，请提供能识别玩家位置的模型，"
+                "或把角色截图放进 models/templates/player/ 用模板识别名字标签",
                 width // 2,
                 height // 2,
             )
             self._center_anchor_logged = True
+        self._anchor_state = ANCHOR_STATE_CENTER
         return DetectionBox(
             "player",
             width // 2 - 1,
@@ -467,12 +515,13 @@ class DefaultPerceptionAdapter:
         if box is None or seen_at is None:
             return None
         elapsed = max(0.0, float(now) - seen_at)
-        if elapsed > PLAYER_ANCHOR_HOLD_SEC:
+        if elapsed > self._anchor_hold_sec:
             if not self._anchor_lost_logged:
                 logger.warning(
-                    "玩家锚点已丢失 %.2fs（上限 %.1fs），显式失效并回退降级锚点",
+                    "玩家锚点已丢失 %.2fs（容忍窗 %.1fs），显式失效并回退降级锚点；"
+                    "本帧起坐标标为不可信，命中判定改用放宽射程",
                     elapsed,
-                    PLAYER_ANCHOR_HOLD_SEC,
+                    self._anchor_hold_sec,
                 )
                 self._anchor_lost_logged = True
             self._anchor_box = None
@@ -480,9 +529,9 @@ class DefaultPerceptionAdapter:
             return None
         if not self._anchor_hold_logged:
             logger.warning(
-                "玩家名字被遮挡/未识别，暂用 %.2fs 前的位置惯性续接（最长 %.1fs）",
+                "玩家名字被遮挡/未识别，暂用 %.2fs 前的位置惯性续接（最长 %.1fs，低置信）",
                 elapsed,
-                PLAYER_ANCHOR_HOLD_SEC,
+                self._anchor_hold_sec,
             )
             self._anchor_hold_logged = True
         return replace(box, source="player_hold")
@@ -515,6 +564,12 @@ class DefaultPerceptionAdapter:
             meta["hp_unknown"] = True
         if stale:
             meta["fail_code"] = FailCode.FRAME_STALE.value
+        # 锚点可信度显式下传：裁决层据此决定命中判定是否放宽（不新增契约字段）
+        meta["player_anchor"] = (
+            self._anchor_state if player_box is not None else ANCHOR_STATE_MISSING
+        )
+        if player_box is not None:
+            meta["player_anchor_source"] = str(player_box.source)
         return WorldSnapshot(
             frame_seq=int(frame_seq),
             captured_at=float(captured_at),
