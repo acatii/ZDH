@@ -53,19 +53,22 @@ def check_hotkey_accessibility(
     except Exception as exc:  # 探测属系统边界，异常必须转成可读提示
         return (False, f"⚠️ 热键自检异常：{exc}，请检查权限或输入法占用")
 
-    if sys.platform == "win32":
-        admin_check = is_admin_fn if is_admin_fn is not None else _is_admin
-        try:
-            is_admin = bool(admin_check())
-        except Exception as exc:
-            return (False, f"⚠️ 无法确认管理员权限（{exc}），热键可能被系统拦截")
-        if not is_admin:
-            return (False, ADMIN_HINT)
+    admin_check = is_admin_fn if is_admin_fn is not None else _is_admin
+    try:
+        is_admin = bool(admin_check())
+    except Exception as exc:
+        return (False, f"⚠️ 无法确认管理员权限（{exc}），热键可能被系统拦截")
+    if not is_admin:
+        return (False, ADMIN_HINT)
     return (True, ACCESS_OK_MESSAGE)
 
 
 class HotkeyToggle:
-    """F9 暂停、F10 退出、F11 抓拍、F12 瞬时急停；全部为上升沿触发。"""
+    """F9 暂停、F10 退出、F11 抓拍、F12 瞬时急停；全部为上升沿触发。
+
+    后台监听线程与主循环可能同时调用 poll()，所有状态变更都在锁内完成，
+    回调统一在锁外触发，既消除双轮询竞态，也避免回调重入死锁。
+    """
 
     def __init__(
         self,
@@ -75,6 +78,7 @@ class HotkeyToggle:
         snapshot_vk: int = VK_F11,
         estop_vk: int = VK_F12,
         on_estop: Callable[[], None] | None = None,
+        on_resume: Callable[[], None] | None = None,
     ) -> None:
         keys = [int(toggle_vk), int(exit_vk), int(snapshot_vk), int(estop_vk)]
         if len(set(keys)) != 4:
@@ -82,6 +86,8 @@ class HotkeyToggle:
         self._toggle_vk, self._exit_vk, self._snapshot_vk, self._estop_vk = keys
         self._key_down = key_down_fn if key_down_fn is not None else _windows_key_down
         self._on_estop = on_estop
+        self._on_resume = on_resume
+        self._lock = threading.RLock()
         self._paused = False
         self._exit_requested = False
         self._snapshot_requested = False
@@ -96,19 +102,28 @@ class HotkeyToggle:
 
     @property
     def is_paused(self) -> bool:
-        return self._paused
+        with self._lock:
+            return self._paused
 
     def is_exit_requested(self) -> bool:
-        return self._exit_requested
+        with self._lock:
+            return self._exit_requested
 
     def is_estop_requested(self) -> bool:
-        return self._estop_requested
+        with self._lock:
+            return self._estop_requested
+
+    def force_pause(self) -> None:
+        """外部急停后强制置为暂停，使下一次 F9 成为明确的恢复上升沿。"""
+        with self._lock:
+            self._paused = True
 
     def consume_snapshot_request(self) -> bool:
         """读取并清零手动抓拍请求：按一次只触发一次。"""
-        requested = self._snapshot_requested
-        self._snapshot_requested = False
-        return requested
+        with self._lock:
+            requested = self._snapshot_requested
+            self._snapshot_requested = False
+            return requested
 
     def start_monitor(self, interval_sec: float = MONITOR_INTERVAL_SEC) -> None:
         """启动 daemon 后台监听线程，10ms 级轮询热键，不等主循环帧周期。"""
@@ -141,31 +156,41 @@ class HotkeyToggle:
             self._monitor_stop.wait(self._monitor_interval)
 
     def poll(self) -> bool:
-        """轮询热键并返回当前是否暂停；仅上升沿改变状态。"""
-        toggle_down = bool(self._key_down(self._toggle_vk))
-        if toggle_down and not self._toggle_was_down:
-            self._paused = not self._paused
-        self._toggle_was_down = toggle_down
+        """轮询热键并返回当前是否暂停；仅上升沿改变状态，线程安全。"""
+        fire_resume = False
+        fire_estop = False
+        with self._lock:
+            toggle_down = bool(self._key_down(self._toggle_vk))
+            if toggle_down and not self._toggle_was_down:
+                self._paused = not self._paused
+                fire_resume = not self._paused
+            self._toggle_was_down = toggle_down
 
-        exit_down = bool(self._key_down(self._exit_vk))
-        if exit_down and not self._exit_was_down:
-            self._exit_requested = True
-        self._exit_was_down = exit_down
+            exit_down = bool(self._key_down(self._exit_vk))
+            if exit_down and not self._exit_was_down:
+                self._exit_requested = True
+            self._exit_was_down = exit_down
 
-        snapshot_down = bool(self._key_down(self._snapshot_vk))
-        if snapshot_down and not self._snapshot_was_down:
-            self._snapshot_requested = True
-        self._snapshot_was_down = snapshot_down
+            snapshot_down = bool(self._key_down(self._snapshot_vk))
+            if snapshot_down and not self._snapshot_was_down:
+                self._snapshot_requested = True
+            self._snapshot_was_down = snapshot_down
 
-        estop_down = bool(self._key_down(self._estop_vk))
-        if estop_down and not self._estop_was_down:
-            self._estop_requested = True
-            self._paused = True
-            self._exit_requested = True
+            estop_down = bool(self._key_down(self._estop_vk))
+            if estop_down and not self._estop_was_down:
+                self._estop_requested = True
+                self._paused = True
+                self._exit_requested = True
+                fire_estop = True
+            self._estop_was_down = estop_down
+
+            paused = self._paused
+
+        if fire_estop:
             self._fire_estop()
-        self._estop_was_down = estop_down
-
-        return self._paused
+        if fire_resume:
+            self._fire_resume()
+        return paused
 
     def _fire_estop(self) -> None:
         callback = self._on_estop
@@ -175,3 +200,12 @@ class HotkeyToggle:
             callback()
         except Exception:  # 急停回调属外部边界，失败只上报不得打断监听
             logger.exception("F12 瞬时急停回调异常")
+
+    def _fire_resume(self) -> None:
+        callback = self._on_resume
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:  # 恢复回调属外部边界，失败只上报不得打断监听
+            logger.exception("F9 恢复回调异常")
