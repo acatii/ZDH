@@ -290,6 +290,9 @@ def _runner(
     manual_dump_probe=None,
     periodic_dump_interval_sec: float | None = None,
     backend: InputBackend | None = None,
+    estop_alert=None,
+    slow_step_ms: float = 35.0,
+    sustained_slow_sec: float = 2.0,
 ) -> tuple[BotRunner, MockInputBackend, SafetyWatchdog, BlackboxRecorder]:
     skills = _skills()
     config = BotConfig.advanced(
@@ -325,6 +328,9 @@ def _runner(
         manual_pause_probe=manual_pause_probe,
         manual_dump_probe=manual_dump_probe,
         periodic_dump_interval_sec=periodic_dump_interval_sec,
+        estop_alert=estop_alert,
+        slow_step_ms=slow_step_ms,
+        sustained_slow_sec=sustained_slow_sec,
     )
     return runner, backend, watchdog, recorder
 
@@ -431,6 +437,8 @@ def test_runner_stale_frame_emergency_dumps_blackbox(tmp_path):
     ]
     assert payload[-1]["intent_type"] == "emergency_stop"
     assert payload[-1]["release_all"] is True
+    assert payload[-1]["fail_code"] == "F004_FRAME_STALE"
+    assert "F004_FRAME_STALE" in payload[-1]["fail_codes"]
 
 
 def test_runner_perception_failure_triggers_estop_release_and_dump(tmp_path):
@@ -445,6 +453,8 @@ def test_runner_perception_failure_triggers_estop_release_and_dump(tmp_path):
     dumps = list(tmp_path.glob("blackbox_fatal_exception_*.jsonl"))
     assert len(dumps) == 1, "未捕获异常必须导出黑匣子"
     assert dumps[0].read_text(encoding="utf-8").strip() != ""
+    assert runner.failure_counts.get("F999_UNKNOWN", 0) >= 1
+    assert "F999_UNKNOWN" in dumps[0].read_text(encoding="utf-8")
 
 
 # ---------------- 感知真实接线 ----------------
@@ -548,9 +558,82 @@ def test_runner_yield_sleep_skips_heavy_perception_and_resets_on_exit(tmp_path):
 
     assert source.reads == 2, "退出测谎后必须恢复读帧"
     assert perceiver.calls == 2
-    assert len(reset_calls) == 2, "退出测谎同样要清理瞬态"
+    assert len(reset_calls) == 1, "首帧未检出不得立即退出测谎"
+    assert backend.is_muted is True, "确认窗内必须保持静音让权"
+    assert locator.vx == 0.0 and locator.vy == 0.0
+
+    for offset in (10.19, 10.29, 10.39, 10.49):
+        runner.step_once(now=offset)
+
+    assert source.reads == 6, "确认窗内每帧都要复查画面"
+    assert perceiver.calls == 6
+    assert len(reset_calls) == 2, "确认退出测谎同样要清理瞬态"
+    assert backend.is_muted is False
     assert locator.vx == 0.0 and locator.vy == 0.0
     assert locator.is_blind is False
+
+
+def test_lie_exit_requires_five_frames_even_when_time_elapsed(tmp_path):
+    runner, backend, _watchdog, _recorder = _runner(
+        tmp_path,
+        ScriptedPerceiver([{"lie": True}, {"world": (50.0, 0.0)}]),
+    )
+    runner.step_once(now=0.0)
+    for timestamp in (0.1, 0.175, 0.25, 0.325):
+        runner.step_once(now=timestamp)
+
+    assert runner._lie_active is True, "未满 5 帧不得退出测谎"
+    assert backend.is_muted is True
+
+
+def test_lie_exit_requires_three_hundred_ms_even_with_five_frames(tmp_path):
+    runner, backend, _watchdog, _recorder = _runner(
+        tmp_path,
+        ScriptedPerceiver([{"lie": True}, {"world": (50.0, 0.0)}]),
+    )
+    runner.step_once(now=0.0)
+    for timestamp in (0.1, 0.17, 0.24, 0.31, 0.399):
+        runner.step_once(now=timestamp)
+
+    assert runner._lie_active is True, "5 帧但仅 299ms 不得退出"
+    assert backend.is_muted is True
+
+
+def test_lie_exit_boundary_five_frames_and_three_hundred_ms(tmp_path):
+    runner, backend, _watchdog, _recorder = _runner(
+        tmp_path,
+        ScriptedPerceiver([{"lie": True}, {"world": (50.0, 0.0)}]),
+    )
+    runner.step_once(now=0.0)
+    for timestamp in (0.1, 0.17, 0.24, 0.31, 0.4):
+        runner.step_once(now=timestamp)
+
+    assert runner._lie_active is False, "5 帧且满 300ms 必须退出"
+    assert backend.is_muted is False
+
+
+def test_lie_exit_dropped_frame_does_not_advance_confirmation(tmp_path):
+    runner, backend, _watchdog, _recorder = _runner(
+        tmp_path,
+        ScriptedPerceiver(
+            [
+                {"lie": True},
+                {"world": (50.0, 0.0)},
+                {"world": (50.0, 0.0), "stale": True},
+                {"world": (50.0, 0.0)},
+            ]
+        ),
+    )
+    runner.step_once(now=0.0)
+    for timestamp in (0.1, 0.2, 0.3, 0.4):
+        runner.step_once(now=timestamp)
+    runner.step_once(now=0.5)  # 陈旧帧：不得计入确认窗
+
+    assert runner._lie_active is True, "丢帧/陈旧帧不得推进退出计时"
+    assert backend.is_muted is True
+
+    runner.step_once(now=0.6)
+    assert runner._lie_active is False, "恢复有效帧并补足 5 帧后才允许退出"
 
 
 def test_runner_lie_transition_alerts_only_once(tmp_path):
@@ -701,11 +784,32 @@ def test_step_once_reports_step_cost_ms(tmp_path, caplog):
     )
 
     assert runner.last_step_ms == 0.0
-    with caplog.at_level(logging.INFO, logger="runtime.runner"):
+    with caplog.at_level(logging.DEBUG, logger="runtime.runner"):
         runner.step_once(now=1.0)
-
     assert runner.last_step_ms >= 0.0
-    assert any("step_ms=" in record.getMessage() for record in caplog.records)
+    per_frame = [
+        record
+        for record in caplog.records
+        if "帧处理完成" in record.getMessage()
+    ]
+    assert per_frame, "逐帧日志必须保留在 DEBUG"
+    assert all(record.levelno == logging.DEBUG for record in per_frame)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="runtime.runner"):
+        runner.step_once(now=2.2)
+    summary = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.INFO and "运行统计" in record.getMessage()
+    ]
+    assert len(summary) == 1, "每秒最多输出一行聚合统计"
+    message = summary[0].getMessage()
+    assert "fps=" in message and "p95=" in message and "step_ms" in message
+    assert not any(
+        record.levelno == logging.INFO and "帧处理完成" in record.getMessage()
+        for record in caplog.records
+    ), "逐帧日志不得再占用 INFO"
 
 
 # ---------------- 滚动小地图换算 ----------------
@@ -767,6 +871,29 @@ def test_runner_tolerates_transient_serial_disconnect(tmp_path):
     assert backend.reconnects == 2, "两帧断链应各触发一次重连"
     assert watchdog.is_estopped is False, "瞬时断链不得触发看门狗急停"
     assert ("DOWN", "right") in backend.events, "重连后必须继续正常下发按键"
+    assert runner.failure_counts.get("F005_SERIAL_DISCONNECT", 0) >= 1
+
+
+def test_runner_records_port_cooldown_fail_code(tmp_path):
+    class _CooldownBackend(_FlakyBackend):
+        def __init__(self) -> None:
+            super().__init__(failures=1, recoverable=True)
+            self.reconnect_in_cooldown = True
+
+        def try_reconnect(self, now: float | None = None) -> bool:
+            self.reconnects += 1
+            self.reconnect_in_cooldown = True
+            return False
+
+    backend = _CooldownBackend()
+    runner, _backend, _watchdog, _recorder = _runner(
+        tmp_path, ScriptedPerceiver([{"world": (50.0, 0.0)}]), backend=backend
+    )
+
+    runner.run(max_steps=1, step_interval_sec=0.001)
+
+    assert runner.failure_counts.get("F005_SERIAL_DISCONNECT", 0) >= 1
+    assert runner.failure_counts.get("F006_PORT_COOLDOWN", 0) >= 1
 
 
 def test_runner_stops_when_serial_reconnect_exhausted(tmp_path):
@@ -797,6 +924,7 @@ def test_runner_periodic_dump_contains_three_key_fields(tmp_path):
     assert list(tmp_path.glob("blackbox_periodic_*.jsonl")) == []
 
     runner.step_once(now=10.5)
+    _recorder.flush()
 
     dumps = list(tmp_path.glob("blackbox_periodic_*.jsonl"))
     assert len(dumps) == 1
@@ -809,6 +937,19 @@ def test_runner_periodic_dump_contains_three_key_fields(tmp_path):
     assert record["intent_reason"], "黑匣子必须记录裁决原因"
 
 
+def test_runner_run_flushes_blackbox_on_exit(tmp_path):
+    runner, _backend, _watchdog, _recorder = _runner(
+        tmp_path,
+        ScriptedPerceiver([{"world": (50.0, 0.0)}]),
+        manual_dump_probe=lambda: True,
+    )
+
+    runner.run(max_steps=1, step_interval_sec=0.001)
+
+    dumps = list(tmp_path.glob("blackbox_manual_snapshot_*.jsonl"))
+    assert len(dumps) == 1, "退出时必须 flush 异步黑匣子"
+
+
 def test_runner_manual_dump_probe_triggers_snapshot_once(tmp_path):
     requested = {"value": True}
     runner, _backend, _watchdog, _recorder = _runner(
@@ -818,6 +959,7 @@ def test_runner_manual_dump_probe_triggers_snapshot_once(tmp_path):
     )
 
     runner.step_once(now=1.0)
+    _recorder.flush()
     dumps = list(tmp_path.glob("blackbox_manual_snapshot_*.jsonl"))
     assert len(dumps) == 1
 
@@ -850,3 +992,189 @@ def test_runner_window_lost_waits_without_serial_traffic(tmp_path, caplog):
     assert ("DOWN", "right") in backend.events, "画面恢复后必须继续正常输出"
     assert ("RELEASE_ALL",) in backend.events
     assert backend.held_keys == frozenset({"right"})
+
+
+# ---------------- 物理急停接线 ----------------
+
+def test_physical_estop_clears_holds_alerts_and_resumes(tmp_path):
+    alerts: list[str] = []
+    runner, backend, _watchdog, _recorder = _runner(
+        tmp_path,
+        ScriptedPerceiver([{"world": (50.0, 0.0)}]),
+        estop_alert=alerts.append,
+    )
+
+    runner.step_once(now=1.0)
+    assert backend.held_keys == frozenset({"right"})
+
+    assert runner.request_estop("E:physical_estop") is True
+    assert backend.held_keys == frozenset(), "物理急停必须清空持键缓存并全释放"
+    assert runner.is_estopped is True
+    assert "physical_estop" in runner.estop_reason
+    assert len(alerts) == 1 and "physical_estop" in alerts[0]
+    mark = len(backend.events)
+
+    snapshot, intent, _cmd = runner.step_once(now=1.03)
+    assert snapshot is not None
+    assert intent.intent_type == "yield", "急停锁存期必须让权"
+    assert backend.held_keys == frozenset()
+    assert not any(event[0] == "DOWN" for event in backend.events[mark:]), (
+        "急停锁存期不得再按任何键"
+    )
+
+    assert runner.request_estop("E:physical_estop") is False, "重复急停必须幂等"
+    assert len(alerts) == 1, "重复急停不得重复告警"
+
+    assert runner.clear_estop("人工恢复") is True
+    _snapshot, intent, _cmd = runner.step_once(now=1.06)
+    assert intent.intent_type != "yield"
+    assert backend.held_keys == frozenset({"right"}), "恢复后必须能重新走位"
+
+
+def test_physical_estop_before_first_frame_is_safe(tmp_path):
+    runner, backend, _watchdog, _recorder = _runner(
+        tmp_path, ScriptedPerceiver([{"world": (50.0, 0.0)}])
+    )
+
+    runner.request_estop("E:physical_estop")
+    _snapshot, intent, _cmd = runner.step_once(now=1.0)
+
+    assert intent.intent_type == "yield"
+    assert backend.held_keys == frozenset()
+    assert ("DOWN", "right") not in backend.events
+
+
+def test_f12_estop_works_while_lie_muted_and_resume_is_explicit(tmp_path):
+    runner, backend, _watchdog, _recorder = _runner(
+        tmp_path,
+        ScriptedPerceiver([{"lie": True}, {"world": (50.0, 0.0)}]),
+    )
+    runner.step_once(now=0.0)
+    assert backend.is_muted is True
+
+    assert runner.request_estop("F12 瞬时急停") is True
+    assert backend.is_stopped is True, "F12 在静音状态下仍必须建立硬锁"
+    assert ("RELEASE_ALL",) in backend.events
+
+    backend.unmute()
+    assert backend.is_stopped is True, "普通恢复路径不得解除急停硬锁"
+
+    assert runner.clear_estop("F9 显式恢复") is True
+    assert backend.is_stopped is False
+    assert backend.is_muted is False
+
+    runner.step_once(now=0.1)
+    assert backend.is_muted is True, "测谎仍生效时必须重新静音"
+    assert ("DOWN", "right") not in backend.events
+
+    for timestamp in (0.2, 0.3, 0.4, 0.5):
+        runner.step_once(now=timestamp)
+    assert runner._lie_active is False
+    assert backend.is_muted is False
+
+    runner.step_once(now=0.6)
+    assert ("DOWN", "right") in backend.events, "显式恢复并确认测谎结束后才允许重新输出"
+
+
+def test_estop_state_still_polls_hotkey_probe(tmp_path):
+    polled: list[int] = []
+
+    def probe() -> bool:
+        polled.append(1)
+        return False
+
+    runner, _backend, _watchdog, _recorder = _runner(
+        tmp_path,
+        ScriptedPerceiver([{"world": (50.0, 0.0)}]),
+        manual_pause_probe=probe,
+    )
+    runner.request_estop("E:physical_estop")
+
+    runner.step_once(now=1.0)
+
+    assert polled == [1], "急停锁存期仍须轮询热键探针，保证 F10/F9 可用"
+
+
+# ---------------- 慢帧分级与日志体积 ----------------
+
+class _DelayPerceiver:
+    """按可调延时产出快照，用于模拟同步推理慢帧。"""
+
+    def __init__(self) -> None:
+        self.delay_sec = 0.0
+        self.calls = 0
+
+    def observe(self, frame, last_holds: frozenset[str], now: float) -> WorldSnapshot:
+        self.calls += 1
+        if self.delay_sec > 0:
+            time.sleep(self.delay_sec)
+        return _snapshot(captured_at=now)
+
+
+def test_single_slow_frame_degrades_interval_without_releasing(tmp_path):
+    perceiver = _DelayPerceiver()
+    runner, backend, _watchdog, _recorder = _runner(
+        tmp_path, perceiver, slow_step_ms=5.0, sustained_slow_sec=10.0
+    )
+
+    perceiver.delay_sec = 0.03
+    runner.step_once(now=1.0)
+    assert runner.step_interval_scale > 1.0, "慢帧必须先降频"
+    assert ("RELEASE_ALL",) not in backend.events, "单帧慢不得松手抖动"
+    assert runner.is_estopped is False
+
+    perceiver.delay_sec = 0.0
+    runner.step_once(now=1.1)
+    assert runner.step_interval_scale == 1.0, "恢复快帧后必须恢复正常步频"
+
+
+def test_sustained_slow_frames_stop_once(tmp_path):
+    perceiver = _DelayPerceiver()
+    perceiver.delay_sec = 0.03
+    runner, backend, _watchdog, _recorder = _runner(
+        tmp_path, perceiver, slow_step_ms=5.0, sustained_slow_sec=0.01
+    )
+
+    runner.step_once(now=1.0)
+    assert ("RELEASE_ALL",) not in backend.events, "首次慢帧只降频"
+    runner.step_once(now=1.02)
+
+    assert runner.is_running is False, "持续慢帧必须停手"
+    assert runner.is_estopped is True
+    assert backend.events.count(("RELEASE_ALL",)) == 1, "停手只允许全释放一次"
+
+
+def test_frame_logs_are_debug_and_info_is_aggregated(tmp_path, caplog):
+    runner, _backend, _watchdog, _recorder = _runner(
+        tmp_path, ScriptedPerceiver([{"world": (50.0, 0.0)}])
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="runtime.runner"):
+        for index in range(10):
+            runner.step_once(now=1.0 + index * 0.03)
+        infos_before = [
+            record
+            for record in caplog.records
+            if record.levelno >= logging.INFO and record.name == "runtime.runner"
+        ]
+        runner.step_once(now=2.2)
+        infos_after = [
+            record
+            for record in caplog.records
+            if record.levelno >= logging.INFO and record.name == "runtime.runner"
+        ]
+
+    assert infos_before == [], "逐帧信息不得占用 INFO"
+    assert len(infos_after) == 1, "每跨 1 秒只允许一行聚合统计"
+    text = infos_after[0].getMessage()
+    assert "fps=" in text and "p95=" in text and "frames=" in text
+    # 8h 日志预算：1 行/秒、单行 <= 256 字节 → 约 7.4MB，远低于 50MB
+    assert len(text.encode("utf-8")) <= 256
+    per_frame = [
+        record
+        for record in caplog.records
+        if "帧处理完成" in record.getMessage()
+    ]
+    assert len(per_frame) == 11
+    assert all(record.levelno == logging.DEBUG for record in per_frame)
+
