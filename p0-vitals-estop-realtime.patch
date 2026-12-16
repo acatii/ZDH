@@ -1,0 +1,2283 @@
+diff --git a/config/default_bot.json b/config/default_bot.json
+new file mode 100644
+index 0000000..d6fe4e4
+--- /dev/null
++++ b/config/default_bot.json
+@@ -0,0 +1,9 @@
++{
++  "vitals": {
++    "hp_roi": [700, 1010, 520, 16],
++    "hp_hsv": [[0, 150, 120], [10, 255, 255]],
++    "mp_roi": [700, 1032, 520, 16],
++    "mp_hsv": [[100, 120, 120], [130, 255, 255]]
++  },
++  "detect_interval": 3
++}
+diff --git a/config/vitals.py b/config/vitals.py
+new file mode 100644
+index 0000000..34a61ce
+--- /dev/null
++++ b/config/vitals.py
+@@ -0,0 +1,163 @@
++"""血蓝条 ROI/HSV 配置：唯一解析入口 + 出厂预设 + 显式校验。
++
++只做配置解析与校验，不读画面、不做任何决策。所有非法输入一律抛出带中文说明的
++ValueError，绝不静默退回猜测值（铁律 4：零静默失败）。
++
++配置形态（JSON 或命令行）：
++    hp_roi / mp_roi: [x, y, w, h]（像素，相对游戏客户区左上角）
++    hp_hsv / mp_hsv: [[h_min, s_min, v_min], [h_max, s_max, v_max]]（OpenCV 口径）
++
++命令行文本格式：
++    --hp-roi 700,1010,520,16
++    --hp-hsv 0,150,120,10,255,255
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import Any
++
++ROI_LENGTH = 4
++HSV_LENGTH = 6
++HSV_H_MAX = 179
++HSV_SV_MAX = 255
++
++
++def _as_int(value: Any, name: str) -> int:
++    if isinstance(value, bool) or not isinstance(value, int):
++        raise ValueError(f"{name} 必须是整数：{value!r}")
++    return int(value)
++
++
++def parse_roi(text: str) -> tuple[int, int, int, int]:
++    """把 "x,y,w,h" 文本解析为 ROI 四元组；格式非法时抛出中文错误。"""
++    parts = [part.strip() for part in str(text).split(",")]
++    if len(parts) != ROI_LENGTH:
++        raise ValueError(f"ROI 必须是 4 个整数（x,y,w,h）：{text!r}")
++    try:
++        values = tuple(int(part) for part in parts)
++    except ValueError as exc:
++        raise ValueError(f"ROI 含非整数字段：{text!r}") from exc
++    return _validate_roi(values, "ROI")
++
++
++def parse_hsv_range(
++    text: str,
++) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
++    """把 "h,s,v,h,s,v" 文本解析为 HSV 上下界；格式或取值范围非法时显式报错。"""
++    parts = [part.strip() for part in str(text).split(",")]
++    if len(parts) != HSV_LENGTH:
++        raise ValueError(
++            f"HSV 必须是 6 个整数（h_min,s_min,v_min,h_max,s_max,v_max）：{text!r}"
++        )
++    try:
++        values = tuple(int(part) for part in parts)
++    except ValueError as exc:
++        raise ValueError(f"HSV 含非整数字段：{text!r}") from exc
++    return _validate_hsv((values[:3], values[3:]), "HSV")
++
++
++def _validate_roi(values: Any, name: str) -> tuple[int, int, int, int]:
++    if not isinstance(values, (list, tuple)) or len(values) != ROI_LENGTH:
++        raise ValueError(f"{name} 必须是 4 个整数 [x, y, w, h]：{values!r}")
++    x, y, w, h = (_as_int(value, name) for value in values)
++    if x < 0 or y < 0:
++        raise ValueError(f"{name} 的 x/y 不得为负：{values!r}")
++    if w <= 0 or h <= 0:
++        raise ValueError(f"{name} 的宽高必须为正：{values!r}")
++    return (x, y, w, h)
++
++
++def _validate_hsv(
++    values: Any, name: str
++) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
++    if not isinstance(values, (list, tuple)) or len(values) != 2:
++        raise ValueError(f"{name} 必须是 [下界, 上界] 两组三通道值：{values!r}")
++    lower_raw, upper_raw = values
++    if (
++        not isinstance(lower_raw, (list, tuple))
++        or not isinstance(upper_raw, (list, tuple))
++        or len(lower_raw) != 3
++        or len(upper_raw) != 3
++    ):
++        raise ValueError(f"{name} 的上下界都必须是 3 个整数：{values!r}")
++    lower = tuple(_as_int(value, name) for value in lower_raw)
++    upper = tuple(_as_int(value, name) for value in upper_raw)
++    for label, triple in (("下界", lower), ("上界", upper)):
++        hue, sat, val = triple
++        if not (0 <= hue <= HSV_H_MAX):
++            raise ValueError(f"{name} {label} H 必须在 0~{HSV_H_MAX}：{triple}")
++        if not (0 <= sat <= HSV_SV_MAX) or not (0 <= val <= HSV_SV_MAX):
++            raise ValueError(f"{name} {label} S/V 必须在 0~{HSV_SV_MAX}：{triple}")
++    if any(lo > hi for lo, hi in zip(lower, upper)):
++        raise ValueError(f"{name} 下界不得大于上界：{lower} > {upper}")
++    return (lower, upper)
++
++
++@dataclass(frozen=True, slots=True)
++class VitalsProfile:
++    """一份完整的血蓝读取配置（ROI + HSV），只读。"""
++
++    hp_roi: tuple[int, int, int, int]
++    hp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]]
++    mp_roi: tuple[int, int, int, int]
++    mp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]]
++
++    def __post_init__(self) -> None:
++        object.__setattr__(self, "hp_roi", _validate_roi(self.hp_roi, "hp_roi"))
++        object.__setattr__(
++            self, "hp_hsv_range", _validate_hsv(self.hp_hsv_range, "hp_hsv")
++        )
++        object.__setattr__(self, "mp_roi", _validate_roi(self.mp_roi, "mp_roi"))
++        object.__setattr__(
++            self, "mp_hsv_range", _validate_hsv(self.mp_hsv_range, "mp_hsv")
++        )
++
++    @classmethod
++    def from_mapping(cls, data: Any, *, name: str = "vitals") -> VitalsProfile:
++        """从 JSON 对象构造；缺字段或出现未知字段都显式报错。"""
++        if not isinstance(data, dict):
++            raise ValueError(f"{name} 必须是对象：{data!r}")
++        allowed = {"hp_roi", "hp_hsv", "hp_hsv_range", "mp_roi", "mp_hsv", "mp_hsv_range"}
++        unknown = sorted(set(data) - allowed)
++        if unknown:
++            raise ValueError(f"{name} 含未知字段：{unknown}")
++        hp_hsv = data.get("hp_hsv", data.get("hp_hsv_range"))
++        mp_hsv = data.get("mp_hsv", data.get("mp_hsv_range"))
++        missing = [
++            key
++            for key, value in (
++                ("hp_roi", data.get("hp_roi")),
++                ("hp_hsv", hp_hsv),
++                ("mp_roi", data.get("mp_roi")),
++                ("mp_hsv", mp_hsv),
++            )
++            if value is None
++        ]
++        if missing:
++            raise ValueError(f"{name} 缺少必填字段：{missing}")
++        return cls(
++            hp_roi=_validate_roi(data["hp_roi"], "hp_roi"),
++            hp_hsv_range=_validate_hsv(hp_hsv, "hp_hsv"),
++            mp_roi=_validate_roi(data["mp_roi"], "mp_roi"),
++            mp_hsv_range=_validate_hsv(mp_hsv, "mp_hsv"),
++        )
++
++    def to_mapping(self) -> dict[str, Any]:
++        """导出为可写入 JSON 的朴素结构（便于生成配置模板）。"""
++        return {
++            "hp_roi": list(self.hp_roi),
++            "hp_hsv": [list(self.hp_hsv_range[0]), list(self.hp_hsv_range[1])],
++            "mp_roi": list(self.mp_roi),
++            "mp_hsv": [list(self.mp_hsv_range[0]), list(self.mp_hsv_range[1])],
++        }
++
++
++# 出厂预设：按 1920×1080 窗口底部中央的血蓝条估计。
++# 不同分辨率/UI 缩放必须用 --hp-roi/--hp-hsv 或配置文件校准，否则会显式提示血量未知。
++DEFAULT_VITALS = VitalsProfile(
++    hp_roi=(700, 1010, 520, 16),
++    hp_hsv_range=((0, 150, 120), (10, 255, 255)),
++    mp_roi=(700, 1032, 520, 16),
++    mp_hsv_range=((100, 120, 120), (130, 255, 255)),
++)
+diff --git a/perception/minimap.py b/perception/minimap.py
+index 301da68..73b68b1 100644
+--- a/perception/minimap.py
++++ b/perception/minimap.py
+@@ -612,7 +612,7 @@ class WhiteFrameDetector:
+         edge_fraction = self._edge_fraction(white_mask, frame_box)
+         dark_fraction = self._dark_fraction(gray, frame_box)
+         if edge_fraction >= WHITE_MIN_EDGE_FRACTION and dark_fraction >= WHITE_MIN_DARK_FRACTION:
+-            logger.info(
++            logger.debug(
+                 "白框本帧未检出，复用上一帧内容区（edge=%.2f dark=%.2f）", edge_fraction, dark_fraction
+             )
+             x1, y1, x2, y2 = self._last_box
+@@ -733,7 +733,7 @@ class YellowDotTracker:
+                 self._miss_count = 0
+                 logger.info("黄点连续低分，已通过质检重新缓存模板")
+                 return self._to_box(relocked, offset_x, offset_y, 1.0, "minimap_dot_relock")
+-        logger.info("黄点匹配失败：连续 miss=%d", self._miss_count)
++        logger.debug("黄点匹配失败：连续 miss=%d", self._miss_count)
+         return None
+ 
+     # ---------------- 候选提取 ----------------
+@@ -791,7 +791,7 @@ class YellowDotTracker:
+                 return box
+ 
+         self._pending = updated
+-        logger.info("黄点多候选（%d 个），挂起鉴伪等待运动确认", len(candidates))
++        logger.debug("黄点多候选（%d 个），挂起鉴伪等待运动确认", len(candidates))
+         return None
+ 
+     def _fallback_by_radius(
+diff --git a/run_bot.py b/run_bot.py
+index 82f31b0..281dc2e 100644
+--- a/run_bot.py
++++ b/run_bot.py
+@@ -4,6 +4,12 @@
+     python run_bot.py --window-title "MapleStory" --serial-port COM3 --mode standard
+     python run_bot.py --dry-run            # 安全演练：不发送任何真实键鼠
+ 
++血蓝配置（血量未知会触发 P0 停手，必须先配置）：
++    默认自动加载 config/default_bot.json（1920x1080 预设）；
++    也可用 --hp-roi x,y,w,h --hp-hsv h,s,v,h,s,v 与 --mp-roi/--mp-hsv 覆盖，
++    或 --config 指定自己的统一配置文件（含 vitals 与 detect_interval）。
++    若血条读不到，日志会给出可照抄的校准命令，而不是静默急停。
++
+ 识别器加载优先级：
+     1. --model 指定的 YOLO 模型，或自动探测 models/best.pt；
+     2. 否则自动探测 models/templates/（或用 --template-dir 指定）内的怪物截图，
+@@ -12,9 +18,9 @@
+     把模型放到 models/best.pt，或把怪物截图（png/jpg/bmp）放到 models/templates/ 即可。
+ 
+ 热键：
+-    F9  暂停 / 恢复挂机
++    F9  暂停 / 恢复挂机（物理急停锁存时按 F9 解除并恢复）
+     F10 优雅退出（收尾释放所有按键）
+-    F12 瞬时急停：不等待当前帧，立即全释放并停止主循环
++    F12 瞬时急停：调用 BotRunner.request_estop()，立即全释放并停止主循环
+     F11 手动抓拍黑匣子
+ 
+ ⚠️ 权限提醒：若游戏是以「管理员身份」启动的，本程序也必须用管理员身份打开终端运行，
+@@ -31,6 +37,7 @@ import logging
+ import random
+ import signal
+ import sys
++import threading
+ from collections.abc import Callable
+ from logging.handlers import TimedRotatingFileHandler
+ from pathlib import Path
+@@ -42,6 +49,12 @@ from capture.source import FrameSource
+ from capture.window_source import WindowFrameSource
+ from config.bot_config import BotConfig
+ from config.skill_profile import AttackKind, AttackSkillSpec, JobSkillProfile
++from config.vitals import (
++    DEFAULT_VITALS,
++    VitalsProfile,
++    parse_hsv_range,
++    parse_roi,
++)
+ from core.contracts import DetectionBox, FramePacket
+ from executor.executor import Executor
+ from hardware.backend import InputBackend, MockInputBackend
+@@ -53,6 +66,7 @@ from perception.minimap import (
+     YellowDotTracker,
+ )
+ from perception.target_detector import (
++    DetectorConfig,
+     HybridTargetDetector,
+     LieBannerProbe,
+     TemplateTargetDetector,
+@@ -76,6 +90,7 @@ DEFAULT_MAP_ID = "default"
+ DEFAULT_STEP_INTERVAL_SEC = 0.03
+ DEFAULT_MODEL_PATH = Path("models/best.pt")
+ DEFAULT_TEMPLATE_DIR = Path("models/templates")
++DEFAULT_CONFIG_PATH = Path("config/default_bot.json")
+ VALID_MODES = ("standard", "advanced")
+ 
+ TargetDetectorFn = Callable[[FramePacket], tuple[DetectionBox, ...]]
+@@ -175,23 +190,141 @@ def _make_blind_alert(notifier: DesktopAlertNotifier) -> Callable[[str], None]:
+     return alert
+ 
+ 
++def _make_estop_alert(notifier: DesktopAlertNotifier) -> Callable[[str], None]:
++    def alert(message: str) -> None:
++        notifier.notify("MapleBot 急停", message)
++
++    return alert
++
++
++class PhysicalEstopRelay:
++    """把控制板 E:physical_estop 回话转成 BotRunner.request_estop。
++
++    读线程可能在运行器装配完成前就收到急停，这里先缓存 pending，等 bind 后补发，
++    既不丢事件，也不让读线程触碰主循环私有状态。
++    """
++
++    def __init__(self, hotkeys: HotkeyToggle | None = None) -> None:
++        self._lock = threading.Lock()
++        self._hotkeys = hotkeys
++        self._runner: BotRunner | None = None
++        self._pending: str | None = None
++
++    def bind(self, runner: BotRunner) -> None:
++        with self._lock:
++            self._runner = runner
++            pending = self._pending
++            self._pending = None
++        if pending is not None:
++            logger.warning("物理急停在运行器就绪前到达，补发锁存：%s", pending)
++            self._dispatch(runner, pending)
++
++    def __call__(self, line: str) -> None:
++        message = str(line)
++        with self._lock:
++            runner = self._runner
++            if runner is None:
++                self._pending = message
++                logger.error("物理急停早于运行器就绪，已缓存待补发：%s", message)
++                return
++        self._dispatch(runner, message)
++
++    def _dispatch(self, runner: BotRunner, line: str) -> None:
++        hotkeys = self._hotkeys
++        if hotkeys is not None:
++            # 强制进入暂停态，使下一次 F9 成为明确的恢复上升沿
++            hotkeys.force_pause()
++        logger.error("收到控制板物理急停回话：%s，立即锁存并全释放", line)
++        runner.request_estop(f"物理急停：{line}")
++
++
++def _load_bot_config(path: str | Path) -> dict:
++    """读取统一配置 JSON；路径缺失或结构非法一律显式报错。"""
++    config_path = Path(path)
++    if not config_path.is_file():
++        raise ValueError(f"配置文件不存在：{config_path}")
++    try:
++        data = json.loads(config_path.read_text(encoding="utf-8"))
++    except json.JSONDecodeError as exc:
++        raise ValueError(f"配置文件 JSON 解析失败：{config_path}（{exc}）") from exc
++    if not isinstance(data, dict):
++        raise ValueError(f"配置文件顶层必须是对象：{config_path}")
++    unknown = sorted(set(data) - {"vitals", "detect_interval"})
++    if unknown:
++        raise ValueError(f"配置文件含未知字段：{unknown}（支持 vitals/detect_interval）")
++    return data
++
++
++def _resolve_vitals(
++    *,
++    hp_roi: tuple[int, int, int, int] | None,
++    hp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None,
++    mp_roi: tuple[int, int, int, int] | None,
++    mp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None,
++    file_vitals: VitalsProfile | None,
++    file_label: str | None,
++) -> tuple[VitalsProfile, str]:
++    """按「命令行 > 配置文件 > 内置预设」合并血蓝配置；半套参数显式报错。"""
++    if (hp_roi is None) != (hp_hsv_range is None):
++        raise ValueError("--hp-roi 与 --hp-hsv 必须同时提供")
++    if (mp_roi is None) != (mp_hsv_range is None):
++        raise ValueError("--mp-roi 与 --mp-hsv 必须同时提供")
++
++    base = file_vitals if file_vitals is not None else DEFAULT_VITALS
++    from_cli = any(
++        value is not None
++        for value in (hp_roi, hp_hsv_range, mp_roi, mp_hsv_range)
++    )
++    if from_cli:
++        source = "命令行参数"
++    elif file_vitals is not None:
++        source = f"配置文件 {file_label}"
++    else:
++        source = "内置 1920x1080 预设"
++    return (
++        VitalsProfile(
++            hp_roi=hp_roi if hp_roi is not None else base.hp_roi,
++            hp_hsv_range=hp_hsv_range if hp_hsv_range is not None else base.hp_hsv_range,
++            mp_roi=mp_roi if mp_roi is not None else base.mp_roi,
++            mp_hsv_range=mp_hsv_range if mp_hsv_range is not None else base.mp_hsv_range,
++        ),
++        source,
++    )
++
++
++def _resolve_detect_interval(
++    detect_interval: int | None, config_data: dict
++) -> int:
++    """解析怪框推理间隔：命令行优先，其次配置文件，最后默认 1。"""
++    value: object = detect_interval
++    if value is None:
++        value = config_data.get("detect_interval", 1)
++    if isinstance(value, bool) or not isinstance(value, int):
++        raise ValueError(f"detect_interval 必须是整数：{value!r}")
++    if value < 1:
++        raise ValueError(f"detect_interval 必须 >= 1：{value}")
++    return int(value)
++
++
+ def _resolve_target_detector(
+     *,
+     model_path: str | Path | None,
+     template_dir: str | Path | None,
+     target_detector: TargetDetectorFn | None,
+     has_external_perceiver: bool,
++    detector_config: DetectorConfig | None = None,
+ ) -> TargetDetectorFn | None:
+     """按「显式/默认模型 → 模板降级 → 无识别器」优先级解析怪框识别器。"""
+     if target_detector is not None:
++        logger.debug("使用外部注入的怪框识别器，detect_interval 由外部实现自行控制")
+         return target_detector
+ 
+     detector: TargetDetectorFn | None = None
+     if model_path is not None:
+-        detector = HybridTargetDetector(model_path=model_path)
++        detector = HybridTargetDetector(config=detector_config, model_path=model_path)
+     elif DEFAULT_MODEL_PATH.exists():
+         logger.info("自动加载默认 YOLO 模型：%s", DEFAULT_MODEL_PATH)
+-        detector = HybridTargetDetector(model_path=DEFAULT_MODEL_PATH)
++        detector = HybridTargetDetector(config=detector_config, model_path=DEFAULT_MODEL_PATH)
+     if detector is not None:
+         return detector
+ 
+@@ -203,7 +336,9 @@ def _resolve_target_detector(
+                 "未指定 YOLO 模型，已降级启用模板识别（目录：%s），仅支持基础打怪",
+                 resolved_templates,
+             )
+-            return HybridTargetDetector(infer_fn=template_detector)
++            return HybridTargetDetector(
++                config=detector_config, infer_fn=template_detector
++            )
+     elif template_dir is not None:
+         logger.warning("指定的模板目录不存在：%s", resolved_templates)
+ 
+@@ -297,13 +432,52 @@ def build_runner(
+     hp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None,
+     mp_roi: tuple[int, int, int, int] | None = None,
+     mp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None,
++    vitals: VitalsProfile | None = None,
+     minimap_roi: tuple[int, int, int, int] | None = None,
+     map_path: str | Path | None = None,
++    config_path: str | Path | None = None,
++    detect_interval: int | None = None,
+ ) -> BotRunner:
+-    """按参数装配完整 BotRunner；dry_run 时使用 MockInputBackend 不触碰真实键鼠。"""
++    """按参数装配完整 BotRunner；dry_run 时使用 MockInputBackend 不触碰真实键鼠。
++
++    血蓝配置优先级：显式 vitals > 命令行 hp/mp 参数 > --config 文件 > 内置预设；
++    未命中血条时感知层会给出可照抄的中文校准提示，而不是静默急停。
++    """
+     if mode not in VALID_MODES:
+         raise ValueError(f"未知模式：{mode}，可选 {VALID_MODES}")
+ 
++    resolved_config_path = (
++        Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
++    )
++    config_data: dict = {}
++    if resolved_config_path is not None and resolved_config_path.is_file():
++        config_data = _load_bot_config(resolved_config_path)
++        logger.info("已加载统一配置：%s", resolved_config_path)
++    elif config_path is not None:
++        raise ValueError(f"配置文件不存在：{resolved_config_path}")
++
++    file_vitals: VitalsProfile | None = None
++    raw_vitals = config_data.get("vitals")
++    if raw_vitals is not None:
++        file_vitals = VitalsProfile.from_mapping(raw_vitals)
++    if vitals is not None:
++        if any(
++            value is not None
++            for value in (hp_roi, hp_hsv_range, mp_roi, mp_hsv_range)
++        ):
++            raise ValueError("vitals 与 hp_roi/hp_hsv/mp_roi/mp_hsv 不可同时提供")
++        effective_vitals, vitals_source = vitals, "显式 VitalsProfile"
++    else:
++        effective_vitals, vitals_source = _resolve_vitals(
++            hp_roi=hp_roi,
++            hp_hsv_range=hp_hsv_range,
++            mp_roi=mp_roi,
++            mp_hsv_range=mp_hsv_range,
++            file_vitals=file_vitals,
++            file_label=str(resolved_config_path),
++        )
++    resolved_detect_interval = _resolve_detect_interval(detect_interval, config_data)
++
+     map_data = _load_map_data(map_path) if map_path is not None else None
+     resolved_map_id = map_id
+     if map_data is not None:
+@@ -328,22 +502,31 @@ def build_runner(
+         else BotConfig.advanced(resolved_map_id, profile)
+     )
+ 
++    estop_relay = PhysicalEstopRelay(hotkeys=hotkeys)
+     if dry_run:
+         backend: InputBackend = MockInputBackend()
+     else:
+         if not serial_port:
+             raise ValueError("实机模式必须提供串口（--serial-port），或改用 --dry-run")
+-        backend = LeonardoSerialBackend(serial_port)
++        backend = LeonardoSerialBackend(
++            serial_port, on_physical_estop=estop_relay
++        )
+ 
+     source = frame_source if frame_source is not None else WindowFrameSource(window_title=window_title)
+     locator = KinematicsFusionLocator()
+     tracker = MinimapTracker(minimap_roi=minimap_roi)
+ 
++    detector_config = (
++        DetectorConfig(detect_interval=resolved_detect_interval)
++        if resolved_detect_interval != 1
++        else None
++    )
+     detector = _resolve_target_detector(
+         model_path=model_path,
+         template_dir=template_dir,
+         target_detector=target_detector,
+         has_external_perceiver=perceiver is not None,
++        detector_config=detector_config,
+     )
+     lie_probe = (
+         LieBannerProbe(template_path=lie_template_path)
+@@ -359,8 +542,20 @@ def build_runner(
+         scroll_tracker = _load_scroll_tracker(map_data, map_path)
+ 
+     if perceiver is None:
+-        if hp_roi is None:
+-            logger.warning("未配置血蓝 ROI，血量/蓝量将保持默认值，请按分辨率补充配置")
++        logger.info(
++            "血蓝配置来源：%s；hp_roi=%s hp_hsv=%s mp_roi=%s mp_hsv=%s",
++            vitals_source,
++            effective_vitals.hp_roi,
++            effective_vitals.hp_hsv_range,
++            effective_vitals.mp_roi,
++            effective_vitals.mp_hsv_range,
++        )
++        if vitals_source.startswith("内置"):
++            logger.warning(
++                "⚠️ 正在使用内置 1920x1080 血蓝预设。若游戏分辨率/UI 缩放不同，"
++                "血条会读取失败并停手；请用 --hp-roi x,y,w,h --hp-hsv h,s,v,h,s,v "
++                "或 --config config/default_bot.json 校准"
++            )
+         perceiver = DefaultPerceptionAdapter(
+             tracker=tracker,
+             bars=None,
+@@ -368,13 +563,16 @@ def build_runner(
+             map_id=resolved_map_id,
+             calibrator=calibrator,
+             scroll_tracker=scroll_tracker,
+-            hp_roi=hp_roi,
+-            hp_hsv_range=hp_hsv_range,
+-            mp_roi=mp_roi,
+-            mp_hsv_range=mp_hsv_range,
++            hp_roi=effective_vitals.hp_roi,
++            hp_hsv_range=effective_vitals.hp_hsv_range,
++            mp_roi=effective_vitals.mp_roi,
++            mp_hsv_range=effective_vitals.mp_hsv_range,
+             target_detector=detector,
+             lie_detect_probe=lie_probe,
+         )
++    else:
++        logger.info("使用外部注入感知适配器，跳过血蓝 ROI 注入")
++    logger.info("怪框推理间隔 detect_interval=%d", resolved_detect_interval)
+ 
+     arbiter = Arbiter()
+     arbiter.bind(ArbiterContext(topology=topo, skills=profile, config=config))
+@@ -392,7 +590,7 @@ def build_runner(
+     blackbox_max_records = max(3600, int(float(blackbox_interval_sec) * 40))
+     periodic_interval = float(blackbox_interval_sec) if blackbox_interval_sec > 0 else None
+ 
+-    return BotRunner(
++    runner = BotRunner(
+         frame_source=source,
+         tracker=tracker,
+         bars=None,
+@@ -409,10 +607,37 @@ def build_runner(
+         map_id=resolved_map_id,
+         lie_alert=_make_lie_alert(notifier),
+         blind_alert=_make_blind_alert(notifier),
++        estop_alert=_make_estop_alert(notifier),
+         manual_pause_probe=pause_probe,
+         manual_dump_probe=hotkeys.consume_snapshot_request if hotkeys is not None else None,
+         periodic_dump_interval_sec=periodic_interval,
+     )
++    estop_relay.bind(runner)
++    return runner
++
++
++def _arg_roi(text: str) -> tuple[int, int, int, int]:
++    try:
++        return parse_roi(text)
++    except ValueError as exc:
++        raise argparse.ArgumentTypeError(str(exc)) from exc
++
++
++def _arg_hsv(text: str) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
++    try:
++        return parse_hsv_range(text)
++    except ValueError as exc:
++        raise argparse.ArgumentTypeError(str(exc)) from exc
++
++
++def _positive_int(text: str) -> int:
++    try:
++        value = int(text)
++    except ValueError as exc:
++        raise argparse.ArgumentTypeError(f"必须是整数：{text!r}") from exc
++    if value < 1:
++        raise argparse.ArgumentTypeError(f"必须 >= 1：{value}")
++    return value
+ 
+ 
+ def _build_arg_parser() -> argparse.ArgumentParser:
+@@ -436,6 +661,41 @@ def _build_arg_parser() -> argparse.ArgumentParser:
+         default=None,
+         help="怪物截图模板目录（png/jpg/bmp）；不传则自动探测 models/templates/",
+     )
++    parser.add_argument(
++        "--config",
++        default=None,
++        help="统一配置文件 JSON（默认自动加载 config/default_bot.json）",
++    )
++    parser.add_argument(
++        "--hp-roi",
++        type=_arg_roi,
++        default=None,
++        help="血条 ROI：x,y,w,h（像素，相对游戏客户区）",
++    )
++    parser.add_argument(
++        "--hp-hsv",
++        type=_arg_hsv,
++        default=None,
++        help="血条 HSV 上下界：h_min,s_min,v_min,h_max,s_max,v_max",
++    )
++    parser.add_argument(
++        "--mp-roi",
++        type=_arg_roi,
++        default=None,
++        help="蓝条 ROI：x,y,w,h（像素，相对游戏客户区）",
++    )
++    parser.add_argument(
++        "--mp-hsv",
++        type=_arg_hsv,
++        default=None,
++        help="蓝条 HSV 上下界：h_min,s_min,v_min,h_max,s_max,v_max",
++    )
++    parser.add_argument(
++        "--detect-interval",
++        type=_positive_int,
++        default=None,
++        help="怪框推理间隔帧数（>=1；未传则取配置文件或默认 1）",
++    )
+     parser.add_argument(
+         "--map",
+         default=None,
+@@ -465,6 +725,39 @@ def _build_arg_parser() -> argparse.ArgumentParser:
+     return parser
+ 
+ 
++def _make_estop_handler(
++    holder: dict[str, BotRunner],
++) -> Callable[[], None]:
++    """F12 瞬时急停：只走 BotRunner 公开接口，不再触碰私有 _backend。"""
++
++    def _estop() -> None:
++        runner = holder.get("runner")
++        if runner is None:
++            logger.error("F12 急停早于运行器初始化，无法立即全释放")
++            return
++        logger.error("收到 F12 瞬时急停，立即全释放并停止主循环")
++        try:
++            runner.request_estop("F12 瞬时急停")
++        except Exception:  # 硬件边界失败必须上报，且仍要停止主循环
++            logger.exception("F12 急停请求失败")
++        runner.stop()
++
++    return _estop
++
++
++def _make_resume_handler(
++    holder: dict[str, BotRunner],
++) -> Callable[[], None]:
++    """F9 恢复：若处于物理急停锁存则解除并恢复挂机。"""
++
++    def _resume() -> None:
++        runner = holder.get("runner")
++        if runner is not None:
++            runner.clear_estop("F9 恢复热键")
++
++    return _resume
++
++
+ def main(argv: list[str] | None = None) -> int:
+     parser = _build_arg_parser()
+     args = parser.parse_args(argv)
+@@ -478,20 +771,10 @@ def main(argv: list[str] | None = None) -> int:
+ 
+     holder: dict[str, BotRunner] = {}
+ 
+-    def _estop() -> None:
+-        """F12 瞬时急停：不等待当前帧，立刻全释放并停止主循环。"""
+-        runner = holder.get("runner")
+-        if runner is None:
+-            logger.error("F12 急停早于运行器初始化，无法立即全释放")
+-            return
+-        logger.error("收到 F12 瞬时急停，立即全释放并停止主循环")
+-        try:
+-            runner._backend.release_all()
+-        except Exception:  # 硬件边界失败必须上报，且仍要停止主循环
+-            logger.exception("F12 急停全释放失败")
+-        runner.stop()
+-
+-    hotkeys = HotkeyToggle(on_estop=_estop)
++    hotkeys = HotkeyToggle(
++        on_estop=_make_estop_handler(holder),
++        on_resume=_make_resume_handler(holder),
++    )
+ 
+     def _pause_probe() -> bool:
+         paused = hotkeys.poll()
+@@ -502,21 +785,30 @@ def main(argv: list[str] | None = None) -> int:
+                 runner.stop()
+         return paused
+ 
+-    runner = build_runner(
+-        window_title=args.window_title,
+-        serial_port=args.serial_port,
+-        model_path=args.model,
+-        template_dir=args.template_dir,
+-        lie_template_path=args.lie_template,
+-        map_path=args.map,
+-        blackbox_dir=args.blackbox_dir,
+-        log_dir=args.log_dir,
+-        blackbox_interval_sec=args.blackbox_interval,
+-        mode=args.mode,
+-        dry_run=args.dry_run,
+-        hotkeys=hotkeys,
+-        manual_pause_probe=_pause_probe,
+-    )
++    try:
++        runner = build_runner(
++            window_title=args.window_title,
++            serial_port=args.serial_port,
++            model_path=args.model,
++            template_dir=args.template_dir,
++            lie_template_path=args.lie_template,
++            map_path=args.map,
++            blackbox_dir=args.blackbox_dir,
++            log_dir=args.log_dir,
++            blackbox_interval_sec=args.blackbox_interval,
++            mode=args.mode,
++            dry_run=args.dry_run,
++            hotkeys=hotkeys,
++            manual_pause_probe=_pause_probe,
++            config_path=args.config,
++            hp_roi=args.hp_roi,
++            hp_hsv_range=args.hp_hsv,
++            mp_roi=args.mp_roi,
++            mp_hsv_range=args.mp_hsv,
++            detect_interval=args.detect_interval,
++        )
++    except ValueError as exc:
++        parser.error(str(exc))
+     holder["runner"] = runner
+ 
+     previous_handlers: dict[int, object] = {}
+diff --git a/runtime/hotkeys.py b/runtime/hotkeys.py
+index be35834..a1dfbb5 100644
+--- a/runtime/hotkeys.py
++++ b/runtime/hotkeys.py
+@@ -53,19 +53,22 @@ def check_hotkey_accessibility(
+     except Exception as exc:  # 探测属系统边界，异常必须转成可读提示
+         return (False, f"⚠️ 热键自检异常：{exc}，请检查权限或输入法占用")
+ 
+-    if sys.platform == "win32":
+-        admin_check = is_admin_fn if is_admin_fn is not None else _is_admin
+-        try:
+-            is_admin = bool(admin_check())
+-        except Exception as exc:
+-            return (False, f"⚠️ 无法确认管理员权限（{exc}），热键可能被系统拦截")
+-        if not is_admin:
+-            return (False, ADMIN_HINT)
++    admin_check = is_admin_fn if is_admin_fn is not None else _is_admin
++    try:
++        is_admin = bool(admin_check())
++    except Exception as exc:
++        return (False, f"⚠️ 无法确认管理员权限（{exc}），热键可能被系统拦截")
++    if not is_admin:
++        return (False, ADMIN_HINT)
+     return (True, ACCESS_OK_MESSAGE)
+ 
+ 
+ class HotkeyToggle:
+-    """F9 暂停、F10 退出、F11 抓拍、F12 瞬时急停；全部为上升沿触发。"""
++    """F9 暂停、F10 退出、F11 抓拍、F12 瞬时急停；全部为上升沿触发。
++
++    后台监听线程与主循环可能同时调用 poll()，所有状态变更都在锁内完成，
++    回调统一在锁外触发，既消除双轮询竞态，也避免回调重入死锁。
++    """
+ 
+     def __init__(
+         self,
+@@ -75,6 +78,7 @@ class HotkeyToggle:
+         snapshot_vk: int = VK_F11,
+         estop_vk: int = VK_F12,
+         on_estop: Callable[[], None] | None = None,
++        on_resume: Callable[[], None] | None = None,
+     ) -> None:
+         keys = [int(toggle_vk), int(exit_vk), int(snapshot_vk), int(estop_vk)]
+         if len(set(keys)) != 4:
+@@ -82,6 +86,8 @@ class HotkeyToggle:
+         self._toggle_vk, self._exit_vk, self._snapshot_vk, self._estop_vk = keys
+         self._key_down = key_down_fn if key_down_fn is not None else _windows_key_down
+         self._on_estop = on_estop
++        self._on_resume = on_resume
++        self._lock = threading.RLock()
+         self._paused = False
+         self._exit_requested = False
+         self._snapshot_requested = False
+@@ -96,19 +102,28 @@ class HotkeyToggle:
+ 
+     @property
+     def is_paused(self) -> bool:
+-        return self._paused
++        with self._lock:
++            return self._paused
+ 
+     def is_exit_requested(self) -> bool:
+-        return self._exit_requested
++        with self._lock:
++            return self._exit_requested
+ 
+     def is_estop_requested(self) -> bool:
+-        return self._estop_requested
++        with self._lock:
++            return self._estop_requested
++
++    def force_pause(self) -> None:
++        """外部急停后强制置为暂停，使下一次 F9 成为明确的恢复上升沿。"""
++        with self._lock:
++            self._paused = True
+ 
+     def consume_snapshot_request(self) -> bool:
+         """读取并清零手动抓拍请求：按一次只触发一次。"""
+-        requested = self._snapshot_requested
+-        self._snapshot_requested = False
+-        return requested
++        with self._lock:
++            requested = self._snapshot_requested
++            self._snapshot_requested = False
++            return requested
+ 
+     def start_monitor(self, interval_sec: float = MONITOR_INTERVAL_SEC) -> None:
+         """启动 daemon 后台监听线程，10ms 级轮询热键，不等主循环帧周期。"""
+@@ -141,31 +156,41 @@ class HotkeyToggle:
+             self._monitor_stop.wait(self._monitor_interval)
+ 
+     def poll(self) -> bool:
+-        """轮询热键并返回当前是否暂停；仅上升沿改变状态。"""
+-        toggle_down = bool(self._key_down(self._toggle_vk))
+-        if toggle_down and not self._toggle_was_down:
+-            self._paused = not self._paused
+-        self._toggle_was_down = toggle_down
+-
+-        exit_down = bool(self._key_down(self._exit_vk))
+-        if exit_down and not self._exit_was_down:
+-            self._exit_requested = True
+-        self._exit_was_down = exit_down
+-
+-        snapshot_down = bool(self._key_down(self._snapshot_vk))
+-        if snapshot_down and not self._snapshot_was_down:
+-            self._snapshot_requested = True
+-        self._snapshot_was_down = snapshot_down
+-
+-        estop_down = bool(self._key_down(self._estop_vk))
+-        if estop_down and not self._estop_was_down:
+-            self._estop_requested = True
+-            self._paused = True
+-            self._exit_requested = True
++        """轮询热键并返回当前是否暂停；仅上升沿改变状态，线程安全。"""
++        fire_resume = False
++        fire_estop = False
++        with self._lock:
++            toggle_down = bool(self._key_down(self._toggle_vk))
++            if toggle_down and not self._toggle_was_down:
++                self._paused = not self._paused
++                fire_resume = not self._paused
++            self._toggle_was_down = toggle_down
++
++            exit_down = bool(self._key_down(self._exit_vk))
++            if exit_down and not self._exit_was_down:
++                self._exit_requested = True
++            self._exit_was_down = exit_down
++
++            snapshot_down = bool(self._key_down(self._snapshot_vk))
++            if snapshot_down and not self._snapshot_was_down:
++                self._snapshot_requested = True
++            self._snapshot_was_down = snapshot_down
++
++            estop_down = bool(self._key_down(self._estop_vk))
++            if estop_down and not self._estop_was_down:
++                self._estop_requested = True
++                self._paused = True
++                self._exit_requested = True
++                fire_estop = True
++            self._estop_was_down = estop_down
++
++            paused = self._paused
++
++        if fire_estop:
+             self._fire_estop()
+-        self._estop_was_down = estop_down
+-
+-        return self._paused
++        if fire_resume:
++            self._fire_resume()
++        return paused
+ 
+     def _fire_estop(self) -> None:
+         callback = self._on_estop
+@@ -175,3 +200,12 @@ class HotkeyToggle:
+             callback()
+         except Exception:  # 急停回调属外部边界，失败只上报不得打断监听
+             logger.exception("F12 瞬时急停回调异常")
++
++    def _fire_resume(self) -> None:
++        callback = self._on_resume
++        if callback is None:
++            return
++        try:
++            callback()
++        except Exception:  # 恢复回调属外部边界，失败只上报不得打断监听
++            logger.exception("F9 恢复回调异常")
+diff --git a/runtime/runner.py b/runtime/runner.py
+index ffb8c5f..937c7a5 100644
+--- a/runtime/runner.py
++++ b/runtime/runner.py
+@@ -43,6 +43,10 @@ DEFAULT_STALE_AFTER_SEC = 1.0
+ DEFAULT_STEP_INTERVAL_SEC = 0.03
+ SLOW_STEP_MS = 35.0
+ DEFAULT_LOG_DEDUP_SEC = 5.0
++STATS_INTERVAL_SEC = 1.0
++DEFAULT_SUSTAINED_SLOW_SEC = 2.0
++DEFAULT_MAX_SLOW_INTERVAL_SCALE = 8.0
++STATS_MAX_SAMPLES = 2048
+ 
+ 
+ class PerceptionAdapter(Protocol):
+@@ -54,6 +58,69 @@ class PerceptionAdapter(Protocol):
+         """把当前帧融合为只读世界状态；帧缺失时必须给出显式降级快照。"""
+ 
+ 
++class _StepStats:
++    """1 秒窗口聚合统计：把逐帧日志压成一行 FPS / P95，控制长跑日志体积。
++
++    只在内存里累加，不落盘、不阻塞；窗口到达 STATS_INTERVAL_SEC 时返回摘要文本，
++    由调用方决定日志级别（默认 INFO，一行/秒）。
++    """
++
++    def __init__(self, interval_sec: float = STATS_INTERVAL_SEC) -> None:
++        if interval_sec <= 0:
++            raise ValueError(f"统计窗口必须为正：{interval_sec}")
++        self._interval_sec = float(interval_sec)
++        self._window_start: float | None = None
++        self._frames = 0
++        self._steps_ms: list[float] = []
++        self._target_sum = 0
++        self._target_max = 0
++        self._intents: dict[str, int] = {}
++
++    def record(
++        self, now: float, step_ms: float, target_count: int, intent_type: str
++    ) -> str | None:
++        """记录一帧；窗口满 1 秒时返回聚合摘要，否则返回 None。"""
++        timestamp = float(now)
++        if self._window_start is None:
++            self._window_start = timestamp
++        self._frames += 1
++        if len(self._steps_ms) < STATS_MAX_SAMPLES:
++            self._steps_ms.append(float(step_ms))
++        self._target_sum += int(target_count)
++        self._target_max = max(self._target_max, int(target_count))
++        self._intents[intent_type] = self._intents.get(intent_type, 0) + 1
++
++        elapsed = timestamp - self._window_start
++        if elapsed < self._interval_sec:
++            return None
++        summary = self._format(elapsed)
++        self._reset(timestamp)
++        return summary
++
++    def _format(self, elapsed: float) -> str:
++        frames = self._frames
++        samples = sorted(self._steps_ms)
++        p95 = samples[min(len(samples) - 1, int(round(0.95 * (len(samples) - 1))))] if samples else 0.0
++        avg = sum(samples) / len(samples) if samples else 0.0
++        peak = samples[-1] if samples else 0.0
++        fps = frames / elapsed if elapsed > 0 else 0.0
++        intents = ",".join(f"{key}={value}" for key, value in sorted(self._intents.items()))
++        target_avg = self._target_sum / frames if frames else 0.0
++        return (
++            f"运行统计 {elapsed:.1f}s frames={frames} fps={fps:.1f} "
++            f"step_ms(avg={avg:.1f} p95={p95:.1f} max={peak:.1f}) "
++            f"targets(avg={target_avg:.1f} max={self._target_max}) intents[{intents}]"
++        )
++
++    def _reset(self, now: float) -> None:
++        self._window_start = now
++        self._frames = 0
++        self._steps_ms.clear()
++        self._target_sum = 0
++        self._target_max = 0
++        self._intents.clear()
++
++
+ class DefaultPerceptionAdapter:
+     """默认感知串联：tracker 小地图定位 → bars 血蓝读取 → locator 运动学融合。
+ 
+@@ -218,7 +285,8 @@ class DefaultPerceptionAdapter:
+         configured = False
+         if self._hp_roi is not None and self._hp_hsv_range is not None:
+             configured = True
+-            self._update_hp_state(read_bar_ratio(frame, self._hp_roi, self._hp_hsv_range))
++            hp = read_bar_ratio(frame, self._hp_roi, self._hp_hsv_range)
++            self._update_hp_state(hp, frame=frame)
+         if self._mp_roi is not None and self._mp_hsv_range is not None:
+             configured = True
+             mp = read_bar_ratio(frame, self._mp_roi, self._mp_hsv_range)
+@@ -232,22 +300,35 @@ class DefaultPerceptionAdapter:
+         reader = getattr(self._bars, "read", None)
+         if not callable(reader):
+             logger.debug("血蓝检测器缺少 read(frame) 接口，标记血量未知")
+-            self._update_hp_state(None)
++            self._update_hp_state(None, frame=frame)
+             return
+         result = reader(frame)
+         if result is None:
+             logger.debug("本帧血蓝读取失效，标记血量未知（上一帧 mp=%.2f）", self._last_mp)
+-            self._update_hp_state(None)
++            self._update_hp_state(None, frame=frame)
+             return
+         hp, mp = float(result[0]), float(result[1])
+-        self._update_hp_state(hp)
++        self._update_hp_state(hp, frame=frame)
+         self._last_mp = min(1.0, max(0.0, mp))
+ 
+-    def _update_hp_state(self, hp: float | None) -> None:
+-        """维护血量已知标记，并在已知/未知切换边沿打日志防刷屏。"""
++    def _update_hp_state(
++        self, hp: float | None, frame: FramePacket | None = None
++    ) -> None:
++        """维护血量已知标记，并在已知/未知切换边沿打日志防刷屏。
++
++        未知时给出可直接照抄的校准命令（含当前帧尺寸），避免用户只看到静默急停。
++        """
+         if hp is None:
+             if not self._hp_unknown_logged:
+-                logger.warning("血量未知：无法读取血条，停止输出保护")
++                size = "未知" if frame is None else f"{frame.width}x{frame.height}"
++                logger.warning(
++                    "血量未知：无法从 ROI %s 读取血条，已停止输出保护。"
++                    "请按当前画面尺寸 %s 校准血蓝 ROI/HSV："
++                    "--hp-roi x,y,w,h --hp-hsv h,s,v,h,s,v"
++                    " 或 --config config/default_bot.json",
++                    self._hp_roi,
++                    size,
++                )
+                 self._hp_unknown_logged = True
+             self._hp_known = False
+             self._last_hp = -1.0
+@@ -262,7 +343,7 @@ class DefaultPerceptionAdapter:
+         if self._target_detector is None:
+             return ()
+         boxes = tuple(self._target_detector(frame))
+-        logger.info("识别到目标数量 targets=%d", len(boxes))
++        logger.debug("识别到目标数量 targets=%d", len(boxes))
+         return boxes
+ 
+     def _probe_lie(self, frame: FramePacket | None, now: float) -> bool:
+@@ -333,9 +414,19 @@ class BotRunner:
+         manual_dump_probe: Callable[[], bool] | None = None,
+         periodic_dump_interval_sec: float | None = None,
+         dump_cooldown_sec: float = DEFAULT_DUMP_COOLDOWN_SEC,
++        estop_alert: Callable[[str], None] | None = None,
++        slow_step_ms: float = SLOW_STEP_MS,
++        sustained_slow_sec: float = DEFAULT_SUSTAINED_SLOW_SEC,
++        max_slow_interval_scale: float = DEFAULT_MAX_SLOW_INTERVAL_SCALE,
+     ) -> None:
+         if dump_cooldown_sec < 0:
+             raise ValueError(f"黑匣子落盘冷却不得为负：{dump_cooldown_sec}")
++        if slow_step_ms <= 0:
++            raise ValueError(f"慢帧阈值必须为正：{slow_step_ms}")
++        if sustained_slow_sec <= 0:
++            raise ValueError(f"持续慢帧判定时长必须为正：{sustained_slow_sec}")
++        if max_slow_interval_scale < 1.0:
++            raise ValueError(f"降频倍率上限不得小于 1：{max_slow_interval_scale}")
+ 
+         self._frame_source = frame_source
+         self._arbiter = arbiter
+@@ -354,6 +445,7 @@ class BotRunner:
+         self._lie_detect_probe = lie_detect_probe
+         self._lie_alert = lie_alert
+         self._blind_alert = blind_alert
++        self._estop_alert = estop_alert
+         self._manual_pause_probe = manual_pause_probe
+         self._manual_dump_probe = manual_dump_probe
+         self._periodic_dump_interval_sec = (
+@@ -375,10 +467,40 @@ class BotRunner:
+         self._last_snapshot: WorldSnapshot | None = None
+         self._last_step_ms = 0.0
+ 
++        # 物理急停锁存：可跨线程调用，主线程负责清理瞬态并让权
++        self._estop_lock = threading.Lock()
++        self._estop_latched = False
++        self._estop_reason = ""
++        self._estop_entered = False
++        self._resume_pending = False
++
++        # 慢帧分级：先降频，持续超时才停手
++        self._stats = _StepStats()
++        self._slow_step_ms = float(slow_step_ms)
++        self._sustained_slow_sec = float(sustained_slow_sec)
++        self._max_slow_interval_scale = float(max_slow_interval_scale)
++        self._slow_interval_scale = 1.0
++        self._slow_since: float | None = None
++
+     @property
+     def is_running(self) -> bool:
+         return not self._stop_event.is_set()
+ 
++    @property
++    def is_estopped(self) -> bool:
++        with self._estop_lock:
++            return self._estop_latched
++
++    @property
++    def estop_reason(self) -> str:
++        with self._estop_lock:
++            return self._estop_reason
++
++    @property
++    def step_interval_scale(self) -> float:
++        """当前降频倍率（1.0 表示正常步频），供测试与自检。"""
++        return self._slow_interval_scale
++
+     # ---------------- 单步闭环 ----------------
+ 
+     @property
+@@ -401,18 +523,109 @@ class BotRunner:
+             # 窗口丢失等待期间：只喂狗，不刷帧日志、不再下发任何指令
+             return snapshot, intent, cmd
+ 
+-        logger.info(
++        logger.debug(
+             "帧处理完成 step_ms=%.2f targets=%d intent=%s reason=%s",
+             step_ms,
+             len(snapshot.targets),
+             intent.intent_type,
+             intent.reason,
+         )
+-        if step_ms > SLOW_STEP_MS:
+-            logger.debug("本帧耗时超过步长周期：step_ms=%.2f (>%.0f)", step_ms, SLOW_STEP_MS)
++        summary = self._stats.record(
++            timestamp, step_ms, len(snapshot.targets), intent.intent_type
++        )
++        if summary is not None:
++            logger.info("%s", summary)
+         self._handle_frame_outcome(snapshot, intent, cmd, timestamp, entered_lie, step_ms)
++        self._update_slow_mode(timestamp, step_ms)
+         return snapshot, intent, cmd
+ 
++    def _update_slow_mode(self, now: float, step_ms: float) -> None:
++        """慢帧分级：单帧超阈值只降频并告警；持续超时才停手保护。
++
++        与看门狗软/硬超时配合：软超时只记录不松手，避免每帧松手→下帧重按抖动。
++        """
++        if step_ms <= self._slow_step_ms:
++            if self._slow_since is not None:
++                self._slow_since = None
++                self._slow_interval_scale = 1.0
++                logger.info("慢帧已恢复：step_ms=%.1f，恢复正常步频", step_ms)
++            return
++
++        first_slow = self._slow_since is None
++        if first_slow:
++            self._slow_since = float(now)
++        self._slow_interval_scale = min(
++            self._max_slow_interval_scale,
++            max(2.0, self._slow_interval_scale * 2.0),
++        )
++        if first_slow:
++            self._log_dedup(
++                logging.WARNING,
++                "slow_frame",
++                "检测到慢帧 step_ms=%.1f (>%.0f)：先降频到 %.1fx 并延长看门狗宽限，暂不松手",
++                step_ms,
++                self._slow_step_ms,
++                self._slow_interval_scale,
++            )
++            return
++
++        sustained = float(now) - self._slow_since
++        if sustained < self._sustained_slow_sec:
++            return
++        with self._estop_lock:
++            if self._estop_latched:
++                return
++            self._estop_latched = True
++            self._estop_reason = (
++                f"慢帧持续 {sustained:.1f}s（step_ms={step_ms:.1f}），停手保护"
++            )
++            reason = self._estop_reason
++        logger.error("%s", reason)
++        self._watchdog.trigger_estop(reason)
++        try:
++            self._backend.release_all()
++        except Exception:  # 硬件边界失败必须显式上报，但仍要停止主循环
++            logger.exception("慢帧停手保护全释放失败")
++        self._notify_estop_alert(reason)
++        self.stop()
++
++    # ---------------- 物理急停 ----------------
++
++    def request_estop(self, reason: str) -> bool:
++        """任意线程可调用的急停入口：锁存、全释放、停心跳并告警。
++
++        只做线程安全的最小动作（置位 + 硬件全释放），执行/裁决瞬态的清理交给主线程
++        下一帧完成，避免跨线程改动状态机。返回是否为首次锁存。
++        """
++        message = str(reason) or "未提供急停原因"
++        with self._estop_lock:
++            if self._estop_latched:
++                logger.debug("急停已锁存，忽略重复请求：%s", message)
++                return False
++            self._estop_latched = True
++            self._estop_reason = message
++        logger.error("收到物理急停，立即全释放并停止输出：%s", message)
++        try:
++            self._backend.release_all()
++        except Exception:  # 硬件边界失败必须显式上报，且仍保持急停锁存
++            logger.exception("物理急停全释放失败")
++        self._watchdog.trigger_estop(message)
++        self._notify_estop_alert(message)
++        return True
++
++    def clear_estop(self, reason: str = "人工恢复") -> bool:
++        """解除急停锁存并恢复心跳；返回此前是否处于急停。"""
++        with self._estop_lock:
++            if not self._estop_latched:
++                return False
++            self._estop_latched = False
++            self._estop_reason = ""
++        self._resume_pending = True
++        self._watchdog.clear_estop()
++        self._watchdog.feed_main_loop()
++        logger.warning("急停已解除（%s），下一帧清理瞬态并恢复挂机", reason)
++        return True
++
+     def _log_dedup(
+         self,
+         level: int,
+@@ -465,7 +678,20 @@ class BotRunner:
+     ) -> tuple[WorldSnapshot, ActionIntent, InputCommand, float, bool, bool]:
+         timestamp = time.monotonic() if now is None else float(now)
+ 
+-        if self._manual_pause_active():
++        # 每帧只轮询一次热键：既驱动人工暂停，也保证急停锁存期 F10 退出仍生效。
++        probe = self._manual_pause_probe
++        paused = bool(probe()) if probe is not None else False
++
++        if self._estop_latched:
++            return self._step_estopped(timestamp)
++
++        if self._resume_pending:
++            self._resume_pending = False
++            self._estop_entered = False
++            self._clear_transient_state()
++            logger.warning("急停解除后恢复挂机：已清理瞬态并重锚定位")
++
++        if paused:
+             snapshot, intent, cmd = self._step_manual_pause(timestamp)
+             return snapshot, intent, cmd, timestamp, False, False
+         if self._manual_paused:
+@@ -556,10 +782,6 @@ class BotRunner:
+         self._watchdog.feed_main_loop()
+         return snapshot, intent, cmd, timestamp, False, False
+ 
+-    def _manual_pause_active(self) -> bool:
+-        probe = self._manual_pause_probe
+-        return probe is not None and bool(probe())
+-
+     def _step_manual_pause(
+         self, now: float
+     ) -> tuple[WorldSnapshot, ActionIntent, InputCommand]:
+@@ -587,6 +809,42 @@ class BotRunner:
+             self._blackbox.record(snapshot, intent, cmd)
+         return snapshot, intent, cmd
+ 
++    def _step_estopped(
++        self, timestamp: float
++    ) -> tuple[WorldSnapshot, ActionIntent, InputCommand, float, bool, bool]:
++        """急停锁存期间：不读帧、不做视觉、不再下发任何按键，只保持让权与喂狗。"""
++        if not self._estop_entered:
++            self._estop_entered = True
++            self._clear_transient_state()
++            logger.error("急停锁存中：停止一切输出，等待 F9 或人工解除（%s）", self._estop_reason)
++
++        snapshot = self._last_snapshot
++        if snapshot is None:
++            snapshot = self._placeholder_snapshot(timestamp)
++        else:
++            snapshot = replace(snapshot, captured_at=float(timestamp), frame_stale=False)
++        self._last_snapshot = snapshot
++
++        intent = ActionIntent(
++            P3_YIELD,
++            "yield",
++            None,
++            None,
++            None,
++            True,
++            False,
++            (),
++            f"急停锁存：{self._estop_reason}",
++        )
++        # release_all=False：急停入口已全释放，锁存期内不要每帧重发 R 刷串口
++        cmd = InputCommand(frozenset(), (), False, timestamp)
++        self._backend.apply_command(cmd)
++        self._watchdog.feed_main_loop()
++        if self._blackbox is not None:
++            self._blackbox.record(snapshot, intent, cmd)
++        logger.debug("急停锁存中：保持让权，不输出键鼠")
++        return snapshot, intent, cmd, timestamp, False, False
++
+     def _placeholder_snapshot(self, now: float) -> WorldSnapshot:
+         locator = self._locator
+         return WorldSnapshot(
+@@ -632,6 +890,15 @@ class BotRunner:
+         except Exception:  # 提醒属外部边界，失败只上报不得打断主循环
+             logger.exception("盲区停手提醒回调异常")
+ 
++    def _notify_estop_alert(self, reason: str) -> None:
++        alert = self._estop_alert
++        if alert is None:
++            return
++        try:
++            alert(reason)
++        except Exception:  # 提醒属外部边界，失败只上报不得打断主循环
++            logger.exception("急停桌面提醒回调异常")
++
+     def _sleep_yield_snapshot(self, now: float) -> WorldSnapshot | None:
+         """测谎接管期内省算力：跳过读帧与重型视觉，复用上一帧快照推进让权。
+ 
+@@ -732,8 +999,12 @@ class BotRunner:
+         return True
+ 
+     def _wait_next(self, step_interval_sec: float) -> None:
+-        """分段等待到下一帧截止时间，单次阻塞不超过 20ms（铁律 3）。"""
+-        deadline = time.monotonic() + step_interval_sec
++        """分段等待到下一帧截止时间，单次阻塞不超过 20ms（铁律 3）。
++
++        慢帧分级降频在这里生效：慢帧期间按倍率拉长步间隔，优先保住主循环节流。
++        """
++        interval = max(0.0, float(step_interval_sec)) * self._slow_interval_scale
++        deadline = time.monotonic() + interval
+         while not self._stop_event.is_set():
+             remaining = deadline - time.monotonic()
+             if remaining <= 0.0:
+diff --git a/runtime/watchdog.py b/runtime/watchdog.py
+index aa108df..ffbe56a 100644
+--- a/runtime/watchdog.py
++++ b/runtime/watchdog.py
+@@ -1,6 +1,8 @@
+ """独立安全看门狗：主控失联或急停时强制全释放，并切断心跳保活。
+ 
+ 轮询间隔硬性上限 20ms（铁律 3）；长动作一律靠时间戳判断，不做阻塞等待。
++超时采用两级：软超时（默认 300ms）只告警不松手，给同步推理慢帧留出宽限；
++硬超时（默认 1s）持续静默才全释放并停心跳，避免慢帧引发反复松手抖动。
+ """
+ 
+ from __future__ import annotations
+@@ -14,6 +16,8 @@ from hardware.backend import InputBackend
+ logger = logging.getLogger(__name__)
+ 
+ MAX_POLL_INTERVAL_SEC = 0.02
++DEFAULT_HARD_TIMEOUT_FACTOR = 3.0
++DEFAULT_HARD_TIMEOUT_MIN_SEC = 1.0
+ 
+ 
+ class SafetyWatchdog:
+@@ -25,6 +29,7 @@ class SafetyWatchdog:
+         main_timeout_sec: float = 0.30,
+         heartbeat_interval_sec: float = 0.10,
+         poll_interval_sec: float = 0.02,
++        hard_timeout_sec: float | None = None,
+     ) -> None:
+         if poll_interval_sec <= 0 or poll_interval_sec > MAX_POLL_INTERVAL_SEC:
+             raise ValueError(
+@@ -35,6 +40,16 @@ class SafetyWatchdog:
+ 
+         self._backend = backend
+         self._main_timeout_sec = main_timeout_sec
++        self._hard_timeout_sec = (
++            max(main_timeout_sec * DEFAULT_HARD_TIMEOUT_FACTOR, DEFAULT_HARD_TIMEOUT_MIN_SEC)
++            if hard_timeout_sec is None
++            else float(hard_timeout_sec)
++        )
++        if self._hard_timeout_sec <= main_timeout_sec:
++            raise ValueError(
++                f"hard_timeout_sec 必须大于 main_timeout_sec："
++                f"{self._hard_timeout_sec} <= {main_timeout_sec}"
++            )
+         self._heartbeat_interval_sec = heartbeat_interval_sec
+         self._poll_interval_sec = poll_interval_sec
+ 
+@@ -44,6 +59,8 @@ class SafetyWatchdog:
+         self._estop_latched = False
+         self._estop_reason = ""
+         self._trip_logged = False
++        self._soft_logged = False
++        self._protection_active = False
+         self._stop_event = threading.Event()
+         self._thread: threading.Thread | None = None
+ 
+@@ -62,6 +79,10 @@ class SafetyWatchdog:
+         with self._lock:
+             return self._estop_reason
+ 
++    @property
++    def hard_timeout_sec(self) -> float:
++        return self._hard_timeout_sec
++
+     def start(self) -> None:
+         """启动守护线程（重复调用幂等）。"""
+         with self._lock:
+@@ -85,10 +106,13 @@ class SafetyWatchdog:
+         self._thread = None
+ 
+     def feed_main_loop(self) -> None:
+-        """主控每轮调用一次喂狗；超时保护被解除后需重新喂狗恢复心跳。"""
++        """主控每轮调用一次喂狗；超时保护解除后需重新喂狗恢复心跳。"""
+         with self._lock:
+             self._last_feed_at = time.monotonic()
+             self._trip_logged = False
++            self._soft_logged = False
++            if not self._estop_latched:
++                self._protection_active = False
+ 
+     def trigger_estop(self, reason: str) -> None:
+         """锁存急停：守护线程下一轮（≤20ms）立即全释放，且不再发心跳。"""
+@@ -97,10 +121,22 @@ class SafetyWatchdog:
+             self._estop_reason = reason
+         logger.error("急停已锁存：%s", reason)
+ 
++    def clear_estop(self) -> None:
++        """解除急停锁存并恢复心跳（供物理急停人工恢复使用）。"""
++        with self._lock:
++            self._estop_latched = False
++            self._estop_reason = ""
++            self._last_feed_at = time.monotonic()
++            self._trip_logged = False
++            self._soft_logged = False
++            self._protection_active = False
++        logger.warning("看门狗急停锁存已解除，心跳恢复")
++
+     def _run(self) -> None:
+         logger.info(
+-            "安全看门狗启动：主控超时 %.3fs / 心跳 %.3fs / 轮询 %.3fs",
++            "安全看门狗启动：软超时 %.3fs / 硬超时 %.3fs / 心跳 %.3fs / 轮询 %.3fs",
+             self._main_timeout_sec,
++            self._hard_timeout_sec,
+             self._heartbeat_interval_sec,
+             self._poll_interval_sec,
+         )
+@@ -117,21 +153,35 @@ class SafetyWatchdog:
+         with self._lock:
+             estop = self._estop_latched
+             silent_for = now - self._last_feed_at
+-            need_log = not self._trip_logged
++            need_soft_log = not self._soft_logged
++            protection_active = self._protection_active
+ 
+-        if estop or silent_for > self._main_timeout_sec:
+-            if need_log:
++        if estop or silent_for > self._hard_timeout_sec:
++            if not protection_active:
+                 with self._lock:
+                     self._trip_logged = True
++                    self._protection_active = True
+                 logger.error(
+                     "保护动作：estop=%s 主控静默 %.3fs → 全释放并停止心跳",
+                     estop,
+                     silent_for,
+                 )
+-            self._backend.release_all()
++                self._backend.release_all()
++            else:
++                with self._lock:
++                    self._trip_logged = True
+             self._last_heartbeat_at = 0.0
+             return
+ 
++        if silent_for > self._main_timeout_sec and need_soft_log:
++            with self._lock:
++                self._soft_logged = True
++            logger.warning(
++                "主控软超时 %.3fs（硬超时 %.3fs）：判定为慢帧，宽限期内不松手",
++                silent_for,
++                self._hard_timeout_sec,
++            )
++
+         if now - self._last_heartbeat_at >= self._heartbeat_interval_sec:
+             self._backend.heartbeat()
+             self._last_heartbeat_at = now
+diff --git a/tests/test_hardware.py b/tests/test_hardware.py
+index e57c2f8..235650c 100644
+--- a/tests/test_hardware.py
++++ b/tests/test_hardware.py
+@@ -290,3 +290,60 @@ def test_serial_reader_logs_replies_and_triggers_physical_estop(caplog):
+     assert any("控制板回报异常：E:pulse_full" in message for message in messages)
+     assert any("控制板回报异常：E:physical_estop" in message for message in messages)
+     backend.close()
++
++
++# ---------------- 物理急停回话 → BotRunner 接线 ----------------
++
++def test_physical_estop_relay_calls_runner_and_force_pauses():
++    import run_bot
++
++    calls: list[str] = []
++
++    class _StubRunner:
++        def request_estop(self, reason: str) -> bool:
++            calls.append(reason)
++            return True
++
++    class _StubHotkeys:
++        paused = False
++
++        def force_pause(self) -> None:
++            self.paused = True
++
++    hotkeys = _StubHotkeys()
++    relay = run_bot.PhysicalEstopRelay(hotkeys=hotkeys)
++    relay.bind(_StubRunner())
++
++    fake = FakeTalkingSerial()
++    backend = LeonardoSerialBackend(
++        port="COM_TEST", serial_port=fake, on_physical_estop=relay
++    )
++    try:
++        fake.push("E:physical_estop")
++        deadline = time.monotonic() + 2.0
++        while time.monotonic() < deadline and not calls:
++            time.sleep(0.01)
++    finally:
++        backend.close()
++
++    assert calls and "physical_estop" in calls[0]
++    assert hotkeys.paused is True, "物理急停后必须强制进入暂停，等待 F9 恢复"
++
++
++def test_physical_estop_before_runner_bind_is_delivered():
++    import run_bot
++
++    calls: list[str] = []
++
++    class _StubRunner:
++        def request_estop(self, reason: str) -> bool:
++            calls.append(reason)
++            return True
++
++    relay = run_bot.PhysicalEstopRelay()
++    relay("E:physical_estop")
++    assert calls == []
++
++    relay.bind(_StubRunner())
++    assert calls and "physical_estop" in calls[0], "早到的急停必须在绑定后补发"
++
+diff --git a/tests/test_launcher.py b/tests/test_launcher.py
+index 7a250bd..44d3636 100644
+--- a/tests/test_launcher.py
++++ b/tests/test_launcher.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ 
+ import json
+ import logging
++import threading
+ import time
+ 
+ import cv2
+@@ -187,7 +188,7 @@ def test_build_runner_logs_target_count_with_custom_detector(tmp_path, caplog):
+         blackbox_dir=tmp_path,
+     )
+ 
+-    with caplog.at_level(logging.INFO, logger="runtime.runner"):
++    with caplog.at_level(logging.DEBUG, logger="runtime.runner"):
+         runner.run(max_steps=2, step_interval_sec=0.005)
+ 
+     messages = [record.getMessage() for record in caplog.records]
+@@ -294,6 +295,7 @@ def test_configure_logging_writes_structured_frame_log(tmp_path):
+             blackbox_dir=tmp_path / "blackbox",
+         )
+         runner.step_once(now=1.0)
++        runner.step_once(now=2.2)
+ 
+         for handler in root.handlers:
+             handler.flush()
+@@ -305,9 +307,8 @@ def test_configure_logging_writes_structured_frame_log(tmp_path):
+             handler.close()
+ 
+     assert (tmp_path / "bot.log").exists()
+-    assert "step_ms=" in content
+-    assert "targets=" in content
+-    assert "reason=" in content
++    assert "运行统计" in content
++    assert "fps=" in content and "p95=" in content
+ 
+ 
+ # ---------------- F12 瞬时急停与权限自检 ----------------
+@@ -371,3 +372,111 @@ def test_check_hotkey_accessibility_warns_without_admin():
+     assert ok is False
+     assert "管理员" in message
+     assert "F9/F10/F12" in message
++
++
++# ---------------- 热键线程安全与恢复回调 ----------------
++
++def test_hotkey_concurrent_polls_toggle_only_once():
++    pressed = {VK_F9: True}
++    hotkeys = HotkeyToggle(key_down_fn=lambda vk: pressed.get(vk, False))
++
++    threads = [
++        threading.Thread(target=lambda: [hotkeys.poll() for _ in range(300)])
++        for _ in range(2)
++    ]
++    for thread in threads:
++        thread.start()
++    for thread in threads:
++        thread.join()
++
++    assert hotkeys.is_paused is True, "并发轮询不得重复触发暂停/恢复切换"
++
++
++def test_hotkey_force_pause_then_f9_fires_resume_once():
++    pressed = {VK_F9: False}
++    resumed: list[str] = []
++    hotkeys = HotkeyToggle(
++        key_down_fn=lambda vk: pressed.get(vk, False), on_resume=lambda: resumed.append("r")
++    )
++
++    hotkeys.force_pause()
++    assert hotkeys.is_paused is True
++
++    pressed[VK_F9] = True
++    hotkeys.poll()
++    hotkeys.poll()  # 长按只算一次
++    assert hotkeys.is_paused is False
++    assert resumed == ["r"]
++
++    pressed[VK_F9] = False
++    hotkeys.poll()
++    pressed[VK_F9] = True
++    hotkeys.poll()  # 第二次按下是暂停，不应触发恢复
++    assert hotkeys.is_paused is True
++    assert resumed == ["r"]
++
++    pressed[VK_F9] = False
++    hotkeys.poll()
++    pressed[VK_F9] = True
++    hotkeys.poll()  # 第二次恢复
++    assert hotkeys.is_paused is False
++    assert resumed == ["r", "r"]
++
++
++def test_f12_handler_uses_public_request_estop_and_stops():
++    calls: list[str] = []
++
++    class _StubRunner:
++        def request_estop(self, reason: str) -> bool:
++            calls.append(reason)
++            return True
++
++        def stop(self) -> None:
++            calls.append("stop")
++
++    handler = run_bot._make_estop_handler({"runner": _StubRunner()})
++    handler()
++
++    assert calls[0].startswith("F12")
++    assert calls[-1] == "stop"
++
++
++def test_f9_resume_handler_clears_estop():
++    calls: list[str] = []
++
++    class _StubRunner:
++        def clear_estop(self, reason: str = "") -> bool:
++            calls.append(reason)
++            return True
++
++    run_bot._make_resume_handler({"runner": _StubRunner()})()
++    assert calls and "F9" in calls[0]
++
++
++def test_build_runner_wires_physical_estop_relay(tmp_path, monkeypatch):
++    captured: dict[str, object] = {}
++
++    class _FakeSerialBackend(MockInputBackend):
++        def __init__(self, port, on_physical_estop=None) -> None:
++            super().__init__()
++            captured["callback"] = on_physical_estop
++
++    monkeypatch.setattr(run_bot, "LeonardoSerialBackend", _FakeSerialBackend)
++    runner = run_bot.build_runner(
++        dry_run=False,
++        serial_port="COM_TEST",
++        frame_source=_FakeSource(),
++        perceiver=_StubPerceiver(),
++        blackbox_dir=tmp_path,
++    )
++
++    runner.step_once(now=1.0)
++    assert runner._backend.held_keys == frozenset({"right"})
++
++    callback = captured["callback"]
++    assert callable(callback), "build_runner 必须把物理急停回调接到后端"
++    callback("E:physical_estop")
++
++    assert runner.is_estopped is True
++    assert runner._backend.held_keys == frozenset(), "物理急停必须清空持键缓存"
++    assert ("RELEASE_ALL",) in runner._backend.events
+diff --git a/tests/test_runner.py b/tests/test_runner.py
+index edd0694..3614b0e 100644
+--- a/tests/test_runner.py
++++ b/tests/test_runner.py
+@@ -290,6 +290,9 @@ def _runner(
+     manual_dump_probe=None,
+     periodic_dump_interval_sec: float | None = None,
+     backend: InputBackend | None = None,
++    estop_alert=None,
++    slow_step_ms: float = 35.0,
++    sustained_slow_sec: float = 2.0,
+ ) -> tuple[BotRunner, MockInputBackend, SafetyWatchdog, BlackboxRecorder]:
+     skills = _skills()
+     config = BotConfig.advanced(
+@@ -325,6 +328,9 @@ def _runner(
+         manual_pause_probe=manual_pause_probe,
+         manual_dump_probe=manual_dump_probe,
+         periodic_dump_interval_sec=periodic_dump_interval_sec,
++        estop_alert=estop_alert,
++        slow_step_ms=slow_step_ms,
++        sustained_slow_sec=sustained_slow_sec,
+     )
+     return runner, backend, watchdog, recorder
+ 
+@@ -701,11 +707,32 @@ def test_step_once_reports_step_cost_ms(tmp_path, caplog):
+     )
+ 
+     assert runner.last_step_ms == 0.0
+-    with caplog.at_level(logging.INFO, logger="runtime.runner"):
++    with caplog.at_level(logging.DEBUG, logger="runtime.runner"):
+         runner.step_once(now=1.0)
+-
+     assert runner.last_step_ms >= 0.0
+-    assert any("step_ms=" in record.getMessage() for record in caplog.records)
++    per_frame = [
++        record
++        for record in caplog.records
++        if "帧处理完成" in record.getMessage()
++    ]
++    assert per_frame, "逐帧日志必须保留在 DEBUG"
++    assert all(record.levelno == logging.DEBUG for record in per_frame)
++
++    caplog.clear()
++    with caplog.at_level(logging.INFO, logger="runtime.runner"):
++        runner.step_once(now=2.2)
++    summary = [
++        record
++        for record in caplog.records
++        if record.levelno == logging.INFO and "运行统计" in record.getMessage()
++    ]
++    assert len(summary) == 1, "每秒最多输出一行聚合统计"
++    message = summary[0].getMessage()
++    assert "fps=" in message and "p95=" in message and "step_ms" in message
++    assert not any(
++        record.levelno == logging.INFO and "帧处理完成" in record.getMessage()
++        for record in caplog.records
++    ), "逐帧日志不得再占用 INFO"
+ 
+ 
+ # ---------------- 滚动小地图换算 ----------------
+@@ -850,3 +877,157 @@ def test_runner_window_lost_waits_without_serial_traffic(tmp_path, caplog):
+     assert ("DOWN", "right") in backend.events, "画面恢复后必须继续正常输出"
+     assert ("RELEASE_ALL",) in backend.events
+     assert backend.held_keys == frozenset({"right"})
++
++
++# ---------------- 物理急停接线 ----------------
++
++def test_physical_estop_clears_holds_alerts_and_resumes(tmp_path):
++    alerts: list[str] = []
++    runner, backend, _watchdog, _recorder = _runner(
++        tmp_path,
++        ScriptedPerceiver([{"world": (50.0, 0.0)}]),
++        estop_alert=alerts.append,
++    )
++
++    runner.step_once(now=1.0)
++    assert backend.held_keys == frozenset({"right"})
++
++    assert runner.request_estop("E:physical_estop") is True
++    assert backend.held_keys == frozenset(), "物理急停必须清空持键缓存并全释放"
++    assert runner.is_estopped is True
++    assert "physical_estop" in runner.estop_reason
++    assert len(alerts) == 1 and "physical_estop" in alerts[0]
++    mark = len(backend.events)
++
++    snapshot, intent, _cmd = runner.step_once(now=1.03)
++    assert snapshot is not None
++    assert intent.intent_type == "yield", "急停锁存期必须让权"
++    assert backend.held_keys == frozenset()
++    assert not any(event[0] == "DOWN" for event in backend.events[mark:]), (
++        "急停锁存期不得再按任何键"
++    )
++
++    assert runner.request_estop("E:physical_estop") is False, "重复急停必须幂等"
++    assert len(alerts) == 1, "重复急停不得重复告警"
++
++    assert runner.clear_estop("人工恢复") is True
++    _snapshot, intent, _cmd = runner.step_once(now=1.06)
++    assert intent.intent_type != "yield"
++    assert backend.held_keys == frozenset({"right"}), "恢复后必须能重新走位"
++
++
++def test_physical_estop_before_first_frame_is_safe(tmp_path):
++    runner, backend, _watchdog, _recorder = _runner(
++        tmp_path, ScriptedPerceiver([{"world": (50.0, 0.0)}])
++    )
++
++    runner.request_estop("E:physical_estop")
++    _snapshot, intent, _cmd = runner.step_once(now=1.0)
++
++    assert intent.intent_type == "yield"
++    assert backend.held_keys == frozenset()
++    assert ("DOWN", "right") not in backend.events
++
++
++def test_estop_state_still_polls_hotkey_probe(tmp_path):
++    polled: list[int] = []
++
++    def probe() -> bool:
++        polled.append(1)
++        return False
++
++    runner, _backend, _watchdog, _recorder = _runner(
++        tmp_path,
++        ScriptedPerceiver([{"world": (50.0, 0.0)}]),
++        manual_pause_probe=probe,
++    )
++    runner.request_estop("E:physical_estop")
++
++    runner.step_once(now=1.0)
++
++    assert polled == [1], "急停锁存期仍须轮询热键探针，保证 F10/F9 可用"
++
++
++# ---------------- 慢帧分级与日志体积 ----------------
++
++class _DelayPerceiver:
++    """按可调延时产出快照，用于模拟同步推理慢帧。"""
++
++    def __init__(self) -> None:
++        self.delay_sec = 0.0
++        self.calls = 0
++
++    def observe(self, frame, last_holds: frozenset[str], now: float) -> WorldSnapshot:
++        self.calls += 1
++        if self.delay_sec > 0:
++            time.sleep(self.delay_sec)
++        return _snapshot(captured_at=now)
++
++
++def test_single_slow_frame_degrades_interval_without_releasing(tmp_path):
++    perceiver = _DelayPerceiver()
++    runner, backend, _watchdog, _recorder = _runner(
++        tmp_path, perceiver, slow_step_ms=5.0, sustained_slow_sec=10.0
++    )
++
++    perceiver.delay_sec = 0.03
++    runner.step_once(now=1.0)
++    assert runner.step_interval_scale > 1.0, "慢帧必须先降频"
++    assert ("RELEASE_ALL",) not in backend.events, "单帧慢不得松手抖动"
++    assert runner.is_estopped is False
++
++    perceiver.delay_sec = 0.0
++    runner.step_once(now=1.1)
++    assert runner.step_interval_scale == 1.0, "恢复快帧后必须恢复正常步频"
++
++
++def test_sustained_slow_frames_stop_once(tmp_path):
++    perceiver = _DelayPerceiver()
++    perceiver.delay_sec = 0.03
++    runner, backend, _watchdog, _recorder = _runner(
++        tmp_path, perceiver, slow_step_ms=5.0, sustained_slow_sec=0.01
++    )
++
++    runner.step_once(now=1.0)
++    assert ("RELEASE_ALL",) not in backend.events, "首次慢帧只降频"
++    runner.step_once(now=1.02)
++
++    assert runner.is_running is False, "持续慢帧必须停手"
++    assert runner.is_estopped is True
++    assert backend.events.count(("RELEASE_ALL",)) == 1, "停手只允许全释放一次"
++
++
++def test_frame_logs_are_debug_and_info_is_aggregated(tmp_path, caplog):
++    runner, _backend, _watchdog, _recorder = _runner(
++        tmp_path, ScriptedPerceiver([{"world": (50.0, 0.0)}])
++    )
++
++    with caplog.at_level(logging.DEBUG, logger="runtime.runner"):
++        for index in range(10):
++            runner.step_once(now=1.0 + index * 0.03)
++        infos_before = [
++            record
++            for record in caplog.records
++            if record.levelno >= logging.INFO and record.name == "runtime.runner"
++        ]
++        runner.step_once(now=2.2)
++        infos_after = [
++            record
++            for record in caplog.records
++            if record.levelno >= logging.INFO and record.name == "runtime.runner"
++        ]
++
++    assert infos_before == [], "逐帧信息不得占用 INFO"
++    assert len(infos_after) == 1, "每跨 1 秒只允许一行聚合统计"
++    text = infos_after[0].getMessage()
++    assert "fps=" in text and "p95=" in text and "frames=" in text
++    # 8h 日志预算：1 行/秒、单行 <= 256 字节 → 约 7.4MB，远低于 50MB
++    assert len(text.encode("utf-8")) <= 256
++    per_frame = [
++        record
++        for record in caplog.records
++        if "帧处理完成" in record.getMessage()
++    ]
++    assert len(per_frame) == 11
++    assert all(record.levelno == logging.DEBUG for record in per_frame)
++
+diff --git a/tests/test_vitals_config.py b/tests/test_vitals_config.py
+new file mode 100644
+index 0000000..2054ddf
+--- /dev/null
++++ b/tests/test_vitals_config.py
+@@ -0,0 +1,252 @@
++"""血蓝配置链路：解析、优先级、注入感知与 1000 帧出厂可跑验收。"""
++
++from __future__ import annotations
++
++import json
++import logging
++
++import numpy as np
++import pytest
++
++import run_bot
++from capture.source import MockFrameSource
++from config.vitals import (
++    DEFAULT_VITALS,
++    VitalsProfile,
++    parse_hsv_range,
++    parse_roi,
++)
++from core.contracts import DetectionBox
++from hardware.backend import MockInputBackend
++from runtime.runner import DefaultPerceptionAdapter
++
++HP_ROI = (10, 10, 100, 10)
++HP_HSV = ((0, 150, 120), (10, 255, 255))
++MP_ROI = (10, 25, 100, 10)
++MP_HSV = ((100, 120, 120), (130, 255, 255))
++
++
++def _bar_image(hp_fill: float = 1.0, mp_fill: float = 1.0) -> np.ndarray:
++    """160x40 的合成画面：上方红血条、下方蓝条。"""
++    image = np.full((40, 160, 3), 100, dtype=np.uint8)
++    image[10:20, 10 : 10 + int(round(100 * hp_fill))] = (0, 0, 255)
++    image[25:35, 10 : 10 + int(round(100 * mp_fill))] = (255, 0, 0)
++    return image
++
++
++# ---------------- 解析与校验 ----------------
++
++def test_parse_roi_and_hsv_accept_valid_text():
++    assert parse_roi("10, 20, 300, 16") == (10, 20, 300, 16)
++    assert parse_hsv_range("0,150,120,10,255,255") == ((0, 150, 120), (10, 255, 255))
++
++
++@pytest.mark.parametrize(
++    "text",
++    ["10,20,300", "a,20,30,40", "-1,0,10,10", "0,0,0,10"],
++)
++def test_parse_roi_rejects_invalid_text(text):
++    with pytest.raises(ValueError):
++        parse_roi(text)
++
++
++@pytest.mark.parametrize(
++    "text",
++    ["0,150,120,10,255", "0,150,120,400,255,255", "20,150,120,10,255,255"],
++)
++def test_parse_hsv_rejects_invalid_text(text):
++    with pytest.raises(ValueError):
++        parse_hsv_range(text)
++
++
++def test_vitals_profile_from_mapping_rejects_missing_and_unknown_fields():
++    data = {
++        "hp_roi": list(HP_ROI),
++        "hp_hsv": [list(HP_HSV[0]), list(HP_HSV[1])],
++        "mp_roi": list(MP_ROI),
++        "mp_hsv": [list(MP_HSV[0]), list(MP_HSV[1])],
++    }
++    profile = VitalsProfile.from_mapping(data)
++    assert profile.hp_roi == HP_ROI
++    assert profile.to_mapping() == data
++
++    with pytest.raises(ValueError, match="缺少必填字段"):
++        VitalsProfile.from_mapping({"hp_roi": list(HP_ROI)})
++    with pytest.raises(ValueError, match="未知字段"):
++        VitalsProfile.from_mapping({**data, "hp_roi2": [0, 0, 1, 1]})
++
++
++def test_shipped_default_config_matches_builtin_preset():
++    payload = json.loads(run_bot.DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
++    assert VitalsProfile.from_mapping(payload["vitals"]) == DEFAULT_VITALS, (
++        "config/default_bot.json 与内置预设必须保持一致，避免二次维护漂移"
++    )
++
++
++# ---------------- 配置优先级 ----------------
++
++def test_build_runner_injects_cli_vitals(tmp_path):
++    runner = run_bot.build_runner(
++        dry_run=True,
++        frame_source=MockFrameSource([_bar_image()]),
++        hp_roi=HP_ROI,
++        hp_hsv_range=HP_HSV,
++        mp_roi=MP_ROI,
++        mp_hsv_range=MP_HSV,
++        blackbox_dir=tmp_path,
++    )
++
++    assert isinstance(runner._perceiver, DefaultPerceptionAdapter)
++    assert runner._perceiver._hp_roi == HP_ROI
++    assert runner._perceiver._mp_hsv_range == MP_HSV
++
++
++def test_build_runner_reads_unified_config_file(tmp_path):
++    config_path = tmp_path / "bot.json"
++    config_path.write_text(
++        json.dumps(
++            {
++                "vitals": {
++                    "hp_roi": list(HP_ROI),
++                    "hp_hsv": [list(HP_HSV[0]), list(HP_HSV[1])],
++                    "mp_roi": list(MP_ROI),
++                    "mp_hsv": [list(MP_HSV[0]), list(MP_HSV[1])],
++                },
++                "detect_interval": 4,
++            },
++            ensure_ascii=False,
++        ),
++        encoding="utf-8",
++    )
++    templates = tmp_path / "templates"
++    templates.mkdir()
++    import cv2
++
++    cv2.imwrite(str(templates / "slime.png"), np.full((8, 8, 3), 200, np.uint8))
++
++    runner = run_bot.build_runner(
++        dry_run=True,
++        frame_source=MockFrameSource([_bar_image()]),
++        template_dir=templates,
++        config_path=config_path,
++        blackbox_dir=tmp_path,
++    )
++
++    assert runner._perceiver._hp_roi == HP_ROI
++    assert runner._perceiver._mp_roi == MP_ROI
++    assert runner._perceiver._target_detector._config.detect_interval == 4
++
++
++def test_build_runner_cli_overrides_config_file(tmp_path):
++    config_path = tmp_path / "bot.json"
++    config_path.write_text(
++        json.dumps({"vitals": DEFAULT_VITALS.to_mapping(), "detect_interval": 7}),
++        encoding="utf-8",
++    )
++
++    runner = run_bot.build_runner(
++        dry_run=True,
++        frame_source=MockFrameSource([_bar_image()]),
++        config_path=config_path,
++        hp_roi=HP_ROI,
++        hp_hsv_range=HP_HSV,
++        detect_interval=2,
++        blackbox_dir=tmp_path,
++    )
++
++    assert runner._perceiver._hp_roi == HP_ROI
++    # 未覆盖的蓝条沿用配置文件
++    assert runner._perceiver._mp_roi == DEFAULT_VITALS.mp_roi
++    assert runner._perceiver._target_detector is None
++
++
++def test_build_runner_rejects_half_pair_vitals(tmp_path):
++    with pytest.raises(ValueError, match="必须同时提供"):
++        run_bot.build_runner(
++            dry_run=True,
++            frame_source=MockFrameSource([_bar_image()]),
++            hp_roi=HP_ROI,
++            blackbox_dir=tmp_path,
++        )
++
++
++def test_parser_accepts_vitals_and_detect_interval():
++    parser = run_bot._build_arg_parser()
++    args = parser.parse_args(
++        [
++            "--dry-run",
++            "--hp-roi",
++            "10,10,100,10",
++            "--hp-hsv",
++            "0,150,120,10,255,255",
++            "--mp-roi",
++            "10,25,100,10",
++            "--mp-hsv",
++            "100,120,120,130,255,255",
++            "--detect-interval",
++            "5",
++        ]
++    )
++    assert args.hp_roi == HP_ROI
++    assert args.hp_hsv == HP_HSV
++    assert args.mp_roi == MP_ROI
++    assert args.detect_interval == 5
++
++
++def test_parser_rejects_bad_roi_text():
++    parser = run_bot._build_arg_parser()
++    with pytest.raises(SystemExit):
++        parser.parse_args(["--dry-run", "--hp-roi", "10,20"])
++
++
++# ---------------- 出厂可跑验收 ----------------
++
++def test_dry_run_1000_frames_hp_known_without_p0(tmp_path):
++    """连续 1000 帧血量必须 >=0，且 Arbiter 不得再因血量未知返回 P0。"""
++    runner = run_bot.build_runner(
++        dry_run=True,
++        frame_source=MockFrameSource([_bar_image()], loop=True),
++        hp_roi=HP_ROI,
++        hp_hsv_range=HP_HSV,
++        mp_roi=MP_ROI,
++        mp_hsv_range=MP_HSV,
++        blackbox_dir=tmp_path,
++    )
++    assert isinstance(runner._backend, MockInputBackend)
++
++    # 合成画面没有真实小地图：固定注入黄点观测，避免因“定位盲区”而触发与血蓝无关的 P0
++    runner._perceiver._tracker.detect = lambda frame: DetectionBox(
++        "minimap_frame", 0, 0, 160, 40, 0.95, "white_frame"
++    )
++    runner._perceiver._tracker.update = lambda frame, roi=None: DetectionBox(
++        "yellow_dot", 70, 0, 74, 4, 0.9, "minimap_dot"
++    )
++
++    for index in range(1000):
++        snapshot, intent, _cmd = runner.step_once(now=1.0 + index * 0.03)
++        assert snapshot.hp_ratio >= 0.0, f"第 {index} 帧血量未知"
++        assert snapshot.hp_ratio == pytest.approx(1.0, abs=0.02)
++        assert intent.intent_type != "emergency_stop", intent.reason
++
++
++def test_hp_unknown_warning_is_actionable(tmp_path, caplog):
++    """ROI 未命中血条时必须给出可照抄的中文校准命令，而不是静默急停。"""
++    runner = run_bot.build_runner(
++        dry_run=True,
++        frame_source=MockFrameSource([np.full((40, 160, 3), 100, np.uint8)]),
++        hp_roi=(1000, 1000, 20, 10),
++        hp_hsv_range=HP_HSV,
++        mp_roi=(1000, 1020, 20, 10),
++        mp_hsv_range=MP_HSV,
++        blackbox_dir=tmp_path,
++    )
++
++    with caplog.at_level(logging.WARNING, logger="runtime.runner"):
++        snapshot, intent, _cmd = runner.step_once(now=1.0)
++
++    assert snapshot.hp_ratio < 0.0
++    assert intent.intent_type == "emergency_stop"
++    message = "\n".join(record.getMessage() for record in caplog.records)
++    assert "血量未知" in message
++    assert "--hp-roi" in message and "--hp-hsv" in message
++    assert "160x40" in message
+diff --git a/tests/test_watchdog.py b/tests/test_watchdog.py
+index 11762f5..c9580fb 100644
+--- a/tests/test_watchdog.py
++++ b/tests/test_watchdog.py
+@@ -126,3 +126,69 @@ def test_stop_halts_protection_thread():
+     mark = len(backend.events)
+     _spin(0.12)
+     assert backend.events[mark:] == [], "看门狗停止后仍在发事件"
++
++
++# ---------------- 软/硬超时分级 ----------------
++
++def test_soft_timeout_does_not_release_until_hard_timeout():
++    backend = MockInputBackend()
++    watchdog = SafetyWatchdog(
++        backend,
++        main_timeout_sec=0.05,
++        hard_timeout_sec=0.25,
++        heartbeat_interval_sec=0.01,
++        poll_interval_sec=0.005,
++    )
++    watchdog.start()
++    try:
++        _spin(0.12)
++        assert ("RELEASE_ALL",) not in backend.events, (
++            "软超时只应告警，给同步推理慢帧留宽限，不得每帧松手"
++        )
++
++        assert _wait_until(
++            lambda: ("RELEASE_ALL",) in backend.events, timeout=1.0
++        ), "硬超时持续静默必须全释放"
++    finally:
++        watchdog.stop()
++
++
++def test_hard_timeout_releases_only_once_per_episode():
++    backend = MockInputBackend()
++    watchdog = SafetyWatchdog(
++        backend,
++        main_timeout_sec=0.03,
++        hard_timeout_sec=0.08,
++        heartbeat_interval_sec=0.01,
++        poll_interval_sec=0.005,
++    )
++    watchdog.start()
++    try:
++        assert _wait_until(lambda: ("RELEASE_ALL",) in backend.events, timeout=1.0)
++        mark = len(backend.events)
++        _spin(0.10)
++        assert backend.events[mark:].count(("RELEASE_ALL",)) == 0, (
++            "同一静默episode 不允许每 20ms 重复全释放刷串口"
++        )
++    finally:
++        watchdog.stop()
++
++
++def test_clear_estop_resumes_heartbeat():
++    backend = MockInputBackend()
++    watchdog = SafetyWatchdog(
++        backend, main_timeout_sec=0.5, heartbeat_interval_sec=0.01
++    )
++    watchdog.start()
++    try:
++        watchdog.trigger_estop("物理急停测试")
++        assert _wait_until(lambda: ("RELEASE_ALL",) in backend.events)
++        watchdog.clear_estop()
++        assert watchdog.is_estopped is False
++
++        mark = len(backend.events)
++        assert _wait_until(
++            lambda: ("HEARTBEAT",) in backend.events[mark:], timeout=1.0
++        ), "解除急停后必须恢复心跳"
++    finally:
++        watchdog.stop()
