@@ -139,6 +139,83 @@ def test_heartbeat_and_close_are_raw_events():
     assert backend.held_keys == frozenset()
 
 
+# ---------------- 输入锁分层：muted / stopped ----------------
+
+def test_muted_suppresses_normal_output_but_keeps_safety_release():
+    backend = MockInputBackend()
+    backend.apply_command(_cmd({"right"}))
+
+    backend.mute()
+    assert backend.is_muted is True
+    assert backend.held_keys == frozenset(), "静音时必须先释放当前持键"
+    assert backend.events[-1] == ("RELEASE_ALL",)
+
+    mark = len(backend.events)
+    backend.apply_command(_cmd({"right"}, pulses=(("1", 50),)))
+    assert backend.events[mark:] == [], "静音期不得再发普通按键/脉冲"
+    assert backend.held_keys == frozenset()
+
+    backend.release_all()
+    assert backend.events[-1] == ("RELEASE_ALL",), "静音不得阻断安全全释放"
+
+    backend.unmute()
+    backend.apply_command(_cmd({"right"}))
+    assert backend.events[-1] == ("DOWN", "right")
+
+
+def test_stopped_is_hard_lock_only_explicit_clear_releases_it():
+    backend = MockInputBackend()
+    backend.apply_command(_cmd({"right"}))
+
+    backend.lock("F12 急停")
+    assert backend.is_stopped is True
+    assert backend.stop_reason == "F12 急停"
+    assert backend.events[-1] == ("RELEASE_ALL",)
+    assert backend.held_keys == frozenset()
+
+    mark = len(backend.events)
+    backend.apply_command(_cmd({"left"}, pulses=(("1", 50),)))
+    assert backend.events[mark:] == [], "stopped 硬锁必须拒绝普通输出"
+
+    backend.unmute()  # 普通恢复/测谎退出路径
+    assert backend.is_stopped is True, "unmute 绝不得解除 stopped"
+    backend.apply_command(_cmd({"right"}))
+    assert backend.events[mark:] == [], "普通恢复路径不得自动解除硬锁"
+
+    backend.clear_stop("F9 显式恢复")
+    backend.apply_command(_cmd({"right"}))
+    assert backend.is_stopped is False
+    assert backend.events[-1] == ("DOWN", "right")
+
+
+def test_lock_sets_stopped_before_release_all():
+    observed: list[bool] = []
+
+    class _ProbeBackend(MockInputBackend):
+        def _raw_release_all(self) -> None:
+            observed.append(self.is_stopped)
+            super()._raw_release_all()
+
+    backend = _ProbeBackend()
+    backend.lock("estop")
+
+    assert observed == [True], "lock 必须先置 stopped 再全释放"
+
+
+def test_estop_release_pierces_muted_lock():
+    backend = MockInputBackend()
+    backend.mute()
+    mark = len(backend.events)
+
+    backend.lock("F12 急停")
+    backend.release_all()
+
+    assert backend.is_muted is True, "急停不得误清静音层"
+    assert backend.is_stopped is True
+    after = backend.events[mark:]
+    assert after.count(("RELEASE_ALL",)) == 2, "静音状态下急停仍必须全释放"
+
+
 def test_serial_protocol_lines_are_exact():
     fake = FakeSerial()
     backend = LeonardoSerialBackend(port="COM_TEST", serial_port=fake)
@@ -149,7 +226,9 @@ def test_serial_protocol_lines_are_exact():
     backend.heartbeat()
     backend.release_all()
 
-    assert fake.lines == ["D:right\n", "P:potion:50\n", "U:right\n", "H\n", "R\n"]
+    assert fake.lines == ["V\n", "D:right\n", "P:potion:50\n", "U:right\n", "H\n", "R\n"], (
+        "首行 V 为连接时的固件版本查询，其后必须与旧协议逐字节一致"
+    )
 
 
 def test_serial_pulse_duration_is_clamped():
@@ -159,6 +238,7 @@ def test_serial_pulse_duration_is_clamped():
     backend.apply_command(_cmd(pulses=(("attack", 1), ("jump", 99999))))
 
     assert fake.lines == [
+        "V\n",
         f"P:attack:{PULSE_MIN_MS}\n",
         f"P:jump:{PULSE_MAX_MS}\n",
     ]
@@ -171,7 +251,7 @@ def test_serial_rejects_key_that_breaks_protocol():
     with pytest.raises(ValueError):
         backend.apply_command(_cmd({"bad:key"}))
 
-    assert fake.lines == []
+    assert fake.lines == ["V\n"], "非法键名必须在发出任何键鼠指令前被拦下（只允许握手查询）"
 
 
 def test_serial_write_failure_raises_and_latches_down():
@@ -290,3 +370,60 @@ def test_serial_reader_logs_replies_and_triggers_physical_estop(caplog):
     assert any("控制板回报异常：E:pulse_full" in message for message in messages)
     assert any("控制板回报异常：E:physical_estop" in message for message in messages)
     backend.close()
+
+
+# ---------------- 物理急停回话 → BotRunner 接线 ----------------
+
+def test_physical_estop_relay_calls_runner_and_force_pauses():
+    import run_bot
+
+    calls: list[str] = []
+
+    class _StubRunner:
+        def request_estop(self, reason: str) -> bool:
+            calls.append(reason)
+            return True
+
+    class _StubHotkeys:
+        paused = False
+
+        def force_pause(self) -> None:
+            self.paused = True
+
+    hotkeys = _StubHotkeys()
+    relay = run_bot.PhysicalEstopRelay(hotkeys=hotkeys)
+    relay.bind(_StubRunner())
+
+    fake = FakeTalkingSerial()
+    backend = LeonardoSerialBackend(
+        port="COM_TEST", serial_port=fake, on_physical_estop=relay
+    )
+    try:
+        fake.push("E:physical_estop")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not calls:
+            time.sleep(0.01)
+    finally:
+        backend.close()
+
+    assert calls and "physical_estop" in calls[0]
+    assert hotkeys.paused is True, "物理急停后必须强制进入暂停，等待 F9 恢复"
+
+
+def test_physical_estop_before_runner_bind_is_delivered():
+    import run_bot
+
+    calls: list[str] = []
+
+    class _StubRunner:
+        def request_estop(self, reason: str) -> bool:
+            calls.append(reason)
+            return True
+
+    relay = run_bot.PhysicalEstopRelay()
+    relay("E:physical_estop")
+    assert calls == []
+
+    relay.bind(_StubRunner())
+    assert calls and "physical_estop" in calls[0], "早到的急停必须在绑定后补发"
+

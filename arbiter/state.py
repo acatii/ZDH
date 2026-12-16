@@ -21,7 +21,6 @@ class FatigueMode(Enum):
 POTION_CHECK_DELAY_SEC = 0.5
 HP_EPSILON = 1e-6
 STUCK_MOVE_EPSILON = 1.0
-IDLE_PAUSE_COOLDOWN_SEC = 12.0
 
 
 class ArbiterState:
@@ -32,12 +31,21 @@ class ArbiterState:
         self.mode = FatigueMode.FOCUSED
         self.rest_spot: tuple[str, float, float] | None = None
         self.rest_started_at: float | None = None
+        self.rest_entry_energy: float | None = None
+        self.rest_interrupts = 0
+        self.rest_completions = 0
+        self.rest_reentry_cooldown_until = 0.0
+        self.last_rest_exit_reason = ""
+        self.energy_gap_total = 0.0
+        self.last_energy_gap = 0.0
+        self.idle_pauses = 0
         self.failed_potions = 0
         self.last_facing = 1
         self.last_target: tuple[float, float] | None = None
 
         self._last_activity: str | None = None
         self._last_energy_time: float | None = None
+        self._energy_frozen = False
         self._buff_until: dict[str, float] = {}
         self._skill_ready_at: dict[str, float] = {}
         self._combo_stacks: dict[str, int] = {}
@@ -55,25 +63,61 @@ class ArbiterState:
         self._whiff_block_node: str | None = None
         self._whiff_block_until = 0.0
         self._idle_pause_until = 0.0
+        self._idle_pause_started_at: float | None = None
+        self._idle_pause_activity: str | None = None
         self._idle_pause_cooldown_until = 0.0
+        self._idle_probe_at: float | None = None
+        self._last_nudge_at: float | None = None
         self._last_sweep_at: float | None = None
 
     # ---------------- 精力 ----------------
 
-    def advance_energy(self, now: float, fatigue: FatigueTuning) -> None:
-        """按上一帧的活动类型结算精力：战斗/移动消耗，休息恢复，待机不变。"""
+    def advance_energy(
+        self, now: float, fatigue: FatigueTuning, *, frozen: bool = False
+    ) -> None:
+        """按上一帧的活动类型结算精力：战斗/移动消耗，休息恢复，待机不变。
+
+        frozen=True（急停/失焦/人工接管）时只推进时间戳，绝不加减精力。
+        """
         if self._last_energy_time is None:
             self._last_energy_time = now
             return
         dt = min(max(now - self._last_energy_time, 0.0), 0.5)
         self._last_energy_time = now
-        if dt <= 0.0:
+        if dt <= 0.0 or frozen or self._energy_frozen:
             return
         if self._last_activity == "rest":
-            self.energy += fatigue.energy_gain_per_sec * dt
+            self.energy += self._rest_energy_rate(fatigue) * dt
         elif self._last_activity in ("attack", "move"):
             self.energy -= fatigue.energy_drain_per_sec * dt
         self.energy = min(1.0, max(0.0, self.energy))
+
+    def _rest_energy_rate(self, fatigue: FatigueTuning) -> float:
+        """休息回速：最快也只会让「最短休息」刚好补到 recover 阈值。
+
+        这样"按已休息时长比例补回"才有意义：休息 1/8 时长就只补回约 1/8 缺口，
+        不会出现 0.2 秒就睡饱、打断后直接满血的情况。
+        """
+        rate = max(0.0, fatigue.energy_gain_per_sec)
+        if self.rest_started_at is None or self.rest_entry_energy is None:
+            return rate
+        span = max(1e-6, float(fatigue.min_rest_sec))
+        needed = max(0.0, fatigue.recover_energy_threshold - self.rest_entry_energy)
+        return min(rate, needed / span)
+
+    def freeze_energy(self, now: float) -> None:
+        """冻结精力：期间不消耗也不恢复（急停/失焦/人工接管）。"""
+        self._energy_frozen = True
+        self._last_energy_time = float(now)
+
+    def resume_energy(self, now: float) -> None:
+        """解除冻结并从当前时刻重新计时，避免把暂停时长一次性补算。"""
+        self._energy_frozen = False
+        self._last_energy_time = float(now)
+
+    @property
+    def energy_frozen(self) -> bool:
+        return self._energy_frozen
 
     def set_activity(self, activity: str, now: float) -> None:
         self._last_activity = activity
@@ -92,24 +136,72 @@ class ArbiterState:
         self._whiff_signature = None
         self._pending_potion = None
         self._idle_pause_until = 0.0
+        self._idle_pause_started_at = None
+        self._idle_probe_at = None
         self._last_energy_time = None
         self._last_activity = None
+        self._energy_frozen = False
 
     def enter_rest(self, spot: tuple[str, float, float] | None, now: float) -> None:
         self.mode = FatigueMode.RESTING
         self.rest_spot = spot
         self.rest_started_at = now
+        self.rest_entry_energy = self.energy
 
     def exit_rest(self) -> None:
         self.mode = FatigueMode.FOCUSED
         self.rest_spot = None
         self.rest_started_at = None
+        self.rest_entry_energy = None
 
     def set_mode(self, mode: FatigueMode) -> None:
         self.mode = mode
         if mode is not FatigueMode.RESTING:
             self.rest_spot = None
             self.rest_started_at = None
+            self.rest_entry_energy = None
+
+    # ---------------- 就地休息：补回 / 冷却 / 指标 ----------------
+
+    def rest_elapsed(self, now: float) -> float:
+        if self.rest_started_at is None:
+            return 0.0
+        return max(0.0, float(now) - self.rest_started_at)
+
+    def interrupt_rest(self, now: float, fatigue: FatigueTuning, reason: str) -> float:
+        """被打断：按已休息时长比例补回精力（封顶 rest_recover_cap）。
+
+        返回补回后的精力值。补回量只取决于"已经休息了多久"，不引入随机，
+        因此不会出现"刚睡醒又要睡"的随机抖动。
+        """
+        elapsed = self.rest_elapsed(now)
+        ratio = min(1.0, elapsed / max(1e-6, float(fatigue.min_rest_sec)))
+        entry = self.energy if self.rest_entry_energy is None else self.rest_entry_energy
+        target = entry + max(0.0, fatigue.recover_energy_threshold - entry) * ratio
+        self.energy = min(fatigue.rest_recover_cap, max(self.energy, target))
+        self.rest_interrupts += 1
+        self.last_rest_exit_reason = str(reason)
+        self.exit_rest()
+        return self.energy
+
+    def wake_from_rest(self, fatigue: FatigueTuning, jitter: float = 0.0) -> float:
+        """自然睡醒：精力下限恒为 recover_energy_threshold，随机只会更高。"""
+        floor = fatigue.recover_energy_threshold
+        wake = floor + max(0.0, float(jitter))
+        self.energy = min(1.0, max(self.energy, wake))
+        self.rest_completions += 1
+        self.last_rest_exit_reason = "recovered"
+        self.exit_rest()
+        return self.energy
+
+    def set_rest_cooldown(self, until: float) -> None:
+        self.rest_reentry_cooldown_until = float(until)
+
+    def rest_cooldown_active(self, now: float) -> bool:
+        return float(now) < self.rest_reentry_cooldown_until
+
+    def rest_cooldown_remaining(self, now: float) -> float:
+        return max(0.0, self.rest_reentry_cooldown_until - float(now))
 
     # ---------------- 技能 / Buff ----------------
 
@@ -288,18 +380,70 @@ class ArbiterState:
     # ---------------- 拟人走神停顿 ----------------
 
     def idle_pause_active(self, now: float) -> bool:
-        if now < self._idle_pause_until:
+        return self._idle_pause_until > 0.0 and now < self._idle_pause_until
+
+    def end_idle_pause(self, now: float, cooldown_sec: float) -> float:
+        """结束已到期的走神停顿：返回实际停顿秒数（未结束返回 0）。"""
+        if self._idle_pause_started_at is None or now < self._idle_pause_until:
+            return 0.0
+        paused = max(0.0, self._idle_pause_until - self._idle_pause_started_at)
+        self._idle_pause_cooldown_until = self._idle_pause_until + max(0.0, float(cooldown_sec))
+        self._idle_pause_until = 0.0
+        self._idle_pause_started_at = None
+        return paused
+
+    def apply_idle_energy_gap(self, paused_sec: float, fatigue: FatigueTuning) -> float:
+        """阻塞结束后补算精力：按停顿前的活动强度补扣，发呆本身不计恢复。
+
+        返回本帧补扣掉的精力值（energy gap），供黑匣子记录。
+        """
+        activity = self._idle_pause_activity
+        self._idle_pause_activity = None
+        if paused_sec <= 0.0 or activity not in ("attack", "move"):
+            return 0.0
+        before = self.energy
+        self.energy = max(0.0, self.energy - fatigue.energy_drain_per_sec * paused_sec)
+        applied = before - self.energy
+        self.energy_gap_total += applied
+        self.last_energy_gap = applied
+        return applied
+
+    def consume_energy_gap(self) -> float:
+        """取走最近一次 energy gap（一次性，供写进本帧 debug_meta）。"""
+        gap = self.last_energy_gap
+        self.last_energy_gap = 0.0
+        return gap
+
+    def idle_probe_due(self, now: float, interval_sec: float) -> bool:
+        """10Hz 节流：走神概率只在固定间隔评估一次，避免逐帧重抽。"""
+        interval = max(1e-3, float(interval_sec))
+        if self._idle_probe_at is None or now - self._idle_probe_at >= interval:
+            self._idle_probe_at = float(now)
             return True
-        if self._idle_pause_until > 0.0:
-            self._idle_pause_cooldown_until = self._idle_pause_until + IDLE_PAUSE_COOLDOWN_SEC
-            self._idle_pause_until = 0.0
         return False
 
     def idle_pause_allowed(self, now: float) -> bool:
         return now >= self._idle_pause_cooldown_until
 
     def start_idle_pause(self, now: float, duration_sec: float) -> None:
-        self._idle_pause_until = now + max(0.0, duration_sec)
+        duration = max(0.0, float(duration_sec))
+        if duration <= 0.0:
+            return
+        self._idle_pause_until = now + duration
+        self._idle_pause_started_at = float(now)
+        self._idle_pause_activity = self._last_activity
+        self.idle_pauses += 1
+
+    # ---------------- P5 微调脉冲 ----------------
+
+    def p5_nudge_due(self, now: float, interval_sec: float) -> bool:
+        if self._last_nudge_at is None:
+            self._last_nudge_at = float(now)
+            return False
+        return (now - self._last_nudge_at) >= max(1.0, float(interval_sec))
+
+    def mark_p5_nudge(self, now: float) -> None:
+        self._last_nudge_at = float(now)
 
     # ---------------- 定时溜达清地板 ----------------
 

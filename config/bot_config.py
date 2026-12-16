@@ -23,6 +23,15 @@ EDGE_BLOCK_TTL_FLOOR_SEC = 5.0
 BLIND_TIMEOUT_FLOOR_SEC = 0.1
 MIN_POTION_THRESHOLD = 0.2
 MAX_POTION_THRESHOLD = 0.95
+# 紧急血量：低于该值直接 P0 停手，必须严格低于喝药阈值；0 表示不启用
+MIN_EMERGENCY_HP_THRESHOLD = 0.0
+EMERGENCY_HP_GAP = 0.01
+IDLE_PAUSE_COOLDOWN_FLOOR_SEC = 2.0
+IDLE_PROBE_INTERVAL_FLOOR_SEC = 0.02
+IDLE_PROBE_INTERVAL_CEIL_SEC = 1.0
+REST_RECOVER_CAP_CEIL = 0.85
+REST_INTERRUPT_COOLDOWN_CEIL_SEC = 600.0
+REST_WAKE_JITTER_CEIL = 0.10
 
 _TUNING_GROUPS = ("combat", "fatigue", "humanize", "safety")
 
@@ -50,7 +59,7 @@ class CombatTuning:
 
 @dataclass(frozen=True, slots=True)
 class FatigueTuning:
-    """精力与疲劳：消耗/恢复速率与三档阈值。"""
+    """精力与疲劳：消耗/恢复速率、三档阈值、就地休息与打断冷却。"""
 
     energy_drain_per_sec: float = 1.5
     energy_gain_per_sec: float = 4.0
@@ -59,11 +68,18 @@ class FatigueTuning:
     recover_energy_threshold: float = 0.90
     min_rest_sec: float = 8.0
     max_rest_sec: float = 25.0
+    # 就地休息被打断时，按已休息时长比例补回的精力上限（低于 recover 阈值，
+    # 保证"没睡够"不会被误当成"睡饱了"）
+    rest_recover_cap: float = 0.85
+    # 被打断后进入的"先清怪、别立刻再睡"共享冷却区间（秒）
+    rest_interrupt_cooldown: tuple[float, float] = (45.0, 60.0)
+    # 自然睡醒时的额外随机抖动；下限恒为 recover_energy_threshold，绝不低于它
+    rest_wake_jitter: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
 class HumanizeTuning:
-    """拟人化：锁敌粘性、扫图惯性、失败边遗忘冷却、手速与走神。"""
+    """拟人化：锁敌粘性、扫图惯性、失败边遗忘冷却、手速、走神与 P5 微调。"""
 
     target_stickiness: float = 1.5
     direction_inertia: float = 0.8
@@ -71,6 +87,10 @@ class HumanizeTuning:
     reaction_delay_sec: float = 0.08
     idle_pause_probability: float = 0.03
     idle_pause_duration: tuple[float, float] = (0.2, 0.6)
+    idle_pause_cooldown_sec: float = 12.0
+    idle_pause_probe_interval_sec: float = 0.1
+    nudge_interval_sec: float = 8.0
+    nudge_pulse_ms: int = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +99,7 @@ class SafetyTuning:
 
     potion_hp_threshold: float = 0.45
     potion_mp_threshold: float = 0.30
+    emergency_hp_threshold: float = 0.0
     potion_retry_sec: float = 0.5
     max_failed_potions: int = 4
     stuck_timeout_sec: float = 2.5
@@ -112,6 +133,9 @@ class BotConfig:
 
     def _clamp_safety(self) -> None:
         safety = self.safety
+        potion_hp = min(
+            MAX_POTION_THRESHOLD, max(MIN_POTION_THRESHOLD, safety.potion_hp_threshold)
+        )
         object.__setattr__(
             self,
             "safety",
@@ -121,17 +145,22 @@ class BotConfig:
                 max_failed_potions=max(MIN_FAILED_POTIONS_FLOOR, safety.max_failed_potions),
                 stuck_timeout_sec=max(STUCK_TIMEOUT_FLOOR_SEC, safety.stuck_timeout_sec),
                 blind_timeout_sec=max(BLIND_TIMEOUT_FLOOR_SEC, safety.blind_timeout_sec),
-                potion_hp_threshold=min(
-                    MAX_POTION_THRESHOLD, max(MIN_POTION_THRESHOLD, safety.potion_hp_threshold)
-                ),
+                potion_hp_threshold=potion_hp,
                 potion_mp_threshold=min(
                     MAX_POTION_THRESHOLD, max(MIN_POTION_THRESHOLD, safety.potion_mp_threshold)
+                ),
+                emergency_hp_threshold=min(
+                    potion_hp - EMERGENCY_HP_GAP,
+                    max(MIN_EMERGENCY_HP_THRESHOLD, safety.emergency_hp_threshold),
                 ),
             ),
         )
 
     def _clamp_humanize(self) -> None:
         humanize = self.humanize
+        low, high = humanize.idle_pause_duration
+        low = max(0.0, float(low))
+        high = max(low, float(high))
         object.__setattr__(
             self,
             "humanize",
@@ -139,6 +168,16 @@ class BotConfig:
                 humanize,
                 edge_block_ttl_sec=max(EDGE_BLOCK_TTL_FLOOR_SEC, humanize.edge_block_ttl_sec),
                 idle_pause_probability=min(0.5, max(0.0, humanize.idle_pause_probability)),
+                idle_pause_duration=(low, high),
+                idle_pause_cooldown_sec=max(
+                    IDLE_PAUSE_COOLDOWN_FLOOR_SEC, humanize.idle_pause_cooldown_sec
+                ),
+                idle_pause_probe_interval_sec=min(
+                    IDLE_PROBE_INTERVAL_CEIL_SEC,
+                    max(IDLE_PROBE_INTERVAL_FLOOR_SEC, humanize.idle_pause_probe_interval_sec),
+                ),
+                nudge_interval_sec=max(1.0, humanize.nudge_interval_sec),
+                nudge_pulse_ms=min(200, max(0, int(humanize.nudge_pulse_ms))),
                 reaction_delay_sec=max(0.0, humanize.reaction_delay_sec),
             ),
         )
@@ -161,6 +200,19 @@ class BotConfig:
         rest = min(0.90, max(0.05, fatigue.rest_energy_threshold))
         patrol = min(0.98, max(rest + 0.05, fatigue.patrol_energy_threshold))
         recover = min(1.0, max(patrol + 0.01, fatigue.recover_energy_threshold))
+        # 打断补回上限必须低于"睡饱"阈值，否则会出现刚被打断就想再睡的抖动
+        cap = min(
+            REST_RECOVER_CAP_CEIL,
+            recover - 0.01,
+            max(rest, float(fatigue.rest_recover_cap)),
+        )
+        cooldown_low, cooldown_high = fatigue.rest_interrupt_cooldown
+        cooldown_low = min(
+            REST_INTERRUPT_COOLDOWN_CEIL_SEC, max(0.0, float(cooldown_low))
+        )
+        cooldown_high = min(
+            REST_INTERRUPT_COOLDOWN_CEIL_SEC, max(cooldown_low, float(cooldown_high))
+        )
         object.__setattr__(
             self,
             "fatigue",
@@ -169,6 +221,11 @@ class BotConfig:
                 rest_energy_threshold=rest,
                 patrol_energy_threshold=patrol,
                 recover_energy_threshold=recover,
+                rest_recover_cap=cap,
+                rest_interrupt_cooldown=(cooldown_low, cooldown_high),
+                rest_wake_jitter=min(
+                    REST_WAKE_JITTER_CEIL, max(0.0, float(fatigue.rest_wake_jitter))
+                ),
             ),
         )
 

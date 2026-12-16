@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zdh-maplebot"
+version = "0.5.0"
+description = "《冒险岛》单机挂机自动化：抓屏感知 + 仲裁决策 + Arduino Leonardo 串口 HID 桥"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    # 与 requirements.txt 保持逐字一致（tests/test_packaging.py 会校验一致性）
+    "numpy==2.5.3",
+    "opencv-python-headless==4.13.0.90",
+    "pyserial==3.5",
+    "mss==10.1.0",
+]
+
+[project.optional-dependencies]
+# 可选：YOLO 识别。体积大（数 GB），缺失时感知层自动降级为模板匹配或不攻击。
+yolo = [
+    "ultralytics>=8.3.0",
+    "torch>=2.6.0",
+]
+# 可选：交互式标定工具需要带 GUI 的 OpenCV（与 headless 版互斥，先卸载再装）。
+gui = [
+    "opencv-python==4.13.0.90",
+]
+# 开发：纯逻辑单测（Windows 实机用例不进 CI）
+dev = [
+    "pytest==9.1.1",
+]
+# 打包：最终 exe 构建工具，只在 M6/交付阶段使用
+build = [
+    "pyinstaller>=6.16.0",
+]
+
+[project.scripts]
+zdh = "run_bot:main"
+
+[tool.setuptools]
+py-modules = ["run_bot"]
+
+[tool.setuptools.packages.find]
+include = [
+    "arbiter*",
+    "capture*",
+    "config*",
+    "core*",
+    "executor*",
+    "hardware*",
+    "perception*",
+    "runtime*",
+    "spatial*",
+]
+exclude = ["tests*", "tools*", "docs*", "maps*", "packaging*", "models*", "logs*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Windows 实机用例只在有硬件的机器上跑，CI（Linux）不采集
+markers = [
+    "windows: 需要 Windows 实机与 Arduino 硬件，CI 中不运行",
+]

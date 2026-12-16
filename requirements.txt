@@ -1,0 +1,16 @@
+# ZDH 核心运行时依赖（固定为已验证版本，Linux 纯逻辑单测与 Windows 实机共用）
+# 安装：pip install -r requirements.txt
+numpy==2.5.3
+opencv-python-headless==4.13.0.90
+pyserial==3.5
+mss==10.1.0
+
+# 说明：
+# 1) 抓屏二选一：默认 mss；若要用 Pillow 兜底，请自行安装 pillow（未固定版本）。
+# 2) 可选 YOLO 识别（体积大，未随 exe 打包，缺失时自动降级为模板/不攻击）：
+#      pip install -e ".[yolo]"
+#    对应 pyproject.toml 的 optional-dependencies.yolo（ultralytics + torch）。
+# 3) 交互式标定工具（tools/calibrate_map.py）需要带 GUI 的 OpenCV：
+#      pip uninstall -y opencv-python-headless && pip install -e ".[gui]"
+#    二者共用 cv2 模块，不能同时安装。
+# 4) 开发/构建依赖见 pyproject.toml 的 extras：dev（pytest）、build（pyinstaller）。
