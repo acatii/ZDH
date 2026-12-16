@@ -3,8 +3,10 @@
 抓屏 → 感知 → 仲裁 → 执行 → 硬件 的单向数据流，通过 Arduino Leonardo R3 串口 HID 桥
 发出**真实**键鼠输入。不读游戏内存、不注入 DLL、不解析网络封包。
 
-> 当前进度：M0–M4 已完成（生命体征/急停、安全与可观测性、标定、地图寻路、人性化演练），
-> M5 完成「固件与打包准备」——**尚未产出 exe**，最终打包见 [packaging_plan](docs/packaging_plan.md)。
+> 当前进度：M0–M7 已完成（生命体征/急停、安全与可观测性、标定、地图寻路、人性化演练、
+> 固件与打包准备、配置页、验收与移交准备）。**尚未产出 exe**，最终打包见
+> [packaging_plan](docs/packaging_plan.md)；验收与移交见 [acceptance/README](acceptance/README.md)
+> 与 [handover](docs/handover.md)。
 
 ---
 
@@ -106,20 +108,43 @@ ZDH/
 ├── spatial/                # 地图拓扑、寻路、平台记忆、标定
 ├── config/                 # 血蓝/技能/物理参数（JSON）
 ├── maps/                   # 地图与覆写 JSON
-├── tools/                  # 标定、地图检查等离线工具
+├── tools/                  # 自检、长跑分析、标定、地图体检、配置页、离线预演
 ├── tests/                  # 单元测试（Linux CI 跑纯逻辑部分）
-├── docs/                   # 标定、刷机、打包文档
+├── acceptance/             # 验收包：六维清单、故障注入、长跑、签收、发布检查
+├── docs/                   # 标定、刷机、打包、移交、已知限制、FAQ、支持
 └── packaging/              # PyInstaller spec 与构建脚本（暂不产出 exe）
 ```
 
-## 8. 已知限制
+## 8. 自检、验收与移交
+
+```bash
+# 开跑前体检（任何系统可跑离线逻辑；Windows 实机加 --full --serial-port COM3）
+python tools/selfcheck.py --offline
+python tools/selfcheck.py --full --serial-port COM3
+
+# 长跑后分析（8h/24h 记录表见 acceptance/soak_test.md）
+python tools/soak_report.py --log-dir logs --require-hours 8 --out reports/soak_8h.md
+```
+
+- 验收顺序、预计耗时、证据留法：[acceptance/README](acceptance/README.md)
+- 六维验收清单与判定标准：[acceptance/checklist](acceptance/checklist.md)
+- 10 项故障注入矩阵：[acceptance/fault_injection](acceptance/fault_injection.md)
+- 8h/24h 长跑流程与记录表：[acceptance/soak_test](acceptance/soak_test.md)
+- 签收表模板：[acceptance/signoff](acceptance/signoff.md)
+- 发布检查（版本/依赖/未验证项）：[acceptance/release_checklist](acceptance/release_checklist.md)
+- 移交手册（安装/首次配置/运行/停止/换图/刷固件/升级）：[docs/handover](docs/handover.md)
+- 已知限制与未验证项：[docs/known_limits](docs/known_limits.md)
+- 常见问题：[docs/faq](docs/faq.md)　支持流程：[docs/support](docs/support.md)
+
+## 9. 已知限制
 
 - **仅 Windows 实机可跑完整链路**：热键、客户区抓屏、权限检查依赖 `ctypes.windll`；
-  Linux 上只能验证纯逻辑（CI 只跑这部分）。
+  Linux 上只能验证纯逻辑（CI 只跑这部分）。详见 [known_limits](docs/known_limits.md)。
 - **尚未提供 exe**：`packaging/` 下只有配置与脚本，最终构建留到交付阶段。
 - **标定数据未实机验证**：地图/技能/物理档案中的坐标与射程多为估计值，
   首次使用请按 `docs/calibration_guide.md` 实测。
 - **YOLO 权重不随仓库分发**：`models/` 缺失时降级为模板匹配或「不攻击」。
+- **长跑与故障注入尚无实机数据**：流程与判定标准已就绪，记录默认「待实机确认」。
 - 固件刷机、物理急停按钮、串口时序等硬件相关步骤尚未在真实 Leonardo 上逐条验证，
   详见 [firmware_flashing](docs/firmware_flashing.md) 第 7 节。
-- 本工具仅用于单机环境，请自行确认使用场景的合规性。
+- 本工具仅用于单机环境，请自行确认使用场景的合规性；不提供任何规避检测类能力。

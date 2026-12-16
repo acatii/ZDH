@@ -137,3 +137,13 @@ python packaging/build_exe.py
 - 体积预期为按依赖经验估算，需实测。
 
 因此「打包准备完成」不等于「exe 已验证可用」，最终构建与验收按第 6、7 节执行。
+
+---
+
+## 9. 相关文档
+
+- [移交手册](handover.md)：升级 exe 时如何保留外置资源、冒烟步骤
+- [已知限制](known_limits.md)：「未提供 exe」「体积/启动耗时未实测」等状态
+- [发布检查表](../acceptance/release_checklist.md)：版本号、依赖版本、未验证项两栏结论
+- [验收包](../acceptance/README.md)：打包维度 PK-01~PK-08 与签收流程
+- [配置页](config_ui.md)：exe 形态下 `config/user_config.json` 的读写位置

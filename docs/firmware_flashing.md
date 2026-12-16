@@ -157,3 +157,14 @@
 
 首次实机刷机后，请按第 4 节逐项验证；如与文档不符，请把串口监视器截图与 ZDH 日志
 （`logs/bot.log`）一起反馈给开发者。
+
+---
+
+## 8. 相关文档
+
+- [移交手册](handover.md)：刷固件与升级的完整顺序
+- [已知限制](known_limits.md)：握手时序、物理急停消抖等未实机验证项
+- [FAQ](faq.md)：Q10~Q13（串口与固件常见现象）
+- [支持流程](support.md)：需要反馈时收集哪些材料
+- 刷完自检：`python tools/selfcheck.py --full --serial-port COMx`（固件握手一项会给出结论）
+- 验收项：`../acceptance/checklist.md` 的 FN-12；故障注入 FI-06（物理急停）、FI-07（进程崩溃兜底）

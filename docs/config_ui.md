@@ -179,3 +179,11 @@ python run_bot.py --dry-run
 - 不引入第三方依赖（tkinter 属于 Python 标准库）；
 - 不发送真实键鼠输入；
 - 不构建 exe（打包属于后续交付阶段）。
+
+## 相关文档
+
+- [移交手册](handover.md)：安装、首次配置、运行、停止、换图、刷固件、升级
+- [标定说明](calibration_guide.md)：血蓝/地图/物理/技能的实测方法
+- [已知限制](known_limits.md) / [FAQ](faq.md)：配置页相关现象（Q19~Q21）
+- [验收包](../acceptance/README.md)：配置页验收项 UI-01~UI-08
+- 自检命令：`python tools/selfcheck.py --full`（会检查 tkinter 与用户配置是否可用）

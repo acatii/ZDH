@@ -61,3 +61,12 @@
 - 没标完也可以运行，但只会以"内置估计 + 保守降级"工作：缺模型不攻击、缺血蓝直接停手、缺地图只走单平台。
 - 任何档案写错都会在启动时用中文报错并指出字段名，不会静默用错值。
 - 标定期间建议一直开着 `--dry-run`，确认日志合理后再接实机串口。
+
+## 相关文档
+- [移交手册](handover.md)：完整上手顺序（安装 → 首次配置 → 运行 → 换图 → 升级）
+- [配置页](config_ui.md)：不想手改 JSON 时用向导填血蓝/地图/技能
+- [地图 Schema](map_schema.md)：地图字段与 `map_override` 写法
+- [固件刷机](firmware_flashing.md)：串口与物理急停硬件步骤
+- [已知限制](known_limits.md)：哪些标定项属于「待实机确认」
+- 标定后体检：`python tools/selfcheck.py --offline`（技能/物理/地图三项会给出中文结论）
+- 验收标准：`../acceptance/checklist.md` 的 FN-03/FN-04/FN-05 与 DOC-02
