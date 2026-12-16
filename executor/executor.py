@@ -14,8 +14,10 @@ import logging
 import random
 
 from config.bot_config import BotConfig
+from config.physics_profile import DEFAULT_OBS_LAG_SEC
 from config.skill_profile import JobSkillProfile
 from core.contracts import ActionIntent, InputCommand, WorldSnapshot
+from core.failcodes import FailCode
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +54,7 @@ class Executor:
         self,
         skills: JobSkillProfile,
         config: BotConfig,
-        obs_lag_sec: float = 0.04,
+        obs_lag_sec: float = DEFAULT_OBS_LAG_SEC,
         rng: random.Random | None = None,
     ) -> None:
         self._skills = skills
@@ -80,10 +82,32 @@ class Executor:
         self._edge_retries = 0
         self._edge_anchor_y: float | None = None
         self._portal_cooldown_until = 0.0
+        # 原子动作边界内挂起的旁路动作（如喝药）与上一帧持键
+        self._pending_side: list[str] = []
+        self._last_holds: set[str] = set()
+        self._step_fail_codes: list[str] = []
+
+    # ---------------- 对外只读 ----------------
+
+    def pop_fail_codes(self) -> tuple[str, ...]:
+        """取出本帧产生的稳定失败码（由 Runner 合并进 debug_meta/黑匣子）。"""
+        codes = tuple(self._step_fail_codes)
+        self._step_fail_codes = []
+        return codes
+
+    def _mark_fail(self, code: FailCode) -> None:
+        value = code.value
+        if value not in self._step_fail_codes:
+            self._step_fail_codes.append(value)
 
     def step(self, intent: ActionIntent, snapshot: WorldSnapshot, now: float) -> InputCommand:
         """单帧推进：返回本帧应下发的输入命令。"""
         timestamp = float(now)
+        self._step_fail_codes = []
+
+        # 喝药是旁路动作：原子动作窗口内只挂起，绝不 reset/全释放抢占
+        if intent.intent_type == "potion":
+            return self._handle_potion(intent, timestamp)
 
         if intent.force_preempt or intent.intent_type in PREEMPT_INTENT_TYPES:
             self.reset()
@@ -91,12 +115,25 @@ class Executor:
 
         holds: set[str] = set()
         pulses: list[tuple[str, int]] = []
+        emitted: set[str] = set()
+
+        # 动作边界已到：先补发此前挂起的旁路动作（例如喝药）
+        if self._pending_side and not self._atomic_action_active(timestamp):
+            for key in self._pending_side:
+                pulses.append((key, self._pulse_ms()))
+                emitted.add(key)
+            self._pending_side.clear()
 
         # 旁路动作：喂宠 / 喝药等，只发短脉冲，不打断移动长按
         for action in intent.side_actions:
             key = self._resolve_side_key(action)
-            if key is not None:
-                pulses.append((key, self._pulse_ms()))
+            if key is None or key in emitted:
+                continue
+            if self._atomic_action_active(timestamp):
+                self._queue_pending_side(key)
+                continue
+            pulses.append((key, self._pulse_ms()))
+            emitted.add(key)
 
         if intent.intent_type == "attack":
             attack_holds, attack_pulses = self._handle_attack(intent, snapshot, timestamp)
@@ -136,7 +173,56 @@ class Executor:
             logger.warning("左右方向冲突，丢弃 right")
             holds.discard("right")
 
+        self._last_holds = set(holds)
         return InputCommand(frozenset(holds), tuple(pulses), False, timestamp)
+
+    # ---------------- 喝药挂起 ----------------
+
+    def _atomic_action_active(self, now: float) -> bool:
+        """爬绳/下跳/滞空/后摇期间不得被喝药抢占。"""
+        return (
+            self._edge_action is not None
+            or now < self._air_lock_until
+            or now < self._cast_lock_until
+        )
+
+    def _queue_pending_side(self, key: str) -> None:
+        if key not in self._pending_side:
+            self._pending_side.append(key)
+            logger.info("原子动作进行中，旁路动作 %s 已挂起等待动作边界", key)
+
+    def _handle_potion(self, intent: ActionIntent, now: float) -> InputCommand:
+        """喝药只发旁路脉冲：原子动作窗口内挂起，边界到后再补发。"""
+        pulses: list[tuple[str, int]] = []
+        emitted: set[str] = set()
+        atomic = self._atomic_action_active(now)
+
+        for action in intent.side_actions:
+            key = self._resolve_side_key(action)
+            if key is None:
+                continue
+            if atomic:
+                self._queue_pending_side(key)
+                continue
+            pulses.append((key, self._pulse_ms()))
+            emitted.add(key)
+
+        if atomic:
+            # 保持爬绳/下跳等当前持键，不 reset、不 release_all
+            holds = set(self._last_holds) if self._edge_action is not None else set()
+            return InputCommand(frozenset(holds), tuple(pulses), False, now)
+
+        # 非原子窗口：先把此前挂起的旁路动作补发，再执行本次喝药
+        if self._pending_side:
+            for key in self._pending_side:
+                if key not in emitted:
+                    pulses.append((key, self._pulse_ms()))
+                    emitted.add(key)
+            self._pending_side.clear()
+        self._attack_holds.clear()
+        self._attack_hold_since = None
+        self._last_holds = set()
+        return InputCommand(frozenset(), tuple(pulses), False, now)
 
     # ---------------- 走位 ----------------
 
@@ -196,6 +282,7 @@ class Executor:
             return holds, pulses
 
         if now < self._cast_lock_until and key not in self._attack_holds:
+            self._mark_fail(FailCode.POST_CAST_CONFLICT)
             return holds, pulses
         self._cast_lock_until = now + cast_lock
         self._attack_holds.add(key)
@@ -322,6 +409,7 @@ class Executor:
                 pulses.append((side, self._pulse_ms()))
             else:
                 logger.warning("爬绳重试已达上限，交回上层重新规划")
+                self._mark_fail(FailCode.CLIMB_RETRY_EXHAUSTED)
                 self._edge_action = None
                 self._edge_phase = 0
         return holds, pulses

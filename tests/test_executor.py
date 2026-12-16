@@ -236,12 +236,33 @@ def test_climb_up_retries_sideways_when_y_does_not_rise():
     after_guard = executor.step(intent, _snapshot(), now=0.2)
     stalled = executor.step(intent, _snapshot(), now=1.1)
     stalled_again = executor.step(intent, _snapshot(), now=2.0)
+    exhausted = executor.step(intent, _snapshot(), now=2.9)
 
     assert arrived.desired_holds == frozenset()
     assert after_guard.desired_holds == frozenset({"up"})
     assert stalled.desired_holds == frozenset({"up"})
     assert any(key in ("left", "right") for key, _ms in stalled.pulses)
     assert any(key in ("left", "right") for key, _ms in stalled_again.pulses)
+    assert "F007_CLIMB_RETRY_EXHAUSTED" in executor.pop_fail_codes()
+
+
+def test_post_cast_conflict_emits_stable_fail_code():
+    executor = _executor()
+    holding = _intent(
+        "attack", target_id="a_hold", debug={"facing": 1, "can_hold": True, "cast_lock_sec": 0.2}
+    )
+    executor.step(holding, _snapshot(), now=0.0)
+    assert executor.pop_fail_codes() == ()
+
+    blocked = executor.step(
+        _intent("attack", target_id="a_pulse", debug={"facing": 1, "can_hold": False}),
+        _snapshot(),
+        now=0.1,
+    )
+
+    assert blocked.desired_holds == frozenset()
+    assert blocked.pulses == ()
+    assert "F008_POST_CAST_CONFLICT" in executor.pop_fail_codes()
 
 
 # ---------------- 旁路脉冲 ----------------
@@ -268,3 +289,78 @@ def test_unknown_skill_id_produces_no_attack_output():
 
     assert command.desired_holds == frozenset()
     assert command.pulses == ()
+
+
+# ---------------- 喝药不抢占原子动作 ----------------
+
+def _potion(side: tuple[str, ...] = ("1",)) -> ActionIntent:
+    return _intent("potion", side=side, force=False)
+
+
+def test_potion_waits_during_climb_and_fires_after_leaving_rope():
+    executor = _executor()
+    climb = _intent(target_x=100.0, debug={"edge_action": "climb_up"})
+    executor.step(climb, _snapshot(), now=0.0)
+    climbing = executor.step(climb, _snapshot(), now=0.2)
+    assert climbing.desired_holds == frozenset({"up"})
+
+    deferred = executor.step(_potion(), _snapshot(), now=0.3)
+
+    assert deferred.release_all is False, "爬绳中喝药不得全释放"
+    assert deferred.desired_holds == frozenset({"up"}), "爬绳持键必须保持"
+    assert not any(key == "1" for key, _ms in deferred.pulses), "爬绳中不得提前喝药"
+    assert executor._edge_action == "climb_up", "不得 reset 掉爬绳状态"
+
+    executor.step(_intent(target_x=100.0), _snapshot(world=(100.0, 60.0)), now=0.4)
+    landed = executor.step(_intent(target_x=100.0), _snapshot(world=(100.0, 60.0)), now=0.5)
+
+    assert any(key == "1" for key, _ms in landed.pulses), "出绳后必须补喝药"
+    assert landed.release_all is False
+
+
+def test_potion_waits_while_airborne_and_fires_after_landing():
+    executor = _executor()
+    drop = _intent(target_x=150.0, debug={"edge_action": "drop_down"})
+    executor.step(drop, _snapshot(), now=0.0)
+    executor.step(drop, _snapshot(), now=0.15)
+    executor.step(drop, _snapshot(), now=0.30)  # 释放 down 并进入滞空隔离窗
+
+    deferred = executor.step(_potion(), _snapshot(), now=0.40)
+    assert deferred.release_all is False, "滞空中喝药不得全释放"
+    assert not any(key == "1" for key, _ms in deferred.pulses)
+
+    landed = executor.step(_potion(), _snapshot(), now=0.56)
+    assert any(key == "1" for key, _ms in landed.pulses), "落地后必须补喝药"
+    assert landed.release_all is False
+
+
+def test_potion_waits_during_post_cast_and_fires_after_recovery():
+    executor = _executor()
+    attack = _intent(
+        "attack", target_id="a_hold", debug={"facing": 1, "can_hold": True, "cast_lock_sec": 0.2}
+    )
+    first = executor.step(attack, _snapshot(), now=0.0)
+    assert first.desired_holds == frozenset({"a"})
+
+    deferred = executor.step(_potion(), _snapshot(), now=0.1)
+    assert deferred.release_all is False, "后摇中喝药不得全释放"
+    assert not any(key == "1" for key, _ms in deferred.pulses)
+
+    recovered = executor.step(_potion(), _snapshot(), now=0.25)
+    assert any(key == "1" for key, _ms in recovered.pulses), "后摇结束必须补喝药"
+    assert recovered.release_all is False
+
+
+def test_emergency_still_preempts_pending_potion_and_atomic_action():
+    executor = _executor()
+    climb = _intent(target_x=100.0, debug={"edge_action": "climb_up"})
+    executor.step(climb, _snapshot(), now=0.0)
+    executor.step(climb, _snapshot(), now=0.2)
+    executor.step(_potion(), _snapshot(), now=0.3)
+
+    stopped = executor.step(_intent("emergency_stop"), _snapshot(), now=0.31)
+
+    assert stopped.release_all is True, "P0 急停必须立即抢占"
+    assert executor._edge_action is None
+    resumed = executor.step(_intent(target_x=100.0), _snapshot(), now=0.32)
+    assert not any(key == "1" for key, _ms in resumed.pulses), "急停后不得补喝挂起的药"

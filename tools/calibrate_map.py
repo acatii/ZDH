@@ -19,11 +19,16 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+# 允许按文档直接 `python tools/calibrate_map.py` 运行（脚本目录不在 sys.path 根上）
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.contracts import FramePacket
 from perception.minimap import WhiteFrameDetector, suppress_highlight_dots
@@ -161,7 +166,7 @@ def build_map_data(
                 "edge_id": f"climb_{from_index}_{to_index}_{link_index}",
                 "from_node": f"p{from_index}",
                 "to_node": f"p{to_index}",
-                "action": "climb",
+                "action": "climb_up",
                 "trigger_x_min": rope - 8.0,
                 "trigger_x_max": rope + 8.0,
                 "target_x": rope,
@@ -172,6 +177,7 @@ def build_map_data(
     data: dict = {
         "map_id": map_id,
         "auto_derive_drops": True,
+        "calibration_source": "实测",
         "nodes": nodes,
         "edges": edges,
         "calibration": {

@@ -18,6 +18,15 @@ logger = logging.getLogger(__name__)
 
 PATH_LOCK_DURATION_SEC = 0.6
 
+# 历史地图/标定工具把爬绳动作写成 "climb"，而执行器只认 "climb_up"；
+# 在加载边界统一归一化，避免爬绳边被当成普通走位而永远上不去。
+EDGE_ACTION_ALIASES = {"climb": "climb_up"}
+
+
+def normalize_edge_action(action: str) -> str:
+    """把历史动作名归一化为执行器认得的动作名。"""
+    return EDGE_ACTION_ALIASES.get(str(action), str(action))
+
 
 @dataclass(frozen=True, slots=True)
 class PlatformNode:
@@ -135,7 +144,7 @@ class MapTopology:
                     edge_id=str(item["edge_id"]),
                     from_node=str(item["from_node"]),
                     to_node=str(item["to_node"]),
-                    action=str(item["action"]),
+                    action=normalize_edge_action(str(item["action"])),
                     trigger_x_min=float(item["trigger_x_min"]),
                     trigger_x_max=float(item["trigger_x_max"]),
                     target_x=float(item["target_x"]),
