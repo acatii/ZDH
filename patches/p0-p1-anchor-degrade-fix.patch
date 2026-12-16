@@ -1,59 +1,75 @@
-From 9116870cd4197ef3c9bec53802853f782b1f7631 Mon Sep 17 00:00:00 2001
-From: =?UTF-8?q?=E5=86=B3=E7=AD=96=E7=AE=97=E6=B3=95=E5=B7=A5=E7=A8=8B?=
- =?UTF-8?q?=E5=B8=88?= <decide@zdh.local>
-Date: Wed, 16 Dec 2026 17:58:57 +0800
-Subject: [PATCH] =?UTF-8?q?fix(arbiter+runtime):=20=E4=BF=AE=E5=A4=8D?=
- =?UTF-8?q?=E5=AE=9E=E6=9C=BA=20P0=E3=80=8C=E7=9C=8B=E5=88=B0=E6=80=AA?=
- =?UTF-8?q?=E5=8D=B4=E4=B8=8D=E6=89=93=E3=80=8D=E4=B8=8E=20P1=E3=80=8C?=
- =?UTF-8?q?=E9=94=9A=E7=82=B9=201s=20=E5=8D=B3=E5=A4=B1=E6=95=88=E3=80=8D?=
-MIME-Version: 1.0
-Content-Type: text/plain; charset=UTF-8
-Content-Transfer-Encoding: 8bit
-
-P0：锚点降级期间仍能出招
-- arbiter 新增锚点可信度判定（live/hold/degraded），读 debug_meta["player_anchor"]
-  并兼容 player_box.source（camera_center / player_hold）
-- 降级期间按可信度放宽命中框（hold 1.25x / degraded 2.0x），避免坐标偏移 100~200px
-  导致命中数恒为 0、整段 idle；live 时倍率 1.0，精确判定不变
-- 降级跃迁打一次失败码 F009_ANCHOR_DEGRADED（边沿触发，不逐帧刷告警），
-  持续降级期间写 debug_meta（anchor_trust/anchor_reason/range_relax）
-- 世界坐标不在任何平台时显式告警（5s 限频）并写进待机 reason，提示先标定地图
-
-P1：名字标签丢失容忍窗 1.0s → 2.5s 且可配置
-- runtime.runner.PLAYER_ANCHOR_HOLD_SEC=2.5；DefaultPerceptionAdapter 新增
-  anchor_hold_sec 入参 + run_bot --anchor-hold-sec（0.2~10s 校验）
-- 保留「续接 / 失效 / 恢复」三态日志，续接与失效文案标注低置信
-
-P0/P1 技能门限
-- 多怪时单体技能不再被 single_target_max=1 整条跳过，改为降权 0.5 兜底（单体按命中 1 只计分）
-- 严格门限一招生不出时，群攻门限降级到 hits>=1，并打印降级日志与跳过原因
-
-P2 诊断
-- 感知层限频打印目标明细（类别/中心坐标/尺寸/置信度，1s 一行，最多 8 个）
-- 每个技能被跳过的原因（冷却中/射程不足/数量门限）写入 intent.debug_meta["skill_reject"]，
-  并体现在 P5 待机 reason 中；有怪无招时限频打印相对坐标 + 锚点状态 + 跳过原因
-
-P3 提示
-- 小地图 minimap_image 缺失、地图 calibration 缺失时的启动告警改为可直接照抄的
-  三步操作（tools/calibrate_map.py 已能保存 <map_id>_minimap.png）
-
-沙盒百倍速对比（12fps × 137s，warrior 档案，锚点 live/hold/center 循环）
-- 修复前：center 阶段 attack 0 帧、idle 385 帧；整体 attack 202/1644 = 12.3%
-- 修复后：center 阶段 attack 92~99 帧；整体 attack 398/1644 = 24.2%
-
-测试：624 passed / 2 skipped（修复前 612/2），新增锚点降级、门限降级、
-      容忍窗可配置、目标明细限频、节点缺失诊断等回归用例；未改 core/contracts.py，无新依赖
----
- arbiter/arbiter.py      | 291 +++++++++++++++++++++++++++++++++++----
- core/failcodes.py       |   4 +-
- run_bot.py              |  39 +++++-
- runtime/runner.py       |  77 +++++++++--
- tests/test_arbiter.py   | 292 ++++++++++++++++++++++++++++++++++++++++
- tests/test_failcodes.py |  11 +-
- tests/test_launcher.py  |  16 +++
- tests/test_runner.py    |  82 ++++++++++-
- 8 files changed, 763 insertions(+), 49 deletions(-)
-
+diff --git a/README.md b/README.md
+index 5f4a310..b85f90b 100644
+--- a/README.md
++++ b/README.md
+@@ -66,7 +66,7 @@ pip install -e ".[yolo]"
+ 
+ | 热键 | 作用 |
+ | --- | --- |
+-| F9 | 暂停 / 恢复挂机（物理急停锁存时按 F9 解除并恢复） |
++| F9 | 暂停 / 恢复挂机（急停锁存时按 F9 解除并恢复；1.3.0 固件已无物理急停，仅旧固件的 `E:physical_estop` 会进锁存） |
+ | F10 | 优雅退出（收尾释放所有按键） |
+ | F11 | 手动抓拍黑匣子 |
+ | F12 | 瞬时急停：立即全释放并停止主循环 |
+@@ -153,6 +153,6 @@ python tools/soak_report.py --log-dir logs --require-hours 8 --out reports/soak_
+   首次使用请按 `docs/calibration_guide.md` 实测。
+ - **YOLO 权重不随仓库分发**：`models/` 缺失时降级为模板匹配或「不攻击」。
+ - **长跑与故障注入尚无实机数据**：流程与判定标准已就绪，记录默认「待实机确认」。
+-- 固件刷机、物理急停按钮、串口时序等硬件相关步骤尚未在真实 Leonardo 上逐条验证，
+-  详见 [firmware_flashing](docs/firmware_flashing.md) 第 7 节。
++- 固件刷机、串口时序、主机静默 400ms 自动全释放等硬件相关步骤尚未在真实 Leonardo 上逐条验证
++  （1.3.0 固件已移除物理急停，无急停按钮需要验证），详见 [firmware_flashing](docs/firmware_flashing.md) 第 7 节。
+ - 本工具仅用于单机环境，请自行确认使用场景的合规性；不提供任何规避检测类能力。
+diff --git a/acceptance/fault_injection.md b/acceptance/fault_injection.md
+index 5312342..6b0cb9b 100644
+--- a/acceptance/fault_injection.md
++++ b/acceptance/fault_injection.md
+@@ -11,7 +11,9 @@
+ 2. 每项开始前记录时间，注入后至少观察 5 分钟；确认恢复后再进行下一项。
+ 3. 证据三件套：`logs/bot.log` 时间片段、`logs/blackbox/*.jsonl`（若产生）、录屏或截图。
+ 4. 期望行为以**当前代码实际实现**为准；如实际与本文不符，先记「不通过」，再由开发确认是缺陷还是文档过期。
+-5. 任何一项出现「按键未释放 / 持续乱按 / 进程卡死」→ 立即按 F12 或物理急停，并终止本轮验收。
++5. 任何一项出现「按键未释放 / 持续乱按 / 进程卡死」→ 立即按 **F12**（软急停）；若 F12 也无效，
++   直接拔掉 Leonardo 的 USB 数据线（固件 1.3.0 在主机静默 400ms 后会自动全释放），并终止本轮验收。
++   注意：1.3.0 固件已移除物理急停，板子上没有急停按钮可用。
+ 
+ ---
+ 
+diff --git a/acceptance/release_checklist.md b/acceptance/release_checklist.md
+index de88fbb..6a1623a 100644
+--- a/acceptance/release_checklist.md
++++ b/acceptance/release_checklist.md
+@@ -72,7 +72,7 @@
+ | 测谎弹窗识别与恢复 | FN-06 | 待实机确认 |
+ | 脱图/画面冻结保护 | FN-07、FI-04、FI-05 | 待实机确认 |
+ | F9~F12 全局热键（管理员权限） | FN-09 | 待实机确认 |
+-| 固件握手、物理急停、主机静默 400ms 兜底 | FN-12、FI-06、FI-07 | 待实机确认 |
++| 固件握手、F12 软急停、旧固件 `E:physical_estop` 兼容解析、主机静默 400ms 兜底 | FN-12、FN-09、FI-06、FI-07 | 待实机确认 |
+ | 串口拔插自动重连 | ST-03、FI-01 | 待实机确认 |
+ | 窗口关闭/最小化等待恢复 | ST-04、FI-02、FI-03 | 待实机确认 |
+ | 配置页在 Windows 的窗口枚举/抓屏取色/串口测试 | UI-02、UI-03、UI-04 | 待实机确认 |
+diff --git a/acceptance/soak_test.md b/acceptance/soak_test.md
+index 6f93010..22754eb 100644
+--- a/acceptance/soak_test.md
++++ b/acceptance/soak_test.md
+@@ -8,7 +8,7 @@
+ ## 1. 前置条件（缺一项就不要开始）
+ 
+ - [ ] 功能清单（FN-01 ~ FN-12）已通过
+-- [ ] 故障注入（FI-01 ~ FI-10）已通过，尤其 FI-06 物理急停、FI-09 地图缺失
++- [ ] 故障注入（FI-01 ~ FI-10）已通过，尤其 FI-06 旧固件急停误触发排查（1.3.0 已移除物理急停）、FI-09 地图缺失
+ - [ ] `python tools/selfcheck.py --full --serial-port COMx` 无 FAIL
+ - [ ] 地图/技能/物理档案已完成实机标定（技能无「待实机标定」、物理档案无降级字段）
+ - [ ] 磁盘剩余 ≥ 5GB；电源计划设置为「不睡眠」；关闭 Windows 自动更新重启
+@@ -101,7 +101,7 @@ python tools/soak_report.py --log-dir logs --require-hours 8 ^
+ 
+ ## 6. 中止条件（出现任一立即停止长跑）
+ 
+-- 按键卡住、角色持续乱走、无法用 F12/物理急停止住；
++- 按键卡住、角色持续乱走、无法用 F12 停手（F12 也无效时立即拔掉 Leonardo 的 USB，固件 400ms 无心跳会自动全释放）；
+ - 串口反复断开且重连耗尽；
+ - 进程崩溃或内存持续快速上涨；
+ - 出现「脱图/画面冻结」后无法自动恢复；
 diff --git a/arbiter/arbiter.py b/arbiter/arbiter.py
 index 55f38f1..66380d1 100644
 --- a/arbiter/arbiter.py
@@ -516,6 +532,91 @@ index cfbc505..4c85cbf 100644
 +    FailCode.ANCHOR_DEGRADED: "玩家锚点降级",
      FailCode.UNKNOWN: "未知异常兜底",
  }
+ 
+diff --git a/docs/calibration_guide.md b/docs/calibration_guide.md
+index 75586ba..fda94a6 100644
+--- a/docs/calibration_guide.md
++++ b/docs/calibration_guide.md
+@@ -66,7 +66,7 @@
+ - [移交手册](handover.md)：完整上手顺序（安装 → 首次配置 → 运行 → 换图 → 升级）
+ - [配置页](config_ui.md)：不想手改 JSON 时用向导填血蓝/地图/技能
+ - [地图 Schema](map_schema.md)：地图字段与 `map_override` 写法
+-- [固件刷机](firmware_flashing.md)：串口与物理急停硬件步骤
++- [固件刷机](firmware_flashing.md)：串口刷机步骤（1.3.0 起已无物理急停接线，板子只需插 USB）
+ - [已知限制](known_limits.md)：哪些标定项属于「待实机确认」
+ - 标定后体检：`python tools/selfcheck.py --offline`（技能/物理/地图三项会给出中文结论）
+ - 验收标准：`../acceptance/checklist.md` 的 FN-03/FN-04/FN-05 与 DOC-02
+diff --git a/docs/faq.md b/docs/faq.md
+index 8229b29..54e9cf3 100644
+--- a/docs/faq.md
++++ b/docs/faq.md
+@@ -36,7 +36,9 @@ F12 会先急停锁存再停止主循环；若日志有「收到 F12 瞬时急
+ 用任务管理器结束进程，并确认固件在 400ms 内已自动全释放（游戏里按键应已松开）。
+ 
+ **Q8：急停后怎么恢复？**
+-按 **F9**：解除锁存、清理瞬态、重新锚定定位后恢复挂机。若是物理急停，先松开按钮再按 F9。
++按 **F9**：解除锁存、清理瞬态、重新锚定定位后恢复挂机。1.3.0 固件已没有物理急停按钮，
++若日志里是旧固件上报的「物理急停：`E:physical_estop`」，没有按钮可按：直接按 F9 解除，
++再把 1.3.0 固件刷回去（见 [固件刷机](firmware_flashing.md)）。
+ 
+ **Q9：退出后游戏里还有按键卡住**
+ 正常退出会全释放。若仍卡键：① 再按一次 F12；② 拔掉 Leonardo（固件 400ms 无心跳会自动全释放）；
+diff --git a/docs/firmware_flashing.md b/docs/firmware_flashing.md
+index e129b7d..a557eb8 100644
+--- a/docs/firmware_flashing.md
++++ b/docs/firmware_flashing.md
+@@ -89,9 +89,9 @@
+ 
+ ### 4.3 急停自检（软件急停，1.3.0 起不再有物理急停）
+ 
+-1. 运行中按 **F12**：ZDH 日志出现「收到物理急停」/「急停锁存」，所有按键立即松开，程序进入暂停。
++1. 运行中按 **F12**：ZDH 日志出现「收到 F12 瞬时急停，立即全释放并停止主循环」/「急停锁存」，所有按键立即松开，程序暂停。
+ 2. 按 **F9**，程序恢复挂机。
+-3. 若换成旧固件再看到「物理急停：E:physical_estop」弹窗，按 **F9** 解除，并把 1.3.0 固件重新刷进去。
++3. 旧固件（1.2.x）若仍上报 `E:physical_estop`（板子无按钮，D2 悬空被误判），日志会出现「物理急停：E:physical_estop」并锁存；按 **F9** 解除，并把 1.3.0 固件重新刷进去。
+ 
+ ---
+ 
+diff --git a/docs/known_limits.md b/docs/known_limits.md
+index f9a0a3a..ca588ac 100644
+--- a/docs/known_limits.md
++++ b/docs/known_limits.md
+@@ -90,7 +90,8 @@
+ - 本工具仅用于**单机**环境，不读取游戏内存、不注入 DLL、不解析网络封包。
+ - 不提供、也不承诺任何规避检测或防封能力；请不要把它当作对抗检测的工具使用。
+ - 游戏条款与账号风险由使用者自行确认；因使用本工具导致的账号处罚，项目不承担责任。
+-- 固件与源码中的键鼠输出是**真实输入**，调试时务必先 `--dry-run`，并确保物理急停可用。
++- 固件与源码中的键鼠输出是**真实输入**，调试时务必先 `--dry-run`，并确认 F12 软急停可用
++  （1.3.0 固件已无物理急停；F12 也无效时拔掉 Leonardo，固件在主机静默 400ms 后会自动全释放）。
+ 
+ ---
+ 
+diff --git a/docs/packaging_plan.md b/docs/packaging_plan.md
+index 36d28d6..7d361c9 100644
+--- a/docs/packaging_plan.md
++++ b/docs/packaging_plan.md
+@@ -170,7 +170,7 @@ dist\ZDH.exe.sha256.txt   ← 内容形如：<64 位小写十六进制>  ZDH.exe
+ 3. `ZDH.exe --dry-run` 跑安全演练，确认 `logs/bot.log` 有中文日志；
+ 4. `ZDH.exe --config-ui` 完成窗口/串口/血蓝/地图/阈值配置并保存；
+ 5. 接 Leonardo：`ZDH.exe --serial-port COMx`，日志出现「固件握手成功：控制板 v1.1.0」；
+-6. F9 暂停/恢复、F10 优雅退出、F11 抓拍、F12 急停、物理急停逐项验证；
++6. F9 暂停/恢复、F10 优雅退出、F11 抓拍、F12 软急停逐项验证（1.3.0 固件已无物理急停，不再验证急停按钮）；
+ 7. 删除 `models/`、`maps/`、`config/` 分别验证中文降级提示且不崩溃；
+ 8. 8h 长跑与故障注入按 [acceptance/README](../acceptance/README.md) 执行；
+ 9. 把第 6 节要求的四项材料回填到 [release_checklist](../acceptance/release_checklist.md) 与
+diff --git a/docs/support.md b/docs/support.md
+index 950efe2..489232a 100644
+--- a/docs/support.md
++++ b/docs/support.md
+@@ -15,7 +15,8 @@
+ 
+ 2. 看 `logs/bot.log` 最后 200 行，找最上面的中文告警/ERROR。
+ 3. 对照 [known_limits](known_limits.md)：是不是已知限制（例如没有模型不会攻击）。
+-4. 确认能用 F12 或物理急停止住；停不住请立即停止使用并直接报「安全阻断」。
++4. 确认能用 F12 软急停停手（1.3.0 固件已无物理急停；F12 也无效时立即拔掉 Leonardo 的 USB，
++   固件 400ms 无心跳会自动全释放）；停不住请立即停止使用并直接报「安全阻断」。
+ 
+ ---
  
 diff --git a/run_bot.py b/run_bot.py
 index 7cf1d9d..c3b3677 100644
@@ -1280,6 +1381,3 @@ index 6878f7f..2ed1335 100644
  def test_player_anchor_prefers_player_detection_and_falls_back_to_camera_center():
      """裁决层要靠 player_box 把怪框换算成世界坐标：优先玩家框，缺失时用画面中心。"""
      player = DetectionBox("player", 50, 20, 70, 60, 0.9, "test")
--- 
-2.47.3
-
