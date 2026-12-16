@@ -19,11 +19,16 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+# 允许按文档直接 `python tools/calibrate_map.py` 运行（脚本目录不在 sys.path 根上）
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.contracts import FramePacket
 from perception.minimap import WhiteFrameDetector, suppress_highlight_dots
@@ -133,7 +138,12 @@ def build_map_data(
     climb_links: list[tuple[int, int, float]] | None = None,
     minimap_image: str | None = None,
 ) -> dict:
-    """由平台线段与爬绳连边生成完整地图 JSON 数据（含 1:1 像素标定）。"""
+    """由平台线段与爬绳连边生成完整地图 JSON 数据（含 1:1 像素标定）。
+
+    输出 schema_version=1：最低平台自动标记 spawn（连通性锚点），爬绳边带
+    edge_type/takeoff_x/land_x；斜坡、跳跃、传送等边请在生成的 JSON 上手补，
+    或用 maps/map_override.json 叠加（见 docs/map_schema.md）。
+    """
     if not map_id:
         raise ValueError("map_id 不得为空")
     if not platform_segments:
@@ -147,7 +157,18 @@ def build_map_data(
         lo, hi = float(x_min), float(x_max)
         if hi <= lo:
             raise ValueError(f"第 {index} 段平台左右端非法：[{lo}, {hi}]")
-        nodes.append({"node_id": f"p{index}", "x_min": lo, "x_max": hi, "y": float(y)})
+        nodes.append(
+            {
+                "node_id": f"p{index}",
+                "x_min": lo,
+                "x_max": hi,
+                "y": float(y),
+                "pass_through": True,
+            }
+        )
+    # 最低的平台作为出生/连通性锚点（y 越大越靠下）
+    ground_index = max(range(len(nodes)), key=lambda idx: (nodes[idx]["y"], -idx))
+    nodes[ground_index]["spawn"] = True
 
     edges: list[dict] = []
     for link_index, (from_index, to_index, rope_x) in enumerate(climb_links or ()):
@@ -161,17 +182,22 @@ def build_map_data(
                 "edge_id": f"climb_{from_index}_{to_index}_{link_index}",
                 "from_node": f"p{from_index}",
                 "to_node": f"p{to_index}",
-                "action": "climb",
+                "action": "climb_up",
+                "edge_type": "climb_up",
                 "trigger_x_min": rope - 8.0,
                 "trigger_x_max": rope + 8.0,
                 "target_x": rope,
                 "base_cost": 1.0,
+                "takeoff_x": rope,
+                "land_x": rope,
             }
         )
 
     data: dict = {
+        "schema_version": 1,
         "map_id": map_id,
         "auto_derive_drops": True,
+        "calibration_source": "实测",
         "nodes": nodes,
         "edges": edges,
         "calibration": {

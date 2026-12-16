@@ -1,7 +1,7 @@
 """Arbiter 主裁决器：只读 WorldSnapshot，只产 ActionIntent。
 
 裁决顺序严格按 P0 → P5：
-P0 急停（脱图/画面冻结/药尽）→ P1 喝药保命 → P2 卡死脱困 → P3 测谎让权 →
+P0 急停（脱图/画面冻结/药尽）→ P1 测谎让权 → P2 喝药保命 → P3 卡死脱困 →
 P4 战斗/选技/连招/位移/寻路/顺路清怪 → P5 低优先级休息/溜达。
 
 本层不发任何键鼠指令，也不修改 Perception/Capture 的结果，只做决策与状态记账。
@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 
 from arbiter.state import ArbiterState, FatigueMode
 from config.bot_config import BotConfig
+from config.physics_profile import PhysicsProfile, default_physics_profile
 from config.skill_profile import (
     AttackKind,
     AttackSkillSpec,
@@ -25,15 +26,17 @@ from config.skill_profile import (
     JobSkillProfile,
 )
 from core.contracts import ActionIntent, DetectionBox, WorldSnapshot
+from core.failcodes import FailCode
 from spatial.memory import MapExperienceMemory
+from spatial.positioning import select_aoe_station
 from spatial.topology import MapTopology, PathLatch, PlatformNode
 
 logger = logging.getLogger(__name__)
 
 P0_EMERGENCY = 0
-P1_SURVIVAL = 1
-P2_UNSTUCK = 2
-P3_YIELD = 3
+P1_YIELD = 1
+P2_SURVIVAL = 2
+P3_UNSTUCK = 3
 P4_COMBAT = 4
 P5_IDLE = 5
 
@@ -52,17 +55,36 @@ OTHER_PLAYER_LABELS = frozenset({"other_player", "player_other", "other"})
 
 @dataclass(frozen=True, slots=True)
 class ArbiterContext:
-    """裁决所需的只读上下文：地图、技能、配置，以及可选的记忆/锁存。"""
+    """裁决所需的只读上下文：地图、技能、配置、物理档案，以及可选的记忆/锁存。
+
+    pixel_scale 与 obs_lag 不再硬编码：优先取显式入参，其次取物理档案，
+    档案缺失时退到内置估计档案（其来源已标记为「内置估计」并由加载器告警）。
+    """
 
     topology: MapTopology
     skills: JobSkillProfile
     config: BotConfig
     memory: MapExperienceMemory | None = None
     latch: PathLatch | None = None
-    pixel_scale_x: float = 1.0
-    pixel_scale_y: float = 1.0
+    physics: PhysicsProfile | None = None
+    pixel_scale_x: float | None = None
+    pixel_scale_y: float | None = None
+    obs_lag_sec: float | None = None
     goal_x: float | None = None
     goal_y: float | None = None
+
+    def __post_init__(self) -> None:
+        baseline = self.physics if self.physics is not None else default_physics_profile()
+        scale_x = baseline.pixel_scale if self.pixel_scale_x is None else float(self.pixel_scale_x)
+        scale_y = baseline.pixel_scale if self.pixel_scale_y is None else float(self.pixel_scale_y)
+        lag = baseline.obs_lag if self.obs_lag_sec is None else float(self.obs_lag_sec)
+        if scale_x <= 0.0 or scale_y <= 0.0:
+            raise ValueError(f"像素比例必须为正：pixel_scale=({scale_x}, {scale_y})")
+        if lag < 0.0:
+            raise ValueError(f"观测延迟不得为负：obs_lag_sec={lag}")
+        object.__setattr__(self, "pixel_scale_x", scale_x)
+        object.__setattr__(self, "pixel_scale_y", scale_y)
+        object.__setattr__(self, "obs_lag_sec", lag)
 
 
 class Arbiter:
@@ -154,9 +176,9 @@ class Arbiter:
 
         intent = (
             self._decide_p0(snapshot, cfg)
+            or self._decide_p3(snapshot)
             or self._decide_p1(snapshot, cfg, timestamp)
             or self._decide_p2(cfg, node, timestamp, stuck)
-            or self._decide_p3(snapshot)
             or self._decide_p4(snapshot, ctx, node, monsters, others, timestamp)
             or self._decide_p5(snapshot, ctx, node, timestamp)
         )
@@ -190,6 +212,7 @@ class Arbiter:
                 True,
                 (),
                 "画面冻结（frame_stale），停手保护",
+                debug_meta={"fail_code": FailCode.FRAME_STALE.value},
             )
         if snapshot.is_blind and snapshot.blind_duration >= cfg.safety.blind_timeout_sec:
             return ActionIntent(
@@ -243,15 +266,15 @@ class Arbiter:
         key = safety.hp_key if hp_low else safety.mp_key
         self._state.note_potion(kind, snapshot.hp_ratio, snapshot.mp_ratio, now)
         return ActionIntent(
-            P1_SURVIVAL,
+            P2_SURVIVAL,
             "potion",
             None,
             None,
             kind,
             True,
-            True,
+            False,
             (key,),
-            f"{'血量' if hp_low else '蓝量'}过低：hp={snapshot.hp_ratio:.2f} mp={snapshot.mp_ratio:.2f}，先喝药保命",
+            f"{'血量' if hp_low else '蓝量'}过低：hp={snapshot.hp_ratio:.2f} mp={snapshot.mp_ratio:.2f}，先喝药保命（旁路动作，不抢占原子动作）",
         )
 
     def _decide_p2(
@@ -274,7 +297,7 @@ class Arbiter:
         target_x = None if node is None else (node.x_min + node.x_max) / 2.0
         target_y = None if node is None else node.y
         return ActionIntent(
-            P2_UNSTUCK,
+            P3_UNSTUCK,
             "unstuck",
             target_x,
             target_y,
@@ -283,13 +306,23 @@ class Arbiter:
             True,
             ("jump",),
             f"移动指令无效 {stuck:.1f}s，脱困并换点",
+            debug_meta={"fail_code": FailCode.STUCK.value},
         )
 
     def _decide_p3(self, snapshot: WorldSnapshot) -> ActionIntent | None:
         if not snapshot.lie_detect_triggered:
             return None
         return ActionIntent(
-            P3_YIELD, "yield", None, None, None, True, False, (), "测谎触发：停止输出让权"
+            P1_YIELD,
+            "yield",
+            None,
+            None,
+            None,
+            True,
+            False,
+            (),
+            "测谎触发：停止输出让权",
+            debug_meta={"fail_code": FailCode.LIE_DETECT.value},
         )
 
     # ---------------- P4 战斗与移动 ----------------
@@ -343,6 +376,7 @@ class Arbiter:
                         False,
                         (),
                         f"空挥 {whiff_sec:.1f}s 无进展，临时换点清怪",
+                        debug_meta={"fail_code": FailCode.WHIFF.value},
                     ),
                     side,
                 )
@@ -539,7 +573,30 @@ class Arbiter:
             snapshot.world_x, snapshot.world_y, goal[0], goal[1], blocked_edges=blocked
         )
         latch = ctx.latch if ctx.latch is not None else self._latch
-        path = latch.update(goal_node.node_id, planned, blocked, now=now)
+        path = latch.update(
+            goal_node.node_id,
+            planned,
+            blocked,
+            now=now,
+            goal_xy=(goal[0], goal[1]),
+        )
+        if path and node is not None and path[0].from_node != node.node_id:
+            # 落地偏离（下跳/跳跃落到别的平台）：只重算到原目标的局部路径，
+            # 目标与任务链保持不变，不重启整条导航链。
+            logger.info(
+                "落地偏离：路径首边 %s 起点为 %s，当前在 %s，局部重算到原目标 %s",
+                path[0].edge_id,
+                path[0].from_node,
+                node.node_id,
+                goal_node.node_id,
+            )
+            path = latch.rebase(
+                ctx.topology,
+                snapshot.world_x,
+                snapshot.world_y,
+                blocked,
+                now=now,
+            )
         if path is None:
             return self._attach_side(
                 ActionIntent(
@@ -643,7 +700,31 @@ class Arbiter:
         if ctx.goal_x is not None and ctx.goal_y is not None:
             return (ctx.goal_x, ctx.goal_y)
 
-        # 5) 无怪且久未溜达：本平台顺路溜达点清地板捡漏
+        # 5) AOE 站位：本平台看得见怪但任何技能都够不着 → 走到命中数最多的群攻站位
+        if (
+            monsters
+            and node is not None
+            and self._reachable_hits(ctx.skills, snapshot, monsters) == 0
+        ):
+            station = select_aoe_station(
+                ctx.skills,
+                node,
+                monsters,
+                snapshot.world_x,
+                edge_margin=cfg.safety.edge_margin,
+            )
+            if station is not None:
+                logger.info(
+                    "AOE 站位：目标 x=%.1f 命中 %d 只（技能 %s 朝向 %d，怪堆 %d 只）",
+                    station.goal_x,
+                    station.expected_hits,
+                    station.skill_id,
+                    station.facing,
+                    station.cluster_size,
+                )
+                return (station.goal_x, station.goal_y)
+
+        # 6) 无怪且久未溜达：本平台顺路溜达点清地板捡漏
         if node is not None and not monsters:
             if state.patrol_sweep_due(now, SWEEP_INTERVAL_SEC):
                 state.mark_sweep(now)
@@ -652,7 +733,7 @@ class Arbiter:
                 logger.info("无怪溜达清地板：目标 x=%.1f", sweep_x)
                 return (sweep_x, node.y)
 
-        # 6) 就地巡游 / 站位微调
+        # 7) 就地巡游 / 站位微调
         if node is not None:
             return ((node.x_min + node.x_max) / 2.0, node.y)
         return None
@@ -851,6 +932,21 @@ class Arbiter:
             self._state.mark_pet_fed(now)
             return ["pet_feed"]
         return []
+
+    def _reachable_hits(
+        self,
+        skills: JobSkillProfile,
+        snapshot: WorldSnapshot,
+        monsters: list[tuple[float, float]],
+    ) -> int:
+        """当前站位、两个朝向、所有攻击技能合计能打到多少只怪（用于判断是否需要挪位）。"""
+        total = 0
+        for facing in (1, -1):
+            for skill in skills.attacks:
+                total += skills.count_hits(
+                    skill, snapshot.world_x, snapshot.world_y, facing, monsters
+                )
+        return total
 
     def _choose_facing(
         self,

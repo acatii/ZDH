@@ -1,0 +1,57 @@
+{
+  "description": "map_override 示例（作用于 maps/default_map.json）：按 禁用 → 节点覆写 → 边微调 → 手动补边 四步确定性合并。复制为 maps/map_override.json 后 run_bot 会自动叠加。",
+  "disable_edges": [
+    "portal_p3_p2"
+  ],
+  "node_overrides": {
+    "p1": {
+      "x_min": 100.0,
+      "x_max": 470.0
+    },
+    "p2": {
+      "y": 395.0
+    }
+  },
+  "edge_overrides": {
+    "climb_p0_p1": {
+      "base_cost": 1.4
+    }
+  },
+  "extra_nodes": [
+    {
+      "node_id": "p_left_ledge",
+      "x_min": 0.0,
+      "x_max": 80.0,
+      "y": 300.0,
+      "pass_through": true,
+      "terminal": false
+    }
+  ],
+  "extra_edges": [
+    {
+      "edge_id": "jump_p0_ledge",
+      "from_node": "p0",
+      "to_node": "p_left_ledge",
+      "action": "jump_up",
+      "edge_type": "jump_up",
+      "trigger_x_min": 20.0,
+      "trigger_x_max": 40.0,
+      "target_x": 40.0,
+      "base_cost": 1.6,
+      "takeoff_x": 30.0,
+      "land_x": 40.0,
+      "exit_y": 560.0
+    },
+    {
+      "edge_id": "drop_ledge_p0",
+      "from_node": "p_left_ledge",
+      "to_node": "p0",
+      "action": "drop_down",
+      "edge_type": "drop_down",
+      "trigger_x_min": 20.0,
+      "trigger_x_max": 60.0,
+      "target_x": 40.0,
+      "base_cost": 1.2
+    }
+  ]
+}

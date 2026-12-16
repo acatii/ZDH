@@ -7,13 +7,22 @@ Arbiter 可以拿这里的几何结果做裁决，但本模块自身零副作用
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import json
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
+from typing import Any
 
 from spatial.topology import PlatformNode
 
 DEFAULT_EDGE_MARGIN = 15.0
+DEFAULT_SKILL_PATH = Path("config/skills/warrior.json")
+SKILL_SCHEMA_VERSION = 1
+SKILL_STATUS_UNVERIFIED = "待实机标定"
+SKILL_STATUS_MEASURED = "实测"
+VALID_SKILL_STATUSES = frozenset({SKILL_STATUS_UNVERIFIED, SKILL_STATUS_MEASURED})
 
 
 class AttackKind(Enum):
@@ -61,6 +70,8 @@ class AttackSkillSpec:
     cooldown_sec: float
     cast_lock_sec: float
     can_hold: bool = True
+    recovery_sec: float = 0.0
+    hitbox_inset: float = 0.0
 
     def __post_init__(self) -> None:
         for name in (
@@ -70,6 +81,8 @@ class AttackSkillSpec:
             "range_down",
             "cooldown_sec",
             "cast_lock_sec",
+            "recovery_sec",
+            "hitbox_inset",
         ):
             if getattr(self, name) < 0:
                 raise ValueError(f"技能 {self.skill_id} 的 {name} 不得为负")
@@ -318,3 +331,158 @@ class JobSkillProfile:
             if dash.min_trigger_dist <= forward <= dash.max_trigger_dist:
                 return True
         return False
+
+
+# ---------------- 技能档案文件加载 ----------------
+
+_ATTACK_KIND_BY_VALUE = {kind.value: kind for kind in AttackKind}
+_ALLOWED_TOP_LEVEL = {
+    "schema_version",
+    "job_id",
+    "job_name",
+    "description",
+    "calibration_status",
+    "skills",
+}
+_ALLOWED_SKILL_FIELDS = {
+    "skill_id",
+    "key",
+    "kind",
+    "reach_front",
+    "reach_back",
+    "reach_up",
+    "reach_down",
+    "damage_weight",
+    "cooldown_sec",
+    "cast_lock_sec",
+    "recovery_sec",
+    "hitbox_inset",
+    "can_hold",
+    "calibration_status",
+    "note",
+}
+_REQUIRED_SKILL_FIELDS = (
+    "skill_id",
+    "key",
+    "kind",
+    "reach_front",
+    "reach_back",
+    "reach_up",
+    "reach_down",
+    "damage_weight",
+    "cooldown_sec",
+    "cast_lock_sec",
+    "recovery_sec",
+    "hitbox_inset",
+)
+
+
+def _skill_number(value: Any, name: str, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} 的 {name} 必须是数字：{value!r}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{label} 的 {name} 必须是有限数字：{value!r}")
+    return number
+
+
+def _skill_status(value: Any, name: str, label: str) -> str:
+    status = str(value)
+    if status not in VALID_SKILL_STATUSES:
+        raise ValueError(
+            f"{label} 的 {name} 标定状态非法：{status!r}"
+            f"（只能是 {SKILL_STATUS_UNVERIFIED}/{SKILL_STATUS_MEASURED}，"
+            "没有实测数据必须写「待实机标定」）"
+        )
+    return status
+
+
+def job_profile_from_mapping(
+    data: Any, *, label: str = "技能档案"
+) -> tuple[JobSkillProfile, dict[str, str]]:
+    """从 JSON 对象构造技能档案，返回（职业档案, 每个技能的标定状态）。"""
+    if not isinstance(data, Mapping):
+        raise ValueError(f"{label} 顶层必须是对象：{type(data).__name__}")
+    unknown = sorted(set(str(key) for key in data) - _ALLOWED_TOP_LEVEL)
+    if unknown:
+        raise ValueError(f"{label} 含未知顶层字段：{unknown}")
+    if "schema_version" not in data:
+        raise ValueError(f"{label} 缺少 schema_version（当前要求 {SKILL_SCHEMA_VERSION}）")
+    version = data.get("schema_version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ValueError(f"{label} 的 schema_version 必须是整数：{version!r}")
+    if version != SKILL_SCHEMA_VERSION:
+        raise ValueError(
+            f"{label} 的 schema_version 不兼容：期望 {SKILL_SCHEMA_VERSION}，实际 {version}"
+        )
+    job_id = str(data.get("job_id") or "").strip()
+    if not job_id:
+        raise ValueError(f"{label} 缺少 job_id")
+    default_status = _skill_status(
+        data.get("calibration_status", SKILL_STATUS_UNVERIFIED), "calibration_status", label
+    )
+
+    raw_skills = data.get("skills")
+    if not isinstance(raw_skills, (list, tuple)) or not raw_skills:
+        raise ValueError(f"{label} 的 skills 必须是非空数组")
+
+    attacks: list[AttackSkillSpec] = []
+    statuses: dict[str, str] = {}
+    for index, raw in enumerate(raw_skills):
+        item_label = f"{label} 第 {index + 1} 个技能"
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"{item_label} 必须是对象：{raw!r}")
+        unknown_fields = sorted(set(str(key) for key in raw) - _ALLOWED_SKILL_FIELDS)
+        if unknown_fields:
+            raise ValueError(f"{item_label} 含未知字段：{unknown_fields}")
+        missing = [name for name in _REQUIRED_SKILL_FIELDS if name not in raw]
+        if missing:
+            raise ValueError(f"{item_label} 缺少必填字段：{missing}")
+        skill_id = str(raw.get("skill_id") or "").strip()
+        if not skill_id:
+            raise ValueError(f"{item_label} 的 skill_id 不得为空")
+        kind_text = str(raw.get("kind") or "").strip()
+        kind = _ATTACK_KIND_BY_VALUE.get(kind_text)
+        if kind is None:
+            raise ValueError(
+                f"{item_label} 的攻击形态非法：{kind_text!r}"
+                f"（支持：{', '.join(sorted(_ATTACK_KIND_BY_VALUE))}）"
+            )
+        status = _skill_status(
+            raw.get("calibration_status", default_status), "calibration_status", item_label
+        )
+        attacks.append(
+            AttackSkillSpec(
+                skill_id=skill_id,
+                key=str(raw.get("key") or ""),
+                kind=kind,
+                range_front=_skill_number(raw["reach_front"], "reach_front", item_label),
+                range_back=_skill_number(raw["reach_back"], "reach_back", item_label),
+                range_up=_skill_number(raw["reach_up"], "reach_up", item_label),
+                range_down=_skill_number(raw["reach_down"], "reach_down", item_label),
+                damage_weight=_skill_number(raw["damage_weight"], "damage_weight", item_label),
+                cooldown_sec=_skill_number(raw["cooldown_sec"], "cooldown_sec", item_label),
+                cast_lock_sec=_skill_number(raw["cast_lock_sec"], "cast_lock_sec", item_label),
+                can_hold=bool(raw.get("can_hold", True)),
+                recovery_sec=_skill_number(raw["recovery_sec"], "recovery_sec", item_label),
+                hitbox_inset=_skill_number(raw["hitbox_inset"], "hitbox_inset", item_label),
+            )
+        )
+        statuses[skill_id] = status
+
+    return JobSkillProfile(attacks=tuple(attacks)), statuses
+
+
+def load_job_profile(path: str | Path = DEFAULT_SKILL_PATH) -> tuple[JobSkillProfile, dict[str, str]]:
+    """读取技能档案文件；缺失或结构非法一律抛中文错误，绝不猜技能参数。"""
+    resolved = Path(path)
+    if not resolved.is_file():
+        raise ValueError(
+            f"技能档案不存在：{resolved}；请放入职业档案（参考 {DEFAULT_SKILL_PATH}）"
+            "或改用内置最小技能配置"
+        )
+    try:
+        data = json.loads(resolved.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"技能档案 JSON 解析失败：{resolved}（{exc}）") from exc
+    return job_profile_from_mapping(data, label=str(resolved))

@@ -67,6 +67,7 @@ class LeonardoSerialBackend(InputBackend):
         self._on_physical_estop = on_physical_estop
         self._reconnect_attempts = 0
         self._last_reconnect_at = float("-inf")
+        self._reconnect_in_cooldown = False
         self._closed = False
         self._reader_stop = threading.Event()
         self._reader_thread: threading.Thread | None = None
@@ -105,13 +106,21 @@ class LeonardoSerialBackend(InputBackend):
         """连续重连次数是否已达上限。"""
         return self._reconnect_attempts >= self._max_attempts
 
+    @property
+    def reconnect_in_cooldown(self) -> bool:
+        """上一次未重连是否因为端口冷却（节流间隔未到）。"""
+        return self._reconnect_in_cooldown
+
     def try_reconnect(self, now: float | None = None) -> bool:
         """按间隔节流地尝试重连；成功后先发一次全释放并恢复读线程。"""
         if self._reconnect_fn is None or self._closed or self.reconnect_exhausted:
+            self._reconnect_in_cooldown = False
             return False
         timestamp = time.monotonic() if now is None else float(now)
         if timestamp - self._last_reconnect_at < self._reconnect_interval:
+            self._reconnect_in_cooldown = True
             return False
+        self._reconnect_in_cooldown = False
         self._last_reconnect_at = timestamp
         self._reconnect_attempts += 1
 
