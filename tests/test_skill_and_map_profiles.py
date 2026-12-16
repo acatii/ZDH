@@ -109,7 +109,7 @@ def test_default_map_is_structurally_complete():
     ys = [node.y for node in topology.nodes]
     assert max(ys) - min(ys) >= 200.0, "必须同时包含上层与下层平台"
     actions = {edge.action for edge in topology.edges}
-    assert "climb" in actions, "至少一条爬绳边"
+    assert "climb_up" in actions, "至少一条爬绳边，且动作名必须是执行器认得的 climb_up"
     assert "portal" in actions, "至少一条传送门边"
     assert "drop_down" in actions, "自动下跳边可推导"
 
@@ -128,3 +128,28 @@ def test_default_map_rejects_unknown_edge_reference():
 
     with pytest.raises(ValueError, match="未知平台"):
         MapTopology.from_dict(data)
+
+
+def test_legacy_climb_action_is_normalized_for_executor():
+    data = {
+        "map_id": "legacy",
+        "nodes": [
+            {"node_id": "lower", "x_min": 0.0, "x_max": 100.0, "y": 100.0},
+            {"node_id": "upper", "x_min": 0.0, "x_max": 100.0, "y": 0.0},
+        ],
+        "edges": [
+            {
+                "edge_id": "e_rope",
+                "from_node": "lower",
+                "to_node": "upper",
+                "action": "climb",
+                "trigger_x_min": 40.0,
+                "trigger_x_max": 60.0,
+                "target_x": 50.0,
+            }
+        ],
+    }
+
+    topology = MapTopology.from_dict(data)
+
+    assert topology.edges[0].action == "climb_up", "历史 climb 必须归一化为执行器的 climb_up"

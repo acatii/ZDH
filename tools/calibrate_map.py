@@ -166,7 +166,7 @@ def build_map_data(
                 "edge_id": f"climb_{from_index}_{to_index}_{link_index}",
                 "from_node": f"p{from_index}",
                 "to_node": f"p{to_index}",
-                "action": "climb",
+                "action": "climb_up",
                 "trigger_x_min": rope - 8.0,
                 "trigger_x_max": rope + 8.0,
                 "target_x": rope,

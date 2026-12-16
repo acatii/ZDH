@@ -57,7 +57,7 @@ def test_build_map_data_emits_nodes_edges_and_calibration():
     assert data["minimap_image"] == "demo_minimap.png"
 
     edge = data["edges"][0]
-    assert edge["action"] == "climb"
+    assert edge["action"] == "climb_up", "爬绳动作必须用执行器认得的 climb_up"
     assert edge["from_node"] == "p0"
     assert edge["to_node"] == "p1"
     assert edge["trigger_x_min"] == 142.0
@@ -76,7 +76,7 @@ def test_example_map_loads_and_all_nodes_reachable():
 
     assert topology.map_id == "example_map"
     assert [node.node_id for node in topology.nodes] == ["p0", "p1", "p2", "p3"]
-    assert sum(1 for edge in topology.edges if edge.action == "climb") == 2
+    assert sum(1 for edge in topology.edges if edge.action == "climb_up") == 2
     assert any(edge.action == "drop_down" for edge in topology.edges)
     assert data["calibration"]["content_width"] == 1000
     for node in topology.nodes:

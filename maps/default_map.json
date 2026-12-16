@@ -9,17 +9,41 @@
   ],
   "auto_derive_drops": true,
   "nodes": [
-    { "node_id": "p0", "x_min": 0.0, "x_max": 1000.0, "y": 560.0, "pass_through": true },
-    { "node_id": "p1", "x_min": 120.0, "x_max": 460.0, "y": 400.0, "pass_through": true },
-    { "node_id": "p2", "x_min": 540.0, "x_max": 900.0, "y": 400.0, "pass_through": true },
-    { "node_id": "p3", "x_min": 200.0, "x_max": 780.0, "y": 240.0, "pass_through": true }
+    {
+      "node_id": "p0",
+      "x_min": 0.0,
+      "x_max": 1000.0,
+      "y": 560.0,
+      "pass_through": true
+    },
+    {
+      "node_id": "p1",
+      "x_min": 120.0,
+      "x_max": 460.0,
+      "y": 400.0,
+      "pass_through": true
+    },
+    {
+      "node_id": "p2",
+      "x_min": 540.0,
+      "x_max": 900.0,
+      "y": 400.0,
+      "pass_through": true
+    },
+    {
+      "node_id": "p3",
+      "x_min": 200.0,
+      "x_max": 780.0,
+      "y": 240.0,
+      "pass_through": true
+    }
   ],
   "edges": [
     {
       "edge_id": "climb_p0_p1",
       "from_node": "p0",
       "to_node": "p1",
-      "action": "climb",
+      "action": "climb_up",
       "trigger_x_min": 252.0,
       "trigger_x_max": 268.0,
       "target_x": 260.0,
@@ -29,7 +53,7 @@
       "edge_id": "climb_p0_p2",
       "from_node": "p0",
       "to_node": "p2",
-      "action": "climb",
+      "action": "climb_up",
       "trigger_x_min": 692.0,
       "trigger_x_max": 708.0,
       "target_x": 700.0,
@@ -39,7 +63,7 @@
       "edge_id": "climb_p1_p3",
       "from_node": "p1",
       "to_node": "p3",
-      "action": "climb",
+      "action": "climb_up",
       "trigger_x_min": 312.0,
       "trigger_x_max": 328.0,
       "target_x": 320.0,
