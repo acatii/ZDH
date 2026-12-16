@@ -6,6 +6,14 @@
     P:<key>:<ms>       定长脉冲（10~1500ms，超界自动夹取）
     R                  全释放
     H                  心跳保活
+    V                  版本查询（固件回 V:<major>.<minor>.<patch>）
+
+固件握手：连接与重连后自动发送 V 查询并按间隔重发（Leonardo 开串口会复位，
+首批查询可能落在 bootloader 窗口被丢弃）。回话解析为 pending/ok/outdated/
+unversioned/invalid；不满足最低版本时按 firmware_policy 处理：
+    warn  中文告警并降级为兼容模式（旧固件仍支持 D/U/P/R/H，功能不受影响）
+    block 中文报错并硬锁输入（全释放后拒绝普通输出，升级固件重启程序才能恢复）
+握手全程不阻塞：查询由后台读线程按时间戳推进，主循环零等待。
 
 任何写入失败都会置 is_down=True 并抛 SerialLinkDown，绝不静默吞错。
 """
@@ -33,7 +41,54 @@ PULSE_MAX_MS = 1500
 READER_POLL_INTERVAL_SEC = 0.02
 READER_JOIN_TIMEOUT_SEC = 0.3
 
+# ---------------- 固件版本握手 ----------------
+
+FIRMWARE_QUERY = "V"
+FIRMWARE_MIN_VERSION: tuple[int, int, int] = (1, 1, 0)
+FIRMWARE_PROBE_INTERVAL_SEC = 1.0
+FIRMWARE_PROBE_MAX_ATTEMPTS = 8
+FIRMWARE_PROBE_TIMEOUT_SEC = 8.0
+
+FIRMWARE_STATUS_PENDING = "pending"
+FIRMWARE_STATUS_OK = "ok"
+FIRMWARE_STATUS_OUTDATED = "outdated"
+FIRMWARE_STATUS_UNVERSIONED = "unversioned"
+FIRMWARE_STATUS_INVALID = "invalid"
+
+FIRMWARE_POLICY_WARN = "warn"
+FIRMWARE_POLICY_BLOCK = "block"
+FIRMWARE_POLICIES = (FIRMWARE_POLICY_WARN, FIRMWARE_POLICY_BLOCK)
+
 _FORBIDDEN_KEY_CHARS = {":", "\n", "\r", " ", "\t"}
+
+
+def parse_firmware_version(line: str) -> tuple[int, int, int] | None:
+    """把固件回话解析成版本元组；格式非法返回 None（绝不猜版本）。
+
+    接受 "V:1.1.0"（也容忍 "v1.1"、"1"、前后空白）；最多 3 段十进制数字。
+    """
+    text = str(line).strip()
+    if not text:
+        return None
+    if text[:2] in ("V:", "v:"):
+        text = text[2:]
+    elif text[:1] in ("V", "v"):
+        text = text[1:]
+    text = text.strip()
+    if not text:
+        return None
+    parts = text.split(".")
+    if len(parts) > 3 or any(not part.isdigit() for part in parts):
+        return None
+    numbers = [int(part) for part in parts]
+    numbers += [0] * (3 - len(numbers))
+    return numbers[0], numbers[1], numbers[2]
+
+
+def format_firmware_version(version: tuple[int, int, int]) -> str:
+    """版本元组转 "major.minor.patch" 文本。"""
+    return ".".join(str(int(part)) for part in version)
+
 
 
 class SerialLinkDown(RuntimeError):
@@ -53,12 +108,25 @@ class LeonardoSerialBackend(InputBackend):
         reconnect_interval_sec: float = 0.5,
         reconnect_fn: Callable[[], Any] | None = None,
         on_physical_estop: Callable[[str], None] | None = None,
+        firmware_policy: str = FIRMWARE_POLICY_WARN,
+        min_firmware_version: tuple[int, int, int] = FIRMWARE_MIN_VERSION,
+        firmware_probe_interval_sec: float = FIRMWARE_PROBE_INTERVAL_SEC,
+        firmware_probe_max_attempts: int = FIRMWARE_PROBE_MAX_ATTEMPTS,
+        firmware_probe_timeout_sec: float = FIRMWARE_PROBE_TIMEOUT_SEC,
     ) -> None:
         super().__init__()
         if max_reconnect_attempts < 0:
             raise ValueError(f"最大重连次数不得为负：{max_reconnect_attempts}")
         if reconnect_interval_sec < 0:
             raise ValueError(f"重连间隔不得为负：{reconnect_interval_sec}")
+        if firmware_policy not in FIRMWARE_POLICIES:
+            raise ValueError(
+                f"未知固件策略：{firmware_policy!r}，可选 {FIRMWARE_POLICIES}"
+            )
+        if firmware_probe_interval_sec < 0 or firmware_probe_timeout_sec < 0:
+            raise ValueError("固件查询间隔与超时不得为负")
+        if firmware_probe_max_attempts < 1:
+            raise ValueError(f"固件查询次数必须 >= 1：{firmware_probe_max_attempts}")
 
         self._port = port
         self._is_down = False
@@ -67,9 +135,23 @@ class LeonardoSerialBackend(InputBackend):
         self._on_physical_estop = on_physical_estop
         self._reconnect_attempts = 0
         self._last_reconnect_at = float("-inf")
+        self._reconnect_in_cooldown = False
         self._closed = False
         self._reader_stop = threading.Event()
         self._reader_thread: threading.Thread | None = None
+
+        self._firmware_policy = firmware_policy
+        self._min_firmware_version = tuple(int(part) for part in min_firmware_version)
+        self._firmware_probe_interval = float(firmware_probe_interval_sec)
+        self._firmware_probe_max_attempts = int(firmware_probe_max_attempts)
+        self._firmware_probe_timeout = float(firmware_probe_timeout_sec)
+        self._firmware_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._firmware_status = FIRMWARE_STATUS_PENDING
+        self._firmware_version: str | None = None
+        self._firmware_probe_started_at: float | None = None
+        self._firmware_probe_attempts = 0
+        self._firmware_next_probe_at = 0.0
 
         if reconnect_fn is not None:
             self._reconnect_fn: Callable[[], Any] | None = reconnect_fn
@@ -88,6 +170,7 @@ class LeonardoSerialBackend(InputBackend):
                 raise RuntimeError("未安装 pyserial，无法打开真实串口；可注入 serial_port 后使用")
             serial_port = serial.Serial(port=port, baudrate=baudrate, timeout=timeout)
         self._serial = serial_port
+        self._begin_firmware_handshake()
         self._start_reader()
 
     @property
@@ -105,13 +188,179 @@ class LeonardoSerialBackend(InputBackend):
         """连续重连次数是否已达上限。"""
         return self._reconnect_attempts >= self._max_attempts
 
+    @property
+    def reconnect_in_cooldown(self) -> bool:
+        """上一次未重连是否因为端口冷却（节流间隔未到）。"""
+        return self._reconnect_in_cooldown
+
+    # ---------------- 固件版本握手 ----------------
+
+    @property
+    def firmware_policy(self) -> str:
+        """固件不匹配时的处理策略：warn（降级告警）或 block（阻断输出）。"""
+        return self._firmware_policy
+
+    @property
+    def min_firmware_version(self) -> tuple[int, int, int]:
+        """最低可接受固件版本。"""
+        return self._min_firmware_version
+
+    @property
+    def firmware_version(self) -> str | None:
+        """控制板上报的固件版本文本；尚未握手完成时为 None。"""
+        with self._firmware_lock:
+            return self._firmware_version
+
+    @property
+    def firmware_status(self) -> str:
+        """握手状态：pending / ok / outdated / unversioned / invalid（惰性判超时）。"""
+        self._resolve_firmware_timeout()
+        with self._firmware_lock:
+            return self._firmware_status
+
+    @property
+    def firmware_compatible(self) -> bool:
+        """固件版本是否已达最低要求（未完成握手时视为 False）。"""
+        return self.firmware_status == FIRMWARE_STATUS_OK
+
+    def _begin_firmware_handshake(self) -> None:
+        """重置握手状态并立刻发出第一帧 V 查询（不等待回话）。"""
+        now = time.monotonic()
+        with self._firmware_lock:
+            self._firmware_status = FIRMWARE_STATUS_PENDING
+            self._firmware_version = None
+            self._firmware_probe_started_at = now
+            self._firmware_probe_attempts = 1
+            self._firmware_next_probe_at = now + self._firmware_probe_interval
+        self._write_firmware_query()
+
+    def _write_firmware_query(self) -> None:
+        try:
+            self._write_line(FIRMWARE_QUERY)
+        except SerialLinkDown:
+            logger.warning("固件版本查询写入失败，串口链路不可用：%s", self._port)
+        except ValueError:  # pragma: no cover - V 是固定合法指令，仅防御性兜底
+            logger.warning("固件版本查询指令非法，已跳过：%s", self._port)
+
+    def _service_firmware_probe(self, now: float | None = None) -> None:
+        """后台读线程按时间戳推进握手：按间隔重发查询，超时判定为未知版本。"""
+        timestamp = time.monotonic() if now is None else float(now)
+        should_query = False
+        with self._firmware_lock:
+            if self._firmware_status != FIRMWARE_STATUS_PENDING:
+                return
+            started = self._firmware_probe_started_at
+            timed_out = (
+                started is not None
+                and timestamp - started >= self._firmware_probe_timeout
+            )
+            if (
+                not timed_out
+                and self._firmware_probe_attempts < self._firmware_probe_max_attempts
+                and timestamp >= self._firmware_next_probe_at
+            ):
+                self._firmware_probe_attempts += 1
+                self._firmware_next_probe_at = timestamp + self._firmware_probe_interval
+                should_query = True
+        if timed_out:
+            self._resolve_firmware_timeout(timestamp)
+        elif should_query:
+            self._write_firmware_query()
+
+    def _resolve_firmware_timeout(self, now: float | None = None) -> None:
+        """握手超时（含旧固件无 V 支持）：标记 unversioned 并按策略处理。"""
+        timestamp = time.monotonic() if now is None else float(now)
+        with self._firmware_lock:
+            if self._firmware_status != FIRMWARE_STATUS_PENDING:
+                return
+            started = self._firmware_probe_started_at
+            if started is None or timestamp - started < self._firmware_probe_timeout:
+                return
+            self._firmware_status = FIRMWARE_STATUS_UNVERSIONED
+            attempts = self._firmware_probe_attempts
+        self._handle_firmware_verdict(
+            FIRMWARE_STATUS_UNVERSIONED,
+            f"已发送 {attempts} 次 V 查询仍未收到版本回话（可能是旧固件或回话被丢弃）",
+        )
+
+    def _note_firmware_reply(self, line: str) -> None:
+        """解析 V: 回话并落定握手结论。"""
+        with self._firmware_lock:
+            if self._firmware_status != FIRMWARE_STATUS_PENDING:
+                return
+        parsed = parse_firmware_version(line)
+        if parsed is None:
+            with self._firmware_lock:
+                self._firmware_status = FIRMWARE_STATUS_INVALID
+            self._handle_firmware_verdict(
+                FIRMWARE_STATUS_INVALID, f"控制板版本回话无法解析：{line!r}"
+            )
+            return
+        version_text = format_firmware_version(parsed)
+        with self._firmware_lock:
+            self._firmware_version = version_text
+        if parsed < self._min_firmware_version:
+            with self._firmware_lock:
+                self._firmware_status = FIRMWARE_STATUS_OUTDATED
+            self._handle_firmware_verdict(
+                FIRMWARE_STATUS_OUTDATED,
+                f"控制板固件 v{version_text} 低于最低要求 "
+                f"v{format_firmware_version(self._min_firmware_version)}",
+            )
+            return
+        with self._firmware_lock:
+            self._firmware_status = FIRMWARE_STATUS_OK
+        logger.info(
+            "固件握手成功：控制板 v%s（最低要求 v%s）",
+            version_text,
+            format_firmware_version(self._min_firmware_version),
+        )
+
+    def _note_legacy_unknown(self, line: str) -> None:
+        """旧固件收到未知指令会回 E:unknown；握手期内即视为「无版本固件」。"""
+        if line != "E:unknown":
+            return
+        with self._firmware_lock:
+            if self._firmware_status != FIRMWARE_STATUS_PENDING:
+                return
+            self._firmware_status = FIRMWARE_STATUS_UNVERSIONED
+        self._handle_firmware_verdict(
+            FIRMWARE_STATUS_UNVERSIONED,
+            "控制板不认识 V 查询（旧固件，未提供版本号）",
+        )
+
+    def _handle_firmware_verdict(self, status: str, detail: str) -> None:
+        """按策略对不匹配固件告警或阻断；调用方不得持有任何锁。"""
+        if status == FIRMWARE_STATUS_OK:
+            return
+        logger.warning(
+            "⚠️ 固件版本校验未通过（%s）：%s；当前策略=%s",
+            status,
+            detail,
+            self._firmware_policy,
+        )
+        if self._firmware_policy == FIRMWARE_POLICY_BLOCK:
+            logger.error(
+                "固件策略为 block：已全释放并硬锁输入，必须升级固件后重启程序"
+                "（刷机步骤见 docs/firmware_flashing.md）"
+            )
+            self.lock(f"固件版本不兼容：{detail}")
+            return
+        logger.warning(
+            "固件策略为 warn：已降级为兼容模式（D/U/P/R/H 基础协议仍可用），"
+            "请按 docs/firmware_flashing.md 升级固件后重启程序"
+        )
+
     def try_reconnect(self, now: float | None = None) -> bool:
         """按间隔节流地尝试重连；成功后先发一次全释放并恢复读线程。"""
         if self._reconnect_fn is None or self._closed or self.reconnect_exhausted:
+            self._reconnect_in_cooldown = False
             return False
         timestamp = time.monotonic() if now is None else float(now)
         if timestamp - self._last_reconnect_at < self._reconnect_interval:
+            self._reconnect_in_cooldown = True
             return False
+        self._reconnect_in_cooldown = False
         self._last_reconnect_at = timestamp
         self._reconnect_attempts += 1
 
@@ -141,6 +390,8 @@ class LeonardoSerialBackend(InputBackend):
             except SerialLinkDown:
                 logger.error("重连后全释放发送失败，链路仍不可用：%s", self._port)
                 return False
+            # 新句柄固件版本未知：重新握手（只发一帧 V，剩下的由读线程按间隔推进）
+            self._begin_firmware_handshake()
             self._start_reader()
         logger.info("串口重连成功：%s，已发送全释放", self._port)
         return True
@@ -182,6 +433,8 @@ class LeonardoSerialBackend(InputBackend):
 
     def _read_loop(self) -> None:
         while not self._reader_stop.is_set():
+            # 握手重发与超时判定都在读线程内按时间戳推进，主循环零等待
+            self._service_firmware_probe()
             handle = self._serial
             if not callable(getattr(handle, "readline", None)):
                 time.sleep(READER_POLL_INTERVAL_SEC)
@@ -203,8 +456,12 @@ class LeonardoSerialBackend(InputBackend):
             line = self._decode_line(raw)
             if not line:
                 continue
+            if line.startswith("V:"):
+                self._note_firmware_reply(line)
+                continue
             if line.startswith("E:"):
                 logger.warning("控制板回报异常：%s", line)
+                self._note_legacy_unknown(line)
             else:
                 logger.info("控制板回话：%s", line)
             if line == "E:physical_estop":
@@ -231,8 +488,10 @@ class LeonardoSerialBackend(InputBackend):
         if self._is_down:
             raise SerialLinkDown(f"串口链路已断开：{self._port}")
         try:
-            self._serial.write((line + "\n").encode("ascii"))
-            self._serial.flush()
+            # 主线程与读线程（固件查询重发）都可能写串口，用独立写锁保证整行不被撕裂
+            with self._write_lock:
+                self._serial.write((line + "\n").encode("ascii"))
+                self._serial.flush()
         except Exception as exc:
             self._is_down = True
             self._held_keys.clear()

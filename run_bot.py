@@ -4,6 +4,12 @@
     python run_bot.py --window-title "MapleStory" --serial-port COM3 --mode standard
     python run_bot.py --dry-run            # 安全演练：不发送任何真实键鼠
 
+血蓝配置（血量未知会触发 P0 停手，必须先配置）：
+    默认自动加载 config/default_bot.json（1920x1080 预设）；
+    也可用 --hp-roi x,y,w,h --hp-hsv h,s,v,h,s,v 与 --mp-roi/--mp-hsv 覆盖，
+    或 --config 指定自己的统一配置文件（含 vitals 与 detect_interval）。
+    若血条读不到，日志会给出可照抄的校准命令，而不是静默急停。
+
 识别器加载优先级：
     1. --model 指定的 YOLO 模型，或自动探测 models/best.pt；
     2. 否则自动探测 models/templates/（或用 --template-dir 指定）内的怪物截图，
@@ -11,10 +17,21 @@
     3. 两者都没有时不会主动攻击，日志会给出醒目警告。
     把模型放到 models/best.pt，或把怪物截图（png/jpg/bmp）放到 models/templates/ 即可。
 
+档案默认路径（缺失时给中文提示并安全降级，不会静默用猜测值）：
+    config/physics_profile.json  物理参数（tools/calibrate_physics.py --write 生成）
+    config/skills/warrior.json   技能射程/锁定/恢复（未实测项标「待实机标定」）
+    maps/default_map.json        平台/绳子/传送门骨架（未实机标定坐标已显式标注）
+    标定步骤见 docs/calibration_guide.md。
+
+固件版本：
+    连接 Leonardo 后自动发送 V 查询并校验最低版本；
+    --firmware-policy warn（默认，告警并降级兼容）或 block（全释放+硬锁输入），
+    刷机与真机验证方法见 docs/firmware_flashing.md。
+
 热键：
-    F9  暂停 / 恢复挂机
+    F9  暂停 / 恢复挂机（物理急停锁存时按 F9 解除并恢复）
     F10 优雅退出（收尾释放所有按键）
-    F12 瞬时急停：不等待当前帧，立即全释放并停止主循环
+    F12 瞬时急停：调用 BotRunner.request_estop()，立即全释放并停止主循环
     F11 手动抓拍黑匣子
 
 ⚠️ 权限提醒：若游戏是以「管理员身份」启动的，本程序也必须用管理员身份打开终端运行，
@@ -31,6 +48,7 @@ import logging
 import random
 import signal
 import sys
+import threading
 from collections.abc import Callable
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
@@ -41,11 +59,35 @@ from arbiter.arbiter import Arbiter, ArbiterContext
 from capture.source import FrameSource
 from capture.window_source import WindowFrameSource
 from config.bot_config import BotConfig
-from config.skill_profile import AttackKind, AttackSkillSpec, JobSkillProfile
+from config.physics_profile import (
+    DEFAULT_PHYSICS_PATH,
+    PhysicsProfile,
+    load_physics_profile,
+)
+from config.skill_profile import (
+    DEFAULT_SKILL_PATH,
+    SKILL_STATUS_MEASURED,
+    AttackKind,
+    AttackSkillSpec,
+    JobSkillProfile,
+    load_job_profile,
+)
+from config.vitals import (
+    DEFAULT_VITALS,
+    VitalsProfile,
+    parse_hsv_range,
+    parse_roi,
+)
 from core.contracts import DetectionBox, FramePacket
 from executor.executor import Executor
 from hardware.backend import InputBackend, MockInputBackend
-from hardware.leonardo_serial import LeonardoSerialBackend
+from hardware.leonardo_serial import (
+    FIRMWARE_MIN_VERSION,
+    FIRMWARE_POLICIES,
+    FIRMWARE_POLICY_WARN,
+    LeonardoSerialBackend,
+    format_firmware_version,
+)
 from perception.kinematics_fusion import KinematicsFusionLocator
 from perception.minimap import (
     MinimapScrollTracker,
@@ -53,6 +95,7 @@ from perception.minimap import (
     YellowDotTracker,
 )
 from perception.target_detector import (
+    DetectorConfig,
     HybridTargetDetector,
     LieBannerProbe,
     TemplateTargetDetector,
@@ -60,10 +103,11 @@ from perception.target_detector import (
 from runtime.alerts import DesktopAlertNotifier
 from runtime.blackbox import BlackboxRecorder
 from runtime.hotkeys import HotkeyToggle, check_hotkey_accessibility
+from runtime.paths import ensure_workdir, resolve_resource
 from runtime.runner import BotRunner, DefaultPerceptionAdapter, PerceptionAdapter
 from runtime.watchdog import SafetyWatchdog
 from spatial.calibration import CalibrationProfile, MinimapCalibrator
-from spatial.topology import MapTopology
+from spatial.topology import ConnectivityReport, MapTopology, apply_override
 
 logger = logging.getLogger("run_bot")
 
@@ -76,6 +120,9 @@ DEFAULT_MAP_ID = "default"
 DEFAULT_STEP_INTERVAL_SEC = 0.03
 DEFAULT_MODEL_PATH = Path("models/best.pt")
 DEFAULT_TEMPLATE_DIR = Path("models/templates")
+DEFAULT_CONFIG_PATH = Path("config/default_bot.json")
+DEFAULT_MAP_PATH = Path("maps/default_map.json")
+DEFAULT_MAP_OVERRIDE_NAME = "map_override.json"
 VALID_MODES = ("standard", "advanced")
 
 TargetDetectorFn = Callable[[FramePacket], tuple[DetectionBox, ...]]
@@ -175,35 +222,160 @@ def _make_blind_alert(notifier: DesktopAlertNotifier) -> Callable[[str], None]:
     return alert
 
 
+def _make_estop_alert(notifier: DesktopAlertNotifier) -> Callable[[str], None]:
+    def alert(message: str) -> None:
+        notifier.notify("MapleBot 急停", message)
+
+    return alert
+
+
+class PhysicalEstopRelay:
+    """把控制板 E:physical_estop 回话转成 BotRunner.request_estop。
+
+    读线程可能在运行器装配完成前就收到急停，这里先缓存 pending，等 bind 后补发，
+    既不丢事件，也不让读线程触碰主循环私有状态。
+    """
+
+    def __init__(self, hotkeys: HotkeyToggle | None = None) -> None:
+        self._lock = threading.Lock()
+        self._hotkeys = hotkeys
+        self._runner: BotRunner | None = None
+        self._pending: str | None = None
+
+    def bind(self, runner: BotRunner) -> None:
+        with self._lock:
+            self._runner = runner
+            pending = self._pending
+            self._pending = None
+        if pending is not None:
+            logger.warning("物理急停在运行器就绪前到达，补发锁存：%s", pending)
+            self._dispatch(runner, pending)
+
+    def __call__(self, line: str) -> None:
+        message = str(line)
+        with self._lock:
+            runner = self._runner
+            if runner is None:
+                self._pending = message
+                logger.error("物理急停早于运行器就绪，已缓存待补发：%s", message)
+                return
+        self._dispatch(runner, message)
+
+    def _dispatch(self, runner: BotRunner, line: str) -> None:
+        hotkeys = self._hotkeys
+        if hotkeys is not None:
+            # 强制进入暂停态，使下一次 F9 成为明确的恢复上升沿
+            hotkeys.force_pause()
+        logger.error("收到控制板物理急停回话：%s，立即锁存并全释放", line)
+        runner.request_estop(f"物理急停：{line}")
+
+
+def _load_bot_config(path: str | Path) -> dict:
+    """读取统一配置 JSON；路径缺失或结构非法一律显式报错。"""
+    config_path = Path(path)
+    if not config_path.is_file():
+        raise ValueError(f"配置文件不存在：{config_path}")
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"配置文件 JSON 解析失败：{config_path}（{exc}）") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"配置文件顶层必须是对象：{config_path}")
+    unknown = sorted(set(data) - {"vitals", "detect_interval"})
+    if unknown:
+        raise ValueError(f"配置文件含未知字段：{unknown}（支持 vitals/detect_interval）")
+    return data
+
+
+def _resolve_vitals(
+    *,
+    hp_roi: tuple[int, int, int, int] | None,
+    hp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None,
+    mp_roi: tuple[int, int, int, int] | None,
+    mp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None,
+    file_vitals: VitalsProfile | None,
+    file_label: str | None,
+) -> tuple[VitalsProfile, str]:
+    """按「命令行 > 配置文件 > 内置预设」合并血蓝配置；半套参数显式报错。"""
+    if (hp_roi is None) != (hp_hsv_range is None):
+        raise ValueError("--hp-roi 与 --hp-hsv 必须同时提供")
+    if (mp_roi is None) != (mp_hsv_range is None):
+        raise ValueError("--mp-roi 与 --mp-hsv 必须同时提供")
+
+    base = file_vitals if file_vitals is not None else DEFAULT_VITALS
+    from_cli = any(
+        value is not None
+        for value in (hp_roi, hp_hsv_range, mp_roi, mp_hsv_range)
+    )
+    if from_cli:
+        source = "命令行参数"
+    elif file_vitals is not None:
+        source = f"配置文件 {file_label}"
+    else:
+        source = "内置 1920x1080 预设"
+    return (
+        VitalsProfile(
+            hp_roi=hp_roi if hp_roi is not None else base.hp_roi,
+            hp_hsv_range=hp_hsv_range if hp_hsv_range is not None else base.hp_hsv_range,
+            mp_roi=mp_roi if mp_roi is not None else base.mp_roi,
+            mp_hsv_range=mp_hsv_range if mp_hsv_range is not None else base.mp_hsv_range,
+        ),
+        source,
+    )
+
+
+def _resolve_detect_interval(
+    detect_interval: int | None, config_data: dict
+) -> int:
+    """解析怪框推理间隔：命令行优先，其次配置文件，最后默认 1。"""
+    value: object = detect_interval
+    if value is None:
+        value = config_data.get("detect_interval", 1)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"detect_interval 必须是整数：{value!r}")
+    if value < 1:
+        raise ValueError(f"detect_interval 必须 >= 1：{value}")
+    return int(value)
+
+
 def _resolve_target_detector(
     *,
     model_path: str | Path | None,
     template_dir: str | Path | None,
     target_detector: TargetDetectorFn | None,
     has_external_perceiver: bool,
+    detector_config: DetectorConfig | None = None,
 ) -> TargetDetectorFn | None:
     """按「显式/默认模型 → 模板降级 → 无识别器」优先级解析怪框识别器。"""
     if target_detector is not None:
+        logger.debug("使用外部注入的怪框识别器，detect_interval 由外部实现自行控制")
         return target_detector
 
     detector: TargetDetectorFn | None = None
     if model_path is not None:
-        detector = HybridTargetDetector(model_path=model_path)
-    elif DEFAULT_MODEL_PATH.exists():
-        logger.info("自动加载默认 YOLO 模型：%s", DEFAULT_MODEL_PATH)
-        detector = HybridTargetDetector(model_path=DEFAULT_MODEL_PATH)
+        detector = HybridTargetDetector(config=detector_config, model_path=model_path)
+    else:
+        default_model = resolve_resource(DEFAULT_MODEL_PATH)
+        if default_model is not None:
+            logger.info("自动加载默认 YOLO 模型：%s", default_model)
+            detector = HybridTargetDetector(config=detector_config, model_path=default_model)
     if detector is not None:
         return detector
 
     resolved_templates = Path(template_dir) if template_dir is not None else DEFAULT_TEMPLATE_DIR
-    if resolved_templates.is_dir():
-        template_detector = TemplateTargetDetector(template_dir=resolved_templates)
+    template_search = (
+        Path(template_dir) if template_dir is not None else resolve_resource(DEFAULT_TEMPLATE_DIR)
+    )
+    if template_search is not None and template_search.is_dir():
+        template_detector = TemplateTargetDetector(template_dir=template_search)
         if template_detector.has_templates:
             logger.warning(
                 "未指定 YOLO 模型，已降级启用模板识别（目录：%s），仅支持基础打怪",
-                resolved_templates,
+                template_search,
             )
-            return HybridTargetDetector(infer_fn=template_detector)
+            return HybridTargetDetector(
+                config=detector_config, infer_fn=template_detector
+            )
     elif template_dir is not None:
         logger.warning("指定的模板目录不存在：%s", resolved_templates)
 
@@ -227,6 +399,59 @@ def _load_map_data(map_path: str | Path) -> dict:
     if not isinstance(data, dict):
         raise ValueError(f"地图 JSON 顶层必须是对象：{path}")
     return data
+
+
+def _load_map_override(override_path: str | Path) -> dict:
+    """读取 map_override.json；文件缺失或格式非法显式报错。"""
+    path = Path(override_path)
+    if not path.is_file():
+        raise ValueError(f"map_override 文件不存在：{path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"map_override JSON 解析失败：{path}（{exc}）") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"map_override JSON 顶层必须是对象：{path}")
+    return data
+
+
+def _apply_default_override_if_present(
+    map_data: dict, map_path: str | Path, override_path: str | Path | None
+) -> tuple[dict, Path | None]:
+    """按显式路径或地图同目录的 map_override.json 叠加覆写；不存在则跳过。"""
+    if override_path is not None:
+        resolved = Path(override_path)
+        logger.info("叠加地图覆写：%s", resolved)
+        return apply_override(map_data, _load_map_override(resolved), label=str(resolved)), resolved
+    sibling = Path(map_path).resolve().parent / DEFAULT_MAP_OVERRIDE_NAME
+    if not sibling.is_file():
+        return map_data, None
+    logger.info("叠加地图覆写：%s", sibling)
+    return apply_override(map_data, _load_map_override(sibling), label=str(sibling)), sibling
+
+
+def _enforce_map_connectivity(topology: MapTopology, map_label: str) -> ConnectivityReport:
+    """启动时连通性自检：ERROR 阻断启动并给中文修复提示，WARNING 全部落日志。"""
+    report = topology.validate_connectivity()
+    for issue in report.warnings:
+        logger.warning("地图连通性 WARNING [%s]：%s", issue.code, issue.message)
+    if report.ok:
+        logger.info(
+            "地图 %s 连通性自检通过：%d 个平台/强连通分量 %d 个，锚点 %s",
+            map_label,
+            len(topology.nodes),
+            len(report.sccs),
+            report.spawn_node_id,
+        )
+        return report
+    details = "\n".join(
+        f"  - [{issue.level}] {issue.code}：{issue.message}" for issue in report.errors
+    )
+    raise ValueError(
+        f"地图 {map_label} 连通性自检失败（{len(report.errors)} 个 ERROR）：\n{details}\n"
+        f"修复办法：运行 python tools/map_check.py {map_label} 定位缺失的爬绳/跳跃/传送边，"
+        "改地图 JSON 或写入 maps/map_override.json（可用 maps/map_override.example.json 起步）"
+    )
 
 
 def _build_calibrator(map_id: str, data: object) -> MinimapCalibrator | None:
@@ -258,6 +483,11 @@ def _load_scroll_tracker(
     """按 JSON 中的 minimap_image 加载完整小地图，用于滚动配准。"""
     raw = map_data.get("minimap_image")
     if not isinstance(raw, str) or not raw:
+        logger.warning(
+            "地图未附带完整小地图美术资源（minimap_image 缺失）：滚动小地图配准已关闭，"
+            "滚动/切图后会丢失定位；请用 python tools/calibrate_map.py 生成小地图 PNG，"
+            "并在地图 JSON 中填写 minimap_image"
+        )
         return None
     candidates = [Path(map_path).resolve().parent / raw, Path(raw)]
     for candidate in candidates:
@@ -297,53 +527,185 @@ def build_runner(
     hp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None,
     mp_roi: tuple[int, int, int, int] | None = None,
     mp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None,
+    vitals: VitalsProfile | None = None,
     minimap_roi: tuple[int, int, int, int] | None = None,
     map_path: str | Path | None = None,
+    map_override_path: str | Path | None = None,
+    config_path: str | Path | None = None,
+    detect_interval: int | None = None,
+    physics_path: str | Path | None = None,
+    skill_path: str | Path | None = None,
+    physics: PhysicsProfile | None = None,
+    firmware_policy: str = FIRMWARE_POLICY_WARN,
 ) -> BotRunner:
-    """按参数装配完整 BotRunner；dry_run 时使用 MockInputBackend 不触碰真实键鼠。"""
+    """按参数装配完整 BotRunner；dry_run 时使用 MockInputBackend 不触碰真实键鼠。
+
+    血蓝配置优先级：显式 vitals > 命令行 hp/mp 参数 > --config 文件 > 内置预设；
+    未命中血条时感知层会给出可照抄的中文校准提示，而不是静默急停。
+    """
     if mode not in VALID_MODES:
         raise ValueError(f"未知模式：{mode}，可选 {VALID_MODES}")
 
-    map_data = _load_map_data(map_path) if map_path is not None else None
+    resolved_config_path = (
+        Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+    )
+    config_data: dict = {}
+    if resolved_config_path is not None and resolved_config_path.is_file():
+        config_data = _load_bot_config(resolved_config_path)
+        logger.info("已加载统一配置：%s", resolved_config_path)
+    elif config_path is not None:
+        raise ValueError(f"配置文件不存在：{resolved_config_path}")
+
+    file_vitals: VitalsProfile | None = None
+    raw_vitals = config_data.get("vitals")
+    if raw_vitals is not None:
+        file_vitals = VitalsProfile.from_mapping(raw_vitals)
+    if vitals is not None:
+        if any(
+            value is not None
+            for value in (hp_roi, hp_hsv_range, mp_roi, mp_hsv_range)
+        ):
+            raise ValueError("vitals 与 hp_roi/hp_hsv/mp_roi/mp_hsv 不可同时提供")
+        effective_vitals, vitals_source = vitals, "显式 VitalsProfile"
+    else:
+        effective_vitals, vitals_source = _resolve_vitals(
+            hp_roi=hp_roi,
+            hp_hsv_range=hp_hsv_range,
+            mp_roi=mp_roi,
+            mp_hsv_range=mp_hsv_range,
+            file_vitals=file_vitals,
+            file_label=str(resolved_config_path),
+        )
+    resolved_detect_interval = _resolve_detect_interval(detect_interval, config_data)
+
+    resolved_map_path = Path(map_path) if map_path is not None else DEFAULT_MAP_PATH
+    map_data = _load_map_data(resolved_map_path) if map_path is not None else None
+    if map_data is None and topology is None:
+        if resolved_map_path.is_file():
+            map_data = _load_map_data(resolved_map_path)
+            logger.info("已加载默认地图：%s", resolved_map_path)
+        else:
+            logger.warning(
+                "⚠️ 默认地图不存在：%s，已降级为单平台占位地图（0~1000），不会爬绳或换层！"
+                "请先用 tools/calibrate_map.py 标定并放到该路径，或用 --map 指定真实地图",
+                resolved_map_path,
+            )
     resolved_map_id = map_id
     if map_data is not None:
+        map_data, applied_override = _apply_default_override_if_present(
+            map_data, resolved_map_path, map_override_path
+        )
+        if applied_override is not None:
+            logger.info("地图覆写已生效：%s（禁用→节点覆写→边微调→手动补边）", applied_override)
         raw_map_id = str(map_data.get("map_id") or "").strip()
         if raw_map_id:
             resolved_map_id = raw_map_id
+    elif map_override_path is not None:
+        raise ValueError(
+            f"指定了地图覆写 {map_override_path} 但没有加载任何地图文件；"
+            "请同时用 --map 指定地图，或去掉 --map-override"
+        )
 
-    profile = skills if skills is not None else _default_skills()
+    resolved_physics = (
+        physics
+        if physics is not None
+        else load_physics_profile(physics_path if physics_path is not None else DEFAULT_PHYSICS_PATH)
+    )
+    measured_fields = resolved_physics.measured_fields()
+    logger.info(
+        "物理档案：%d/%d 字段已实测（obs_lag=%.3fs pixel_scale=%.3f 世界单位/像素）%s",
+        len(measured_fields),
+        len(resolved_physics.values),
+        resolved_physics.obs_lag,
+        resolved_physics.pixel_scale,
+        (
+            "；未实测量：" + ",".join(sorted(set(resolved_physics.values) - set(measured_fields)))
+            if len(measured_fields) < len(resolved_physics.values)
+            else ""
+        ),
+    )
+
+    profile = skills
+    if profile is None:
+        resolved_skill_path = Path(skill_path) if skill_path is not None else DEFAULT_SKILL_PATH
+        if resolved_skill_path.is_file():
+            profile, skill_statuses = load_job_profile(resolved_skill_path)
+            logger.info(
+                "已加载技能档案：%s（%d 个攻击技能）",
+                resolved_skill_path,
+                len(profile.attacks),
+            )
+            unverified = sorted(
+                skill_id
+                for skill_id, status in skill_statuses.items()
+                if status != SKILL_STATUS_MEASURED
+            )
+            if unverified:
+                logger.warning(
+                    "⚠️ 技能档案 %s 中 %d 个技能标注为「待实机标定」：%s；"
+                    "射程/施法锁定/恢复时间均为估计值，请按 docs/calibration_guide.md 实测后改为「实测」",
+                    resolved_skill_path,
+                    len(unverified),
+                    ",".join(unverified),
+                )
+        elif skill_path is not None:
+            raise ValueError(f"技能档案不存在：{resolved_skill_path}；请检查 --skills 路径")
+        else:
+            profile = _default_skills()
+            logger.warning(
+                "⚠️ 默认技能档案不存在：%s，已降级为内置单技能（a_default，射程为估计值）；"
+                "请放入职业档案或参考 docs/calibration_guide.md",
+                resolved_skill_path,
+            )
     if topology is not None:
         topo = topology
+        _enforce_map_connectivity(topo, resolved_map_id or "注入拓扑")
     elif map_data is not None:
         topo = MapTopology.from_dict(map_data)
+        _enforce_map_connectivity(topo, str(resolved_map_path))
     else:
         topo = MapTopology.from_dict(_default_topology_data(resolved_map_id))
-        logger.warning(
-            "⚠️ 当前使用单平台占位地图（0~1000），不会爬绳或换层！"
-            "请先用 tools/calibrate_map.py 标定并通过 --map 加载真实地图"
-        )
+        _enforce_map_connectivity(topo, "单平台占位地图")
     config = (
         BotConfig.standard(resolved_map_id, profile)
         if mode == "standard"
         else BotConfig.advanced(resolved_map_id, profile)
     )
 
+    estop_relay = PhysicalEstopRelay(hotkeys=hotkeys)
     if dry_run:
         backend: InputBackend = MockInputBackend()
     else:
         if not serial_port:
             raise ValueError("实机模式必须提供串口（--serial-port），或改用 --dry-run")
-        backend = LeonardoSerialBackend(serial_port)
+        backend = LeonardoSerialBackend(
+            serial_port,
+            on_physical_estop=estop_relay,
+            firmware_policy=firmware_policy,
+        )
+        logger.info(
+            "串口已连接：%s；已发出固件版本查询 V（最低要求 v%s，策略 %s），"
+            "握手结果由后台读线程异步打印",
+            serial_port,
+            format_firmware_version(FIRMWARE_MIN_VERSION),
+            firmware_policy,
+        )
 
     source = frame_source if frame_source is not None else WindowFrameSource(window_title=window_title)
     locator = KinematicsFusionLocator()
     tracker = MinimapTracker(minimap_roi=minimap_roi)
 
+    detector_config = (
+        DetectorConfig(detect_interval=resolved_detect_interval)
+        if resolved_detect_interval != 1
+        else None
+    )
     detector = _resolve_target_detector(
         model_path=model_path,
         template_dir=template_dir,
         target_detector=target_detector,
         has_external_perceiver=perceiver is not None,
+        detector_config=detector_config,
     )
     lie_probe = (
         LieBannerProbe(template_path=lie_template_path)
@@ -356,11 +718,37 @@ def build_runner(
     scroll_tracker: MinimapScrollTracker | None = None
     if map_data is not None:
         calibrator = _build_calibrator(resolved_map_id, map_data.get("calibration"))
-        scroll_tracker = _load_scroll_tracker(map_data, map_path)
+        scroll_tracker = _load_scroll_tracker(map_data, resolved_map_path)
+        calibration_source = str(map_data.get("calibration_source") or "").strip()
+        if calibrator is None:
+            logger.warning(
+                "⚠️ 地图 %s 未提供可用标定（calibration 缺失或非法）：小地图像素→世界坐标换算已关闭，"
+                "只靠运动学推算；请用 python tools/calibrate_map.py 重新标定并写回地图 JSON",
+                resolved_map_id,
+            )
+        elif calibration_source and calibration_source != "实测":
+            logger.warning(
+                "⚠️ 地图 %s 的标定来源为「%s」：平台/绳子/传送门坐标未实机标定，"
+                "小地图内容尺寸不匹配时会触发脱图保护；请用 tools/calibrate_map.py 重新标定",
+                resolved_map_id,
+                calibration_source,
+            )
 
     if perceiver is None:
-        if hp_roi is None:
-            logger.warning("未配置血蓝 ROI，血量/蓝量将保持默认值，请按分辨率补充配置")
+        logger.info(
+            "血蓝配置来源：%s；hp_roi=%s hp_hsv=%s mp_roi=%s mp_hsv=%s",
+            vitals_source,
+            effective_vitals.hp_roi,
+            effective_vitals.hp_hsv_range,
+            effective_vitals.mp_roi,
+            effective_vitals.mp_hsv_range,
+        )
+        if vitals_source.startswith("内置"):
+            logger.warning(
+                "⚠️ 正在使用内置 1920x1080 血蓝预设。若游戏分辨率/UI 缩放不同，"
+                "血条会读取失败并停手；请用 --hp-roi x,y,w,h --hp-hsv h,s,v,h,s,v "
+                "或 --config config/default_bot.json 校准"
+            )
         perceiver = DefaultPerceptionAdapter(
             tracker=tracker,
             bars=None,
@@ -368,17 +756,25 @@ def build_runner(
             map_id=resolved_map_id,
             calibrator=calibrator,
             scroll_tracker=scroll_tracker,
-            hp_roi=hp_roi,
-            hp_hsv_range=hp_hsv_range,
-            mp_roi=mp_roi,
-            mp_hsv_range=mp_hsv_range,
+            hp_roi=effective_vitals.hp_roi,
+            hp_hsv_range=effective_vitals.hp_hsv_range,
+            mp_roi=effective_vitals.mp_roi,
+            mp_hsv_range=effective_vitals.mp_hsv_range,
             target_detector=detector,
             lie_detect_probe=lie_probe,
         )
+    else:
+        logger.info("使用外部注入感知适配器，跳过血蓝 ROI 注入")
+    logger.info("怪框推理间隔 detect_interval=%d", resolved_detect_interval)
 
     arbiter = Arbiter()
-    arbiter.bind(ArbiterContext(topology=topo, skills=profile, config=config))
-    executor = Executor(profile, config, rng=random.Random())
+    context = ArbiterContext(
+        topology=topo, skills=profile, config=config, physics=resolved_physics
+    )
+    arbiter.bind(context)
+    executor = Executor(
+        profile, config, obs_lag_sec=context.obs_lag_sec, rng=random.Random()
+    )
     watchdog = SafetyWatchdog(backend)
 
     pause_probe = manual_pause_probe
@@ -392,7 +788,7 @@ def build_runner(
     blackbox_max_records = max(3600, int(float(blackbox_interval_sec) * 40))
     periodic_interval = float(blackbox_interval_sec) if blackbox_interval_sec > 0 else None
 
-    return BotRunner(
+    runner = BotRunner(
         frame_source=source,
         tracker=tracker,
         bars=None,
@@ -409,10 +805,37 @@ def build_runner(
         map_id=resolved_map_id,
         lie_alert=_make_lie_alert(notifier),
         blind_alert=_make_blind_alert(notifier),
+        estop_alert=_make_estop_alert(notifier),
         manual_pause_probe=pause_probe,
         manual_dump_probe=hotkeys.consume_snapshot_request if hotkeys is not None else None,
         periodic_dump_interval_sec=periodic_interval,
     )
+    estop_relay.bind(runner)
+    return runner
+
+
+def _arg_roi(text: str) -> tuple[int, int, int, int]:
+    try:
+        return parse_roi(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _arg_hsv(text: str) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    try:
+        return parse_hsv_range(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"必须是整数：{text!r}") from exc
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"必须 >= 1：{value}")
+    return value
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -437,9 +860,61 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="怪物截图模板目录（png/jpg/bmp）；不传则自动探测 models/templates/",
     )
     parser.add_argument(
+        "--config",
+        default=None,
+        help="统一配置文件 JSON（默认自动加载 config/default_bot.json）",
+    )
+    parser.add_argument(
+        "--hp-roi",
+        type=_arg_roi,
+        default=None,
+        help="血条 ROI：x,y,w,h（像素，相对游戏客户区）",
+    )
+    parser.add_argument(
+        "--hp-hsv",
+        type=_arg_hsv,
+        default=None,
+        help="血条 HSV 上下界：h_min,s_min,v_min,h_max,s_max,v_max",
+    )
+    parser.add_argument(
+        "--mp-roi",
+        type=_arg_roi,
+        default=None,
+        help="蓝条 ROI：x,y,w,h（像素，相对游戏客户区）",
+    )
+    parser.add_argument(
+        "--mp-hsv",
+        type=_arg_hsv,
+        default=None,
+        help="蓝条 HSV 上下界：h_min,s_min,v_min,h_max,s_max,v_max",
+    )
+    parser.add_argument(
+        "--detect-interval",
+        type=_positive_int,
+        default=None,
+        help="怪框推理间隔帧数（>=1；未传则取配置文件或默认 1）",
+    )
+    parser.add_argument(
         "--map",
         default=None,
-        help="地图 JSON 路径（含拓扑与标定，可选 minimap_image 滚动小地图）",
+        help="地图 JSON 路径（含拓扑与标定，可选 minimap_image 滚动小地图；"
+        "不传则自动加载 maps/default_map.json）",
+    )
+    parser.add_argument(
+        "--map-override",
+        default=None,
+        help="地图覆写 JSON 路径（禁用/覆写/微调/补边；不传则尝试加载地图同目录的 "
+        "map_override.json，示例见 maps/map_override.example.json）",
+    )
+    parser.add_argument(
+        "--skills",
+        default=None,
+        help="职业技能档案 JSON；不传则自动加载 config/skills/warrior.json",
+    )
+    parser.add_argument(
+        "--physics",
+        default=None,
+        help="物理参数档案 JSON；不传则自动加载 config/physics_profile.json",
     )
     parser.add_argument("--lie-template", default=None, help="可选测谎弹窗模板图路径")
     parser.add_argument(
@@ -461,13 +936,57 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="按小时切分日志保留天数（默认 3）",
     )
     parser.add_argument("--mode", choices=VALID_MODES, default="standard", help="配置预设")
+    parser.add_argument(
+        "--firmware-policy",
+        choices=FIRMWARE_POLICIES,
+        default=FIRMWARE_POLICY_WARN,
+        help=(
+            "控制板固件版本不匹配时的策略：warn=中文告警并降级为兼容模式（默认），"
+            "block=中文报错并全释放+硬锁输入；版本查询见 docs/firmware_flashing.md"
+        ),
+    )
     parser.add_argument("--dry-run", action="store_true", help="安全演练：不发送真实键鼠")
     return parser
+
+
+def _make_estop_handler(
+    holder: dict[str, BotRunner],
+) -> Callable[[], None]:
+    """F12 瞬时急停：只走 BotRunner 公开接口，不再触碰私有 _backend。"""
+
+    def _estop() -> None:
+        runner = holder.get("runner")
+        if runner is None:
+            logger.error("F12 急停早于运行器初始化，无法立即全释放")
+            return
+        logger.error("收到 F12 瞬时急停，立即全释放并停止主循环")
+        try:
+            runner.request_estop("F12 瞬时急停")
+        except Exception:  # 硬件边界失败必须上报，且仍要停止主循环
+            logger.exception("F12 急停请求失败")
+        runner.stop()
+
+    return _estop
+
+
+def _make_resume_handler(
+    holder: dict[str, BotRunner],
+) -> Callable[[], None]:
+    """F9 恢复：若处于物理急停锁存则解除并恢复挂机。"""
+
+    def _resume() -> None:
+        runner = holder.get("runner")
+        if runner is not None:
+            runner.clear_estop("F9 恢复热键")
+
+    return _resume
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+    # 冻结（exe）运行时把工作目录切到 exe 同目录，保证 logs/config/models/maps 外置生效
+    ensure_workdir()
     configure_logging(args.log_dir, args.log_retention_days)
     if not args.dry_run and not args.serial_port:
         parser.error("实机模式必须提供 --serial-port，或改用 --dry-run")
@@ -478,20 +997,10 @@ def main(argv: list[str] | None = None) -> int:
 
     holder: dict[str, BotRunner] = {}
 
-    def _estop() -> None:
-        """F12 瞬时急停：不等待当前帧，立刻全释放并停止主循环。"""
-        runner = holder.get("runner")
-        if runner is None:
-            logger.error("F12 急停早于运行器初始化，无法立即全释放")
-            return
-        logger.error("收到 F12 瞬时急停，立即全释放并停止主循环")
-        try:
-            runner._backend.release_all()
-        except Exception:  # 硬件边界失败必须上报，且仍要停止主循环
-            logger.exception("F12 急停全释放失败")
-        runner.stop()
-
-    hotkeys = HotkeyToggle(on_estop=_estop)
+    hotkeys = HotkeyToggle(
+        on_estop=_make_estop_handler(holder),
+        on_resume=_make_resume_handler(holder),
+    )
 
     def _pause_probe() -> bool:
         paused = hotkeys.poll()
@@ -502,21 +1011,34 @@ def main(argv: list[str] | None = None) -> int:
                 runner.stop()
         return paused
 
-    runner = build_runner(
-        window_title=args.window_title,
-        serial_port=args.serial_port,
-        model_path=args.model,
-        template_dir=args.template_dir,
-        lie_template_path=args.lie_template,
-        map_path=args.map,
-        blackbox_dir=args.blackbox_dir,
-        log_dir=args.log_dir,
-        blackbox_interval_sec=args.blackbox_interval,
-        mode=args.mode,
-        dry_run=args.dry_run,
-        hotkeys=hotkeys,
-        manual_pause_probe=_pause_probe,
-    )
+    try:
+        runner = build_runner(
+            window_title=args.window_title,
+            serial_port=args.serial_port,
+            model_path=args.model,
+            template_dir=args.template_dir,
+            lie_template_path=args.lie_template,
+            map_path=args.map,
+            map_override_path=args.map_override,
+            blackbox_dir=args.blackbox_dir,
+            log_dir=args.log_dir,
+            blackbox_interval_sec=args.blackbox_interval,
+            mode=args.mode,
+            dry_run=args.dry_run,
+            hotkeys=hotkeys,
+            manual_pause_probe=_pause_probe,
+            config_path=args.config,
+            hp_roi=args.hp_roi,
+            hp_hsv_range=args.hp_hsv,
+            mp_roi=args.mp_roi,
+            mp_hsv_range=args.mp_hsv,
+            detect_interval=args.detect_interval,
+            skill_path=args.skills,
+            physics_path=args.physics,
+            firmware_policy=args.firmware_policy,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     holder["runner"] = runner
 
     previous_handlers: dict[int, object] = {}
