@@ -17,7 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 
-from arbiter.arbiter import P0_EMERGENCY, P3_YIELD, Arbiter
+from arbiter.arbiter import P0_EMERGENCY, P1_YIELD, Arbiter
 from capture.source import FrameSource
 from core.contracts import (
     ActionIntent,
@@ -26,6 +26,7 @@ from core.contracts import (
     InputCommand,
     WorldSnapshot,
 )
+from core.failcodes import FailCode, FailCodeAggregator
 from executor.executor import Executor
 from hardware.backend import InputBackend
 from hardware.leonardo_serial import SerialLinkDown
@@ -47,6 +48,43 @@ STATS_INTERVAL_SEC = 1.0
 DEFAULT_SUSTAINED_SLOW_SEC = 2.0
 DEFAULT_MAX_SLOW_INTERVAL_SCALE = 8.0
 STATS_MAX_SAMPLES = 2048
+LIE_EXIT_CONFIRM_SEC = 0.30
+LIE_EXIT_CONFIRM_FRAMES = 5
+CRITICAL_DUMP_REASONS = frozenset(
+    {"emergency_stop", "physical_estop", "serial_disconnect", "fatal_exception"}
+)
+_FAIL_CODE_VALUES = frozenset(code.value for code in FailCode)
+
+
+class _LieExitConfirmation:
+    """测谎退出确认窗：连续未检出满 300ms 且至少 5 帧才放行。
+
+    丢帧/陈旧帧不推进计时，避免一帧抖动或掉帧就误判测谎结束。
+    """
+
+    def __init__(
+        self, confirm_sec: float = LIE_EXIT_CONFIRM_SEC, confirm_frames: int = LIE_EXIT_CONFIRM_FRAMES
+    ) -> None:
+        if confirm_sec <= 0 or confirm_frames < 1:
+            raise ValueError("测谎退出确认窗必须为正")
+        self._confirm_sec = float(confirm_sec)
+        self._confirm_frames = int(confirm_frames)
+        self._since: float | None = None
+        self._frames = 0
+
+    def reset(self) -> None:
+        self._since = None
+        self._frames = 0
+
+    def observe_miss(self, now: float) -> bool:
+        if self._since is None:
+            self._since = float(now)
+            self._frames = 1
+        else:
+            self._frames += 1
+        return self._frames >= self._confirm_frames and (
+            float(now) - self._since
+        ) >= self._confirm_sec
 
 
 class PerceptionAdapter(Protocol):
@@ -368,6 +406,11 @@ class DefaultPerceptionAdapter:
             loc_source = "blind"
         else:
             loc_source = "kinematics"
+        meta: dict[str, object] = {}
+        if not self._hp_known:
+            meta["hp_unknown"] = True
+        if stale:
+            meta["fail_code"] = FailCode.FRAME_STALE.value
         return WorldSnapshot(
             frame_seq=int(frame_seq),
             captured_at=float(captured_at),
@@ -385,7 +428,7 @@ class DefaultPerceptionAdapter:
             player_box=dot,
             lie_detect_triggered=bool(lie_detected),
             frame_stale=bool(stale),
-            debug_meta={} if self._hp_known else {"hp_unknown": True},
+            debug_meta=meta,
         )
 
 
@@ -461,11 +504,14 @@ class BotRunner:
 
         self._stop_event = threading.Event()
         self._lie_active = False
+        self._lie_exit = _LieExitConfirmation()
         self._manual_paused = False
         self._emergency_active = False
         self._last_dump_at = float("-inf")
         self._last_snapshot: WorldSnapshot | None = None
         self._last_step_ms = 0.0
+        self._failcodes = FailCodeAggregator()
+        self._link_down_dumped = False
 
         # 物理急停锁存：可跨线程调用，主线程负责清理瞬态并让权
         self._estop_lock = threading.Lock()
@@ -500,6 +546,15 @@ class BotRunner:
     def step_interval_scale(self) -> float:
         """当前降频倍率（1.0 表示正常步频），供测试与自检。"""
         return self._slow_interval_scale
+
+    @property
+    def failure_counts(self) -> dict[str, int]:
+        """累计失败码计数，供日志/自检/测试读取。"""
+        return self._failcodes.counts()
+
+    def failure_minute_counts(self, minute: int) -> dict[str, int]:
+        """指定分钟桶的失败码计数。"""
+        return self._failcodes.minute_counts(minute)
 
     # ---------------- 单步闭环 ----------------
 
@@ -606,11 +661,18 @@ class BotRunner:
             self._estop_reason = message
         logger.error("收到物理急停，立即全释放并停止输出：%s", message)
         try:
-            self._backend.release_all()
+            lock = getattr(self._backend, "lock", None)
+            if callable(lock):
+                lock(message)
+            else:  # 兼容自定义后端：至少保证全释放
+                self._backend.release_all()
         except Exception:  # 硬件边界失败必须显式上报，且仍保持急停锁存
             logger.exception("物理急停全释放失败")
         self._watchdog.trigger_estop(message)
         self._notify_estop_alert(message)
+        self._dump_blackbox(
+            "physical_estop", time.monotonic(), force=True, critical=True
+        )
         return True
 
     def clear_estop(self, reason: str = "人工恢复") -> bool:
@@ -620,6 +682,13 @@ class BotRunner:
                 return False
             self._estop_latched = False
             self._estop_reason = ""
+        # 急停解除是唯一被允许显式清除 stopped 硬锁的路径
+        clear_stop = getattr(self._backend, "clear_stop", None)
+        if callable(clear_stop):
+            clear_stop(reason)
+        unmute = getattr(self._backend, "unmute", None)
+        if callable(unmute):
+            unmute()
         self._resume_pending = True
         self._watchdog.clear_estop()
         self._watchdog.feed_main_loop()
@@ -673,6 +742,80 @@ class BotRunner:
             self._notify_blind_alert(intent.reason)
         self._emergency_active = emergency
 
+    # ---------------- 失败码埋点 ----------------
+
+    def _merge_fail_codes(
+        self,
+        snapshot: WorldSnapshot,
+        intent: ActionIntent,
+        executor_codes: tuple[str, ...],
+        now: float,
+    ) -> ActionIntent:
+        """把各层失败码合并进 debug_meta，并做累计/分钟聚合；无异常时原样返回。"""
+        codes: list[str] = []
+
+        def _collect(meta: object) -> None:
+            if not isinstance(meta, dict):
+                return
+            raw = meta.get("fail_codes")
+            if isinstance(raw, (list, tuple, set, frozenset)):
+                candidates = [str(code) for code in raw]
+            else:
+                candidates = []
+            single = meta.get("fail_code")
+            if single:
+                candidates.insert(0, str(single))
+            for candidate in candidates:
+                resolved = FailCode.UNKNOWN if candidate not in _FAIL_CODE_VALUES else candidate
+                if resolved not in codes:
+                    codes.append(resolved)
+
+        _collect(snapshot.debug_meta)
+        _collect(intent.debug_meta)
+        for code in executor_codes:
+            resolved = FailCode.UNKNOWN if code not in _FAIL_CODE_VALUES else code
+            if resolved not in codes:
+                codes.append(resolved)
+
+        for code in codes:
+            self._failcodes.record(code, now)
+        if codes:
+            logger.warning("失败码触发 fail_code=%s", ",".join(codes))
+
+        summary = self._failcodes.drain_completed_minutes(now)
+        if summary is not None:
+            logger.info("%s", summary)
+
+        if not codes:
+            return intent
+        merged = dict(intent.debug_meta)
+        merged["fail_code"] = codes[0]
+        merged["fail_codes"] = list(codes)
+        return replace(intent, debug_meta=merged)
+
+    def _record_fail_event(self, code: FailCode, detail: str, now: float) -> None:
+        """记录没有帧级 intent 的失败事件（串口断连/端口冷却/兜底异常）。"""
+        resolved = self._failcodes.record(code, now)
+        logger.warning("失败码事件 fail_code=%s detail=%s", resolved.value, detail)
+        if self._blackbox is None:
+            return
+        snapshot = self._last_snapshot or self._placeholder_snapshot(now)
+        intent = ActionIntent(
+            P1_YIELD,
+            "yield",
+            None,
+            None,
+            None,
+            True,
+            False,
+            (),
+            f"失败事件：{detail}",
+            debug_meta={"fail_code": resolved.value},
+        )
+        self._blackbox.record(
+            snapshot, intent, InputCommand(frozenset(), (), False, float(now))
+        )
+
     def _step_once_core(
         self, now: float | None = None
     ) -> tuple[WorldSnapshot, ActionIntent, InputCommand, float, bool, bool]:
@@ -703,8 +846,13 @@ class BotRunner:
         if snapshot is not None:
             self._last_snapshot = snapshot
             intent = self._arbiter.decide(snapshot, now=timestamp)
-            entered_lie = self._apply_lie_transition(snapshot, intent)
+            intent, entered_lie = self._prepare_intent(
+                snapshot, intent, timestamp, frame_available=False
+            )
             cmd = self._executor.step(intent, snapshot, now=timestamp)
+            intent = self._merge_fail_codes(
+                snapshot, intent, self._executor.pop_fail_codes(), timestamp
+            )
             self._backend.apply_command(cmd)
             self._watchdog.feed_main_loop()
             return snapshot, intent, cmd, timestamp, entered_lie, False
@@ -721,28 +869,91 @@ class BotRunner:
         snapshot = self._perceiver.observe(frame, self._backend.held_keys, timestamp)
         self._last_snapshot = snapshot
         intent = self._arbiter.decide(snapshot, now=timestamp)
-        entered_lie = self._apply_lie_transition(snapshot, intent)
+        intent, entered_lie = self._prepare_intent(
+            snapshot, intent, timestamp, frame_available=not snapshot.frame_stale
+        )
 
         cmd = self._executor.step(intent, snapshot, now=timestamp)
+        intent = self._merge_fail_codes(
+            snapshot, intent, self._executor.pop_fail_codes(), timestamp
+        )
         self._backend.apply_command(cmd)
         self._watchdog.feed_main_loop()
 
         return snapshot, intent, cmd, timestamp, entered_lie, False
 
-    def _apply_lie_transition(self, snapshot: WorldSnapshot, intent: ActionIntent) -> bool:
-        """进入或退出测谎/让权都清空执行/裁决瞬态并重锚定位，避免旧状态冲刺。"""
-        lie_detected = bool(snapshot.lie_detect_triggered) or intent.intent_type == "yield"
-        entered_lie = lie_detected and not self._lie_active
-        if lie_detected != self._lie_active:
-            self._lie_active = lie_detected
-            self._clear_transient_state()
-            logger.warning(
-                "测谎/让权状态切换：%s，已清理瞬态并重锚定位",
-                "进入" if lie_detected else "退出",
+    def _prepare_intent(
+        self,
+        snapshot: WorldSnapshot,
+        intent: ActionIntent,
+        now: float,
+        *,
+        frame_available: bool,
+    ) -> tuple[ActionIntent, bool]:
+        """应用测谎状态机；退出确认窗内继续让权，绝不提前恢复输出。"""
+        entered_lie, still_yielding = self._apply_lie_transition(
+            snapshot, intent, now, frame_available=frame_available
+        )
+        if still_yielding and intent.intent_type != "yield":
+            intent = ActionIntent(
+                P1_YIELD,
+                "yield",
+                None,
+                None,
+                None,
+                True,
+                False,
+                (),
+                "测谎未检出确认中：需连续 300ms 且至少 5 帧未检出，暂不恢复输出",
+                debug_meta={"fail_code": FailCode.LIE_DETECT.value},
             )
-            if entered_lie:
+        return intent, entered_lie
+
+    def _apply_lie_transition(
+        self,
+        snapshot: WorldSnapshot,
+        intent: ActionIntent,
+        now: float,
+        *,
+        frame_available: bool,
+    ) -> tuple[bool, bool]:
+        """测谎状态机：进入立即让权；退出需连续 300ms/5 帧未检出。
+
+        返回 (是否首次进入, 当前是否仍处于让权态)。丢帧/陈旧帧不推进退出计时，
+        避免一帧抖动或掉帧就误判测谎结束。
+        """
+        detected = bool(snapshot.lie_detect_triggered) or intent.intent_type == "yield"
+        if detected:
+            self._lie_exit.reset()
+            if not self._lie_active:
+                self._lie_active = True
+                self._clear_transient_state()
+                self._backend.mute()
+                logger.warning("测谎/让权进入：已静音、清理瞬态并重锚定位")
                 self._notify_lie_alert(intent.reason)
-        return entered_lie
+                return True, True
+            if not self._backend.is_muted:
+                # 急停硬锁可能显式解除过静音；测谎仍生效时必须重新静音
+                self._backend.mute()
+            return False, True
+
+        if not self._lie_active:
+            return False, False
+
+        confirmed = False
+        if frame_available and not snapshot.frame_stale:
+            confirmed = self._lie_exit.observe_miss(now)
+        if not confirmed:
+            if not self._backend.is_muted:
+                self._backend.mute()
+            return False, True
+
+        self._lie_active = False
+        self._lie_exit.reset()
+        self._clear_transient_state()
+        self._backend.unmute()
+        logger.warning("测谎/让权退出：连续未检出已满 300ms/5 帧，恢复挂机")
+        return False, False
 
     def _step_window_lost(
         self, timestamp: float
@@ -799,7 +1010,7 @@ class BotRunner:
         self._last_snapshot = snapshot
 
         intent = ActionIntent(
-            P3_YIELD, "yield", None, None, None, True, False, (), "人工暂停接管：停止输出"
+            P1_YIELD, "yield", None, None, None, True, False, (), "人工暂停接管：停止输出"
         )
         cmd = InputCommand(frozenset(), (), True, float(now))
         self._backend.apply_command(cmd)
@@ -826,7 +1037,7 @@ class BotRunner:
         self._last_snapshot = snapshot
 
         intent = ActionIntent(
-            P3_YIELD,
+            P1_YIELD,
             "yield",
             None,
             None,
@@ -965,6 +1176,11 @@ class BotRunner:
                         self._dump_blackbox("session_end", time.monotonic(), force=True)
                 except Exception:
                     logger.exception("会话结束黑匣子落盘失败")
+            if self._blackbox is not None:
+                try:
+                    self._blackbox.flush(timeout=2.0)
+                except Exception:
+                    logger.exception("退出时黑匣子 flush 失败")
             self._backend.release_all()
             try:
                 self._frame_source.close()
@@ -985,6 +1201,11 @@ class BotRunner:
             return False
 
         logger.warning("串口链路断开，进入自动重连窗口（持续喂狗防误报）")
+        now = time.monotonic()
+        self._record_fail_event(FailCode.SERIAL_DISCONNECT, "串口链路断开", now)
+        if not self._link_down_dumped:
+            self._link_down_dumped = True
+            self._dump_blackbox("serial_disconnect", now, force=True, critical=True)
         self._clear_transient_state()
         self._watchdog.feed_main_loop()
         try:
@@ -993,8 +1214,13 @@ class BotRunner:
             logger.exception("串口重连调用异常，后续按节流继续尝试")
             return True
         if reconnected:
+            self._link_down_dumped = False
             logger.info("串口已自动重连，继续主循环")
         else:
+            if getattr(self._backend, "reconnect_in_cooldown", False):
+                self._record_fail_event(
+                    FailCode.PORT_COOLDOWN, "串口重连端口冷却中，本轮跳过", now
+                )
             logger.warning("本次重连未成功（可能处于节流间隔），下一轮继续尝试")
         return True
 
@@ -1016,11 +1242,26 @@ class BotRunner:
     def _handle_fatal(self, exc: BaseException) -> None:
         reason = f"主循环异常：{type(exc).__name__}: {exc}"
         logger.exception("主循环异常退出，立即急停、全释放并导出黑匣子")
+        now = time.monotonic()
         self._watchdog.trigger_estop(reason)
-        self._backend.release_all()
-        self._dump_blackbox("fatal_exception", time.monotonic(), force=True)
+        lock = getattr(self._backend, "lock", None)
+        try:
+            if callable(lock):
+                lock(reason)
+            else:
+                self._backend.release_all()
+        except Exception:  # 致命路径上的硬件失败只上报，不得掩盖原始异常
+            logger.exception("致命停机全释放失败")
+        self._record_fail_event(FailCode.UNKNOWN, reason, now)
+        self._dump_blackbox("fatal_exception", now, force=True, critical=True)
 
-    def _dump_blackbox(self, reason: str, now: float, force: bool = False) -> None:
+    def _dump_blackbox(
+        self,
+        reason: str,
+        now: float,
+        force: bool = False,
+        critical: bool | None = None,
+    ) -> None:
         recorder = self._blackbox
         if recorder is None:
             return
@@ -1030,8 +1271,9 @@ class BotRunner:
         if not force and (now - self._last_dump_at) < self._dump_cooldown_sec:
             logger.warning("黑匣子落盘冷却中，本次跳过（原因：%s）", reason)
             return
+        is_critical = reason in CRITICAL_DUMP_REASONS if critical is None else bool(critical)
         self._last_dump_at = now
         try:
-            recorder.dump_to_file(self._blackbox_dir, reason)
-        except OSError:
-            logger.exception("黑匣子落盘失败（原因：%s），磁盘异常已显式上报", reason)
+            recorder.request_dump(self._blackbox_dir, reason, critical=is_critical)
+        except Exception:
+            logger.exception("黑匣子异步落盘请求失败（原因：%s），异常已显式上报", reason)

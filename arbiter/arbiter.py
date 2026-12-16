@@ -1,7 +1,7 @@
 """Arbiter 主裁决器：只读 WorldSnapshot，只产 ActionIntent。
 
 裁决顺序严格按 P0 → P5：
-P0 急停（脱图/画面冻结/药尽）→ P1 喝药保命 → P2 卡死脱困 → P3 测谎让权 →
+P0 急停（脱图/画面冻结/药尽）→ P1 测谎让权 → P2 喝药保命 → P3 卡死脱困 →
 P4 战斗/选技/连招/位移/寻路/顺路清怪 → P5 低优先级休息/溜达。
 
 本层不发任何键鼠指令，也不修改 Perception/Capture 的结果，只做决策与状态记账。
@@ -25,15 +25,16 @@ from config.skill_profile import (
     JobSkillProfile,
 )
 from core.contracts import ActionIntent, DetectionBox, WorldSnapshot
+from core.failcodes import FailCode
 from spatial.memory import MapExperienceMemory
 from spatial.topology import MapTopology, PathLatch, PlatformNode
 
 logger = logging.getLogger(__name__)
 
 P0_EMERGENCY = 0
-P1_SURVIVAL = 1
-P2_UNSTUCK = 2
-P3_YIELD = 3
+P1_YIELD = 1
+P2_SURVIVAL = 2
+P3_UNSTUCK = 3
 P4_COMBAT = 4
 P5_IDLE = 5
 
@@ -154,9 +155,9 @@ class Arbiter:
 
         intent = (
             self._decide_p0(snapshot, cfg)
+            or self._decide_p3(snapshot)
             or self._decide_p1(snapshot, cfg, timestamp)
             or self._decide_p2(cfg, node, timestamp, stuck)
-            or self._decide_p3(snapshot)
             or self._decide_p4(snapshot, ctx, node, monsters, others, timestamp)
             or self._decide_p5(snapshot, ctx, node, timestamp)
         )
@@ -190,6 +191,7 @@ class Arbiter:
                 True,
                 (),
                 "画面冻结（frame_stale），停手保护",
+                debug_meta={"fail_code": FailCode.FRAME_STALE.value},
             )
         if snapshot.is_blind and snapshot.blind_duration >= cfg.safety.blind_timeout_sec:
             return ActionIntent(
@@ -243,15 +245,15 @@ class Arbiter:
         key = safety.hp_key if hp_low else safety.mp_key
         self._state.note_potion(kind, snapshot.hp_ratio, snapshot.mp_ratio, now)
         return ActionIntent(
-            P1_SURVIVAL,
+            P2_SURVIVAL,
             "potion",
             None,
             None,
             kind,
             True,
-            True,
+            False,
             (key,),
-            f"{'血量' if hp_low else '蓝量'}过低：hp={snapshot.hp_ratio:.2f} mp={snapshot.mp_ratio:.2f}，先喝药保命",
+            f"{'血量' if hp_low else '蓝量'}过低：hp={snapshot.hp_ratio:.2f} mp={snapshot.mp_ratio:.2f}，先喝药保命（旁路动作，不抢占原子动作）",
         )
 
     def _decide_p2(
@@ -274,7 +276,7 @@ class Arbiter:
         target_x = None if node is None else (node.x_min + node.x_max) / 2.0
         target_y = None if node is None else node.y
         return ActionIntent(
-            P2_UNSTUCK,
+            P3_UNSTUCK,
             "unstuck",
             target_x,
             target_y,
@@ -283,13 +285,23 @@ class Arbiter:
             True,
             ("jump",),
             f"移动指令无效 {stuck:.1f}s，脱困并换点",
+            debug_meta={"fail_code": FailCode.STUCK.value},
         )
 
     def _decide_p3(self, snapshot: WorldSnapshot) -> ActionIntent | None:
         if not snapshot.lie_detect_triggered:
             return None
         return ActionIntent(
-            P3_YIELD, "yield", None, None, None, True, False, (), "测谎触发：停止输出让权"
+            P1_YIELD,
+            "yield",
+            None,
+            None,
+            None,
+            True,
+            False,
+            (),
+            "测谎触发：停止输出让权",
+            debug_meta={"fail_code": FailCode.LIE_DETECT.value},
         )
 
     # ---------------- P4 战斗与移动 ----------------
@@ -343,6 +355,7 @@ class Arbiter:
                         False,
                         (),
                         f"空挥 {whiff_sec:.1f}s 无进展，临时换点清怪",
+                        debug_meta={"fail_code": FailCode.WHIFF.value},
                     ),
                     side,
                 )
