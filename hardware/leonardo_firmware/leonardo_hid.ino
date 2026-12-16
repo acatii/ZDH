@@ -17,7 +17,9 @@
 // 升级协议或修复固件缺陷时递增；主机低于最低版本会告警或按策略阻断。
 // 1.2.0：键名表扩充到全键盘，并新增 #HH 原始 HID 码写法。
 // 1.2.1：物理急停加 30ms 去抖，滤掉上电/插拔/手碰引脚造成的瞬时误报。
-const char FW_VERSION[] = "1.2.1";
+// 1.3.0：移除物理急停（D2 不再作为急停输入）。板上没有急停按钮时，D2 悬空或被短接
+//        仍会被读成低电平，导致主机反复弹「物理急停：E:physical_estop」并锁存停手。
+const char FW_VERSION[] = "1.3.0";
 
 const unsigned long SERIAL_BAUD = 115200;
 const unsigned long HOST_TIMEOUT_MS = 400;   // 主机静默超时：超过则自动全释放
@@ -25,10 +27,6 @@ const uint8_t MAX_PULSES = 8;                // 最多 8 个并行脉冲
 const size_t LINE_MAX = 32;                  // 单行上限，防缓冲溢出
 const unsigned long PULSE_MIN_MS = 10;
 const unsigned long PULSE_MAX_MS = 1500;
-const uint8_t ESTOP_PIN = 2;                 // 物理急停按钮：INPUT_PULLUP，低电平触发
-// 去抖窗口：D2 必须连续低电平这么久才判定为急停。30ms 远小于验收要求的 100ms 响应，
-// 但足以滤掉上电瞬间、插拔 USB、手碰引脚产生的单一抖动读数。
-const unsigned long ESTOP_DEBOUNCE_MS = 30;
 
 struct Pulse {
   bool active;
@@ -40,9 +38,6 @@ Pulse pulses[MAX_PULSES];
 
 unsigned long lastHostMsgMs = 0;
 bool hostTimeoutLatched = false;
-bool estopLatched = false;
-bool estopLowSeen = false;              // 去抖用：是否已看到低电平起点
-unsigned long estopLowSinceMs = 0;      // 去抖用：低电平起始时间戳
 
 char lineBuf[LINE_MAX];
 size_t lineLen = 0;
@@ -265,7 +260,6 @@ void handleLine(char *line) {
 
 void setup() {
   Serial.begin(SERIAL_BAUD);
-  pinMode(ESTOP_PIN, INPUT_PULLUP);  // 未接按钮时内部上拉，悬空不会误触发
   Keyboard.begin();
   Mouse.begin();
   for (uint8_t i = 0; i < MAX_PULSES; i++) {
@@ -278,30 +272,6 @@ void setup() {
 
 void loop() {
   unsigned long now = millis();
-
-  // 物理急停：D2 连续低电平超过 ESTOP_DEBOUNCE_MS 才判定，避免上电/插拔抖动误触发。
-  // 判定成立后立即全松手并丢弃输入，引脚恢复高电平前拒绝新指令。
-  if (digitalRead(ESTOP_PIN) == LOW) {
-    if (!estopLowSeen) {
-      estopLowSeen = true;
-      estopLowSinceMs = now;
-    }
-    if ((long)(now - estopLowSinceMs) >= (long)ESTOP_DEBOUNCE_MS) {
-      releaseEverything();
-      if (!estopLatched) {
-        estopLatched = true;
-        Serial.println(F("E:physical_estop"));
-      }
-      while (Serial.available() > 0) {
-        Serial.read();
-      }
-      lineLen = 0;
-      return;
-    }
-  } else {
-    estopLowSeen = false;
-    estopLatched = false;
-  }
 
   while (Serial.available() > 0) {
     char c = (char)Serial.read();

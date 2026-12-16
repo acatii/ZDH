@@ -33,6 +33,7 @@ from hardware.leonardo_serial import SerialLinkDown
 from perception.bars import read_bar_ratio
 from perception.kinematics_fusion import KinematicsFusionLocator
 from perception.minimap import MinimapScrollTracker
+from perception.target_detector import PLAYER_LABELS
 from runtime.blackbox import BlackboxRecorder
 from runtime.watchdog import MAX_POLL_INTERVAL_SEC, SafetyWatchdog
 from spatial.calibration import MinimapCalibrator
@@ -46,6 +47,14 @@ SLOW_STEP_MS = 35.0
 DEFAULT_LOG_DEDUP_SEC = 5.0
 STATS_INTERVAL_SEC = 1.0
 DEFAULT_SUSTAINED_SLOW_SEC = 2.0
+#: 模板识别的玩家锚点是「角色名字标签」：名字在脚下、不随朝向翻转、不随动作变形，
+#: 比角色贴图稳定得多（实测匹配分 0.98~1.00，角色贴图只有 0.85~1.00）。
+#: 名字框中心 → 角色身体中心的偏移（像素，实测 1280x720：右移 -13、上移 -42）。
+PLAYER_NAME_TAG_OFFSET_X = -13
+PLAYER_NAME_TAG_OFFSET_Y = -42
+#: 玩家名字标签被遮挡时，最多沿用「上一次识别到的位置」多久（秒）。
+#: 超时必须显式失效并回退降级锚点，绝不无限期拿旧位置假装角色还在那里。
+PLAYER_ANCHOR_HOLD_SEC = 1.0
 DEFAULT_MAX_SLOW_INTERVAL_SCALE = 8.0
 STATS_MAX_SAMPLES = 2048
 LIE_EXIT_CONFIRM_SEC = 0.30
@@ -212,6 +221,12 @@ class DefaultPerceptionAdapter:
         self._hp_unknown_logged = False
         self._last_hp = -1.0
         self._last_mp = 1.0
+        self._center_anchor_logged = False
+        # 玩家锚点「识别一次后惯性续接」：名字被遮挡时不立刻掉回画面中心，先沿用上次位置
+        self._anchor_box: DetectionBox | None = None
+        self._anchor_seen_at: float | None = None
+        self._anchor_hold_logged = False
+        self._anchor_lost_logged = False
 
     def observe(
         self, frame: FramePacket | None, last_holds: frozenset[str], now: float
@@ -281,14 +296,16 @@ class DefaultPerceptionAdapter:
             frame.captured_at > 0.0
             and (float(now) - float(frame.captured_at)) > self._stale_after_sec
         )
+        targets = self._detect_targets(frame)
         return self._build_snapshot(
             frame.frame_seq,
             float(frame.captured_at),
             stale=stale,
             dot=dot,
             map_id=map_id,
-            targets=self._detect_targets(frame),
+            targets=targets,
             lie_detected=self._probe_lie(frame, now),
+            player_box=self._player_anchor(targets, frame, float(now)),
         )
 
     # ---------------- 感知串联 ----------------
@@ -384,6 +401,92 @@ class DefaultPerceptionAdapter:
         logger.debug("识别到目标数量 targets=%d", len(boxes))
         return boxes
 
+    def _player_anchor(
+        self, targets: tuple[DetectionBox, ...], frame: FramePacket, now: float
+    ) -> DetectionBox | None:
+        """给出玩家在画面里的身体框，供裁决层把怪框换算成世界坐标。
+
+        模板模式识别的是「角色名字标签」（在脚下、不随朝向翻转、不随动作变形），
+        名字框中心要按固定偏移上移/微调回到身体中心；YOLO 的 player 框本身就是身体框。
+
+        名字可能被技能特效/怪物/NPC 遮挡：识别到一次就缓存身体框，之后每帧先用缓存续接
+        （镜头跟随角色，屏幕位置基本不动，所以按「零速度惯性」保持原位置），
+        连续超过 PLAYER_ANCHOR_HOLD_SEC 都找不回才显式失效、告警并回退到降级锚点。
+        一个怪框都没有且没有缓存时返回 None，让上层放弃换算而不是猜坐标。
+        """
+        players = [box for box in targets if box.label in PLAYER_LABELS]
+        if players:
+            box = max(players, key=lambda item: (item.x2 - item.x1) * (item.y2 - item.y1))
+            anchor = box
+            # template 是名字标签首帧识别，template_track 是后续局部续命，两者都还是「名字框」
+            if box.source.startswith("template"):
+                anchor = replace(
+                    box,
+                    x1=box.x1 + PLAYER_NAME_TAG_OFFSET_X,
+                    x2=box.x2 + PLAYER_NAME_TAG_OFFSET_X,
+                    y1=box.y1 + PLAYER_NAME_TAG_OFFSET_Y,
+                    y2=box.y2 + PLAYER_NAME_TAG_OFFSET_Y,
+                )
+            self._anchor_box = anchor
+            self._anchor_seen_at = float(now)
+            if self._anchor_hold_logged or self._anchor_lost_logged:
+                logger.info("玩家锚点已恢复实时识别")
+            self._anchor_hold_logged = False
+            self._anchor_lost_logged = False
+            return anchor
+
+        held = self._hold_anchor(float(now))
+        if held is not None:
+            return held
+
+        if not targets:
+            return None
+        height, width = frame.image.shape[:2]
+        if not self._center_anchor_logged:
+            logger.warning(
+                "未识别到玩家框，按「镜头居中」用画面中心 (%d,%d) 当玩家锚点换算怪物坐标；"
+                "若角色不在画面中心，请提供能识别玩家位置的模型",
+                width // 2,
+                height // 2,
+            )
+            self._center_anchor_logged = True
+        return DetectionBox(
+            "player",
+            width // 2 - 1,
+            height // 2 - 1,
+            width // 2 + 1,
+            height // 2 + 1,
+            1.0,
+            "camera_center",
+        )
+
+    def _hold_anchor(self, now: float) -> DetectionBox | None:
+        """用缓存的身体框续接锚点；超过容忍时限则显式失效并清空缓存。"""
+        box = self._anchor_box
+        seen_at = self._anchor_seen_at
+        if box is None or seen_at is None:
+            return None
+        elapsed = max(0.0, float(now) - seen_at)
+        if elapsed > PLAYER_ANCHOR_HOLD_SEC:
+            if not self._anchor_lost_logged:
+                logger.warning(
+                    "玩家锚点已丢失 %.2fs（上限 %.1fs），显式失效并回退降级锚点",
+                    elapsed,
+                    PLAYER_ANCHOR_HOLD_SEC,
+                )
+                self._anchor_lost_logged = True
+            self._anchor_box = None
+            self._anchor_seen_at = None
+            return None
+        if not self._anchor_hold_logged:
+            logger.warning(
+                "玩家名字被遮挡/未识别，暂用 %.2fs 前的位置惯性续接（最长 %.1fs）",
+                elapsed,
+                PLAYER_ANCHOR_HOLD_SEC,
+            )
+            self._anchor_hold_logged = True
+        return replace(box, source="player_hold")
+
     def _probe_lie(self, frame: FramePacket | None, now: float) -> bool:
         if self._lie_detect_probe is None:
             return False
@@ -398,6 +501,7 @@ class DefaultPerceptionAdapter:
         map_id: str | None = None,
         targets: tuple[DetectionBox, ...] = (),
         lie_detected: bool = False,
+        player_box: DetectionBox | None = None,
     ) -> WorldSnapshot:
         locator = self._locator
         if dot is not None:
@@ -425,7 +529,7 @@ class DefaultPerceptionAdapter:
             hp_ratio=self._last_hp if self._hp_known else -1.0,
             mp_ratio=self._last_mp,
             targets=targets,
-            player_box=dot,
+            player_box=player_box,
             lie_detect_triggered=bool(lie_detected),
             frame_stale=bool(stale),
             debug_meta=meta,

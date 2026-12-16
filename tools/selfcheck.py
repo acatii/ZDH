@@ -1084,10 +1084,12 @@ def check_storage(ctx: SelfCheckContext) -> CheckResult:
 
 def check_models(ctx: SelfCheckContext) -> CheckResult:
     model = Path(ctx.model_path)
+    # 与模板识别保持一致：支持 models/templates/<怪物ID>/*.png 这种按怪物分文件夹存放
     templates = sorted(
         path
         for pattern in ("*.png", "*.jpg", "*.jpeg", "*.bmp")
-        for path in Path(ctx.template_dir).glob(pattern)
+        for path in Path(ctx.template_dir).rglob(pattern)
+        if path.is_file()
     )
     detail = {
         "model": str(model),

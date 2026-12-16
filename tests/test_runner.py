@@ -32,7 +32,12 @@ from hardware.leonardo_serial import SerialLinkDown
 from perception.kinematics_fusion import KinematicsFusionLocator
 from perception.minimap import MinimapScrollTracker
 from runtime.blackbox import BlackboxRecorder
-from runtime.runner import BotRunner, DefaultPerceptionAdapter
+from runtime.runner import (
+    PLAYER_NAME_TAG_OFFSET_X,
+    PLAYER_NAME_TAG_OFFSET_Y,
+    BotRunner,
+    DefaultPerceptionAdapter,
+)
 from runtime.watchdog import SafetyWatchdog
 from spatial.calibration import CalibrationProfile, MinimapCalibrator
 from spatial.topology import MapTopology
@@ -476,6 +481,131 @@ def test_default_perception_adapter_reads_hp_bar_from_roi():
 
     assert snapshot.hp_ratio == pytest.approx(0.6, abs=0.02)
     assert snapshot.mp_ratio == 1.0
+
+
+def test_player_anchor_holds_last_position_when_name_tag_occluded_and_expires():
+    """名字被遮挡时先用上次位置续接，超过 1s 才显式失效回退，恢复后立即切回真实位置。"""
+    name_tag = DetectionBox("player", 160, 376, 230, 402, 0.99, "template")
+    monster = DetectionBox("monster", 150, 20, 170, 60, 0.9, "test")
+    state = {"visible": True}
+
+    def detect(_frame):
+        return (monster, name_tag) if state["visible"] else (monster,)
+
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        target_detector=detect,
+    )
+    image = np.zeros((100, 200, 3), dtype=np.uint8)
+
+    def observe(seq: int, now: float):
+        return adapter.observe(
+            FramePacket(seq, now, image, 200, 100, False), frozenset(), now
+        ).player_box
+
+    first = observe(1, 100.0)
+    assert first is not None
+    assert (first.x1, first.y1) == (
+        160 + PLAYER_NAME_TAG_OFFSET_X,
+        376 + PLAYER_NAME_TAG_OFFSET_Y,
+    )
+
+    state["visible"] = False
+    held = observe(2, 100.5)
+    assert held is not None
+    assert (held.x1, held.y1) == (first.x1, first.y1), (
+        "名字被遮挡的瞬间必须沿用上次识别到的位置，不能立刻掉回画面中心"
+    )
+    assert held.source == "player_hold", "续接状态必须显式标出来，不能伪装成实时识别"
+
+    expired = observe(3, 101.5)
+    assert expired is not None
+    assert (
+        (expired.x1 + expired.x2) / 2.0,
+        (expired.y1 + expired.y2) / 2.0,
+    ) == (100.0, 50.0), "丢失超过容忍上限必须显式失效并回退到画面中心降级锚点"
+
+    state["visible"] = True
+    recovered = observe(4, 101.6)
+    assert recovered is not None
+    assert (recovered.x1, recovered.y1) == (first.x1, first.y1), "名字恢复后要立刻切回真实识别位置"
+
+
+def test_player_anchor_prefers_player_detection_and_falls_back_to_camera_center():
+    """裁决层要靠 player_box 把怪框换算成世界坐标：优先玩家框，缺失时用画面中心。"""
+    player = DetectionBox("player", 50, 20, 70, 60, 0.9, "test")
+    monster = DetectionBox("monster", 150, 20, 170, 60, 0.9, "test")
+    image = np.zeros((100, 200, 3), dtype=np.uint8)
+    frame = FramePacket(1, 100.0, image, 200, 100, False)
+
+    with_player = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        target_detector=lambda _frame: (monster, player),
+    )
+    assert with_player.observe(frame, frozenset(), 100.0).player_box is player
+
+    # 模板模式识别的是「角色名字标签」：必须按固定偏移挪回身体中心
+    name_tag = DetectionBox("player", 160, 376, 230, 402, 0.99, "template")
+    tagged = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        target_detector=lambda _frame: (monster, name_tag),
+    )
+    shifted = tagged.observe(frame, frozenset(), 100.0).player_box
+    assert shifted is not None
+    assert (shifted.x1, shifted.y1) == (
+        160 + PLAYER_NAME_TAG_OFFSET_X,
+        376 + PLAYER_NAME_TAG_OFFSET_Y,
+    ), "名字框必须换算成身体框，否则怪物纵向距离会整体偏掉"
+
+    # 名字标签被局部续命时（source=template_track）依然是名字框，偏移必须照算
+    tracked_tag = DetectionBox("player", 160, 376, 230, 402, 0.95, "template_track")
+    tracked_adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        target_detector=lambda _frame: (monster, tracked_tag),
+    )
+    tracked_anchor = tracked_adapter.observe(frame, frozenset(), 100.0).player_box
+    assert tracked_anchor is not None
+    assert (tracked_anchor.x1, tracked_anchor.y1) == (
+        160 + PLAYER_NAME_TAG_OFFSET_X,
+        376 + PLAYER_NAME_TAG_OFFSET_Y,
+    ), "续命得到的名片框漏算偏移，会把角色身体位置整体挪错"
+
+    without_player = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        target_detector=lambda _frame: (monster,),
+    )
+    anchor = without_player.observe(frame, frozenset(), 100.0).player_box
+    assert anchor is not None, "有怪框时必须给出锚点，否则裁决层无法换算世界坐标"
+    assert (
+        (anchor.x1 + anchor.x2) / 2.0,
+        (anchor.y1 + anchor.y2) / 2.0,
+    ) == (100.0, 50.0), "镜头居中假设下锚点必须是画面中心"
+
+    no_targets = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        target_detector=lambda _frame: (),
+    )
+    assert no_targets.observe(frame, frozenset(), 100.0).player_box is None, (
+        "没有任何目标时不得凭空猜玩家位置"
+    )
 
 
 def test_minimap_calibration_size_mismatch_marks_map_empty_and_emergency():

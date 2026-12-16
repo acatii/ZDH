@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | 项目版本 | `pyproject.toml` → `version = "1.0.0"`；`core/version.py` → `APP_VERSION = "1.0.0"` | ☐ 一致；`tests/test_version.py` 强制 |
 | 代码提交号 | `git rev-parse HEAD` → `______________` | ☐ 已记录到签收表 |
-| 固件版本 | `hardware/leonardo_firmware/leonardo_hid.ino` → `FW_VERSION = "1.1.0"`；主机最低要求 `FIRMWARE_MIN_VERSION=(1,1,0)` | ☐ 两处一致（`tests/test_firmware_handshake.py` 覆盖） |
+| 固件版本 | `hardware/leonardo_firmware/leonardo_hid.ino` → `FW_VERSION = "1.3.0"`；主机最低要求 `FIRMWARE_MIN_VERSION=(1,1,0)` | ☐ 固件 ≥ 最低要求（`tests/test_firmware_handshake.py`、`tests/test_firmware_no_estop.py` 覆盖） |
 | 配置 schema | `user_config.py` / `skill_profile.py` / `physics_profile.py` → `SCHEMA_VERSION = 1` | ☐ 三处一致，改动需迁移说明 |
 | 构建产物 | 目标路径 `dist/ZDH.exe`（onefile，资源外置）；SHA256 记录在 `dist/ZDH.exe.sha256.txt` | ☐ **本阶段未执行 Windows 构建**；构建后回填 SHA256 与体积 |
 | 文档版本 | 1.0.0 发布打包准备 | ☐ README「当前进度」已更新到 1.0.0 |

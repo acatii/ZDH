@@ -368,6 +368,19 @@ def test_models_missing_warns_templates_pass(tmp_path):
     assert "模板" in result.summary
 
 
+def test_models_templates_in_subfolders_pass(tmp_path):
+    """模板按怪物分文件夹存放（models/templates/100101/*.png）时也要算找到。"""
+    templates = tmp_path / "models" / "templates"
+    monster = templates / "100101"
+    monster.mkdir(parents=True)
+    (monster / "100101_1.png").write_bytes(b"png")
+    (monster / "100101_2.png").write_bytes(b"png")
+
+    result = check_models(_ctx(tmp_path, template_dir=templates))
+    assert result.status == STATUS_PASS
+    assert result.detail["template_count"] == 2
+
+
 # ---------------- 报告落盘与 CLI ----------------
 
 

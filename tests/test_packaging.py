@@ -106,7 +106,8 @@ def test_missing_resource_message_is_chinese_and_actionable(monkeypatch, tmp_pat
 
     message = str(excinfo.value)
     assert "缺少 YOLO 模型" in message
-    assert "models/best.pt" in message
+    # 路径分隔符随平台：Windows 是反斜杠，必须按 Path 语义比较而不是写死 "/"
+    assert str(Path("models/best.pt")) in message
     assert "已查找以下位置" in message
     assert str(tmp_path) in message, "提示里必须给出实际查找目录，方便用户放置文件"
 

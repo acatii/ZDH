@@ -134,10 +134,15 @@ def test_build_runner_reads_unified_config_file(tmp_path):
 
     assert runner._perceiver._hp_roi == HP_ROI
     assert runner._perceiver._mp_roi == MP_ROI
-    assert runner._perceiver._target_detector._config.detect_interval == 4
+    # 模板模式会把识别器包进后台线程，配置在被包装的同步识别器上
+    assert runner._perceiver._target_detector._detector._config.detect_interval == 4
 
 
-def test_build_runner_cli_overrides_config_file(tmp_path):
+def test_build_runner_cli_overrides_config_file(tmp_path, monkeypatch):
+    # 固定成不存在的模板目录：本用例只验证血蓝覆盖，不希望受本机 models/templates 内容影响
+    monkeypatch.setattr(
+        run_bot, "DEFAULT_TEMPLATE_DIR", tmp_path / "no_templates"
+    )
     config_path = tmp_path / "bot.json"
     config_path.write_text(
         json.dumps({"vitals": DEFAULT_VITALS.to_mapping(), "detect_interval": 7}),

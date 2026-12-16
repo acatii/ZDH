@@ -113,7 +113,6 @@ python run_bot.py --window-title "MapleStory" --serial-port COM3
 | 方式 | 行为 | 适用 |
 | --- | --- | --- |
 | **F12** | 瞬时急停：立即全释放并停止主循环 | 任何异常，第一反应按它 |
-| **物理急停按钮** | 固件立即全释放，主机锁存急停 | F12 无响应/需要离手时 |
 | **F10** | 优雅退出：收尾释放所有按键、关闭串口与抓屏 | 正常结束 |
 | **F9** | 暂停/恢复；急停锁存时按 F9 解除并恢复 | 临时接管 / 解除急停 |
 | **Ctrl+C** | 等同于优雅退出（信号处理） | 终端里操作 |
@@ -154,7 +153,7 @@ python run_bot.py --window-title "MapleStory" --serial-port COM3
 3. 上传后打开串口监视器（波特率 115200、换行 LF），应看到版本回话或可发送 `V` 查询。
 4. 启动 ZDH，日志应出现「固件握手成功：控制板 v1.1.0」。
 
-完整接线（含物理急停）、常见故障与未验证项见 [firmware_flashing](firmware_flashing.md)。
+完整接线、常见故障与未验证项见 [firmware_flashing](firmware_flashing.md)（1.3.0 起固件已移除物理急停，只需插 USB）。
 固件低于最低版本时：默认 `warn` 只告警并兼容运行；验收/生产建议 `block`（锁死输入直到升级）。
 
 ---

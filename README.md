@@ -40,8 +40,8 @@ pip install -e ".[yolo]"
 把 `hardware/leonardo_firmware/leonardo_hid.ino` 用 Arduino IDE 刷进 Leonardo：
 板型选 **Arduino Leonardo**、端口选新出现的 COMx、点上传。
 
-**完整图文步骤、接线图（含物理急停）、验证方法与常见故障见
-[firmware_flashing](docs/firmware_flashing.md)。**
+**完整图文步骤、验证方法与常见故障见
+[firmware_flashing](docs/firmware_flashing.md)。**（固件 1.3.0 起已移除物理急停，板子只需插 USB）
 
 程序连接板子后会自动查询固件版本（`V` 指令）：
 

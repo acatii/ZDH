@@ -30,6 +30,18 @@ from spatial.topology import MapTopology
 
 # ---------------- HotkeyToggle ----------------
 
+def test_template_boxes_are_relabelled_for_arbiter():
+    """模板标签必须映射成 monster / player，否则裁决层会把识别结果全部丢掉。"""
+    infer = lambda _image: [  # noqa: E731
+        DetectionBox("100101/100101_2", 10, 10, 30, 30, 0.9, "template"),
+        DetectionBox("player/player_1", 50, 50, 80, 90, 0.9, "template"),
+    ]
+
+    boxes = run_bot._relabel_template_boxes(infer)(np.zeros((8, 8, 3), np.uint8))
+
+    assert [box.label for box in boxes] == ["monster", "player"]
+    assert boxes[0].confidence == 0.9 and boxes[1].x1 == 50
+
 def test_hotkey_toggle_edge_debounce_and_exit_request():
     pressed = {VK_F9: False, VK_F10: False}
     hotkeys = HotkeyToggle(key_down_fn=lambda vk: pressed.get(vk, False))

@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
+import cv2
 import numpy as np
 import pytest
 
 from core.contracts import DetectionBox, FramePacket
 from perception.target_detector import (
+    AsyncTargetDetector,
     DetectorConfig,
     HybridTargetDetector,
     LieBannerProbe,
@@ -106,7 +111,7 @@ def test_detector_focus_loss_forces_full_scan():
         return []
 
     config = DetectorConfig(
-        fovea_size=(200, 160), full_scan_interval=100, max_track_hold=1
+        fovea_size=(200, 160), full_scan_interval=3, max_track_hold=1
     )
     detector = HybridTargetDetector(config=config, infer_fn=infer)
 
@@ -158,6 +163,65 @@ def test_detector_template_tracking_follows_shift_and_stops_after_hold():
 
     expired = detector(_frame(make_image(*positions[3]), seq=4))
     assert expired == (), "超过 max_track_hold 必须显式停止输出"
+
+
+# ---------------- 多目标标记追踪 ----------------
+
+def test_detector_tracks_multiple_targets_marks_new_spawns_and_ages_independently():
+    """一次识别即标记追踪：新怪新增标记、旧怪各自续命、各自按 max_track_hold 过期。"""
+    rng = np.random.default_rng(21)
+    patch_a = rng.integers(0, 255, (20, 20, 3), dtype=np.uint8)
+    patch_b = rng.integers(0, 255, (20, 20, 3), dtype=np.uint8)
+    patch_c = rng.integers(0, 255, (20, 20, 3), dtype=np.uint8)
+    calls = {"count": 0}
+
+    def make_image(a_pos, b_pos, c_pos=None):
+        image = np.full((240, 240, 3), 25, dtype=np.uint8)
+        for patch, (x, y) in ((patch_a, a_pos), (patch_b, b_pos)):
+            image[y : y + 20, x : x + 20] = patch
+        if c_pos is not None:
+            x, y = c_pos
+            image[y : y + 20, x : x + 20] = patch_c
+        return image
+
+    def infer(_image: np.ndarray) -> list[DetectionBox]:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return [
+                DetectionBox("monster", 20, 20, 40, 40, 0.9, "fake"),
+                DetectionBox("monster", 150, 150, 170, 170, 0.9, "fake"),
+            ]
+        if calls["count"] == 2:
+            # 只认出平移了 26px 的 A（IoU 已归零，只能靠中心距离判同一只），B 被特效挡住
+            return [DetectionBox("monster", 46, 20, 66, 40, 0.9, "fake")]
+        if calls["count"] == 3:
+            # 刷新出一只全新的 C（离两条轨迹都远），A 照旧，B 仍被挡
+            return [
+                DetectionBox("monster", 46, 20, 66, 40, 0.9, "fake"),
+                DetectionBox("monster", 100, 30, 120, 50, 0.9, "fake"),
+            ]
+        return []
+
+    detector = HybridTargetDetector(
+        config=DetectorConfig(attention_enabled=False, max_track_hold=2), infer_fn=infer
+    )
+
+    first = detector(_frame(make_image((20, 20), (150, 150)), seq=1))
+    assert len(first) == 2, "首次识别到的两只怪都要被标记"
+
+    second = detector(_frame(make_image((46, 20), (150, 150)), seq=2))
+    assert len(second) == 2, "B 本帧漏检但仍在续命窗口内，必须继续输出，不能被 A 挤掉"
+    positions = {(box.x1, box.y1) for box in second}
+    assert (46, 20) in positions, "平移后的 A 必须按同一只怪更新，不能重复标记成两只"
+    assert (150, 150) in positions, "未被识别的旧目标必须靠各自的模板续命跟到原位"
+
+    third = detector(_frame(make_image((46, 20), (150, 150), (100, 30)), seq=3))
+    assert len(third) == 3, "刷新出来的新怪必须新增标记，而不是顶掉已有目标"
+
+    fourth = detector(_frame(make_image((46, 20), (150, 150), (100, 30)), seq=4))
+    positions = {(box.x1, box.y1) for box in fourth}
+    assert len(fourth) == 2, "B 已连续 3 帧续不上，必须显式过期；A/C 才进入续命窗口"
+    assert (150, 150) not in positions, "过期的目标不得继续输出"
 
 
 # ---------------- 测谎弹窗探针 ----------------
@@ -230,3 +294,144 @@ def test_hybrid_detector_accepts_template_detector_as_infer_fn():
     assert len(boxes) == 1
     assert boxes[0].label == "slime"
     assert (boxes[0].x1, boxes[0].y1) == (70, 50)
+
+
+# ---------------- 绿底精灵模板（从游戏素材导出） ----------------
+
+def _green_sprite(width: int = 24, height: int = 20, seed: int = 7) -> np.ndarray:
+    """构造绿底精灵：纯绿边框 + 中间一块彩色"怪物身体"。"""
+    rng = np.random.default_rng(seed)
+    sprite = np.zeros((height, width, 3), dtype=np.uint8)
+    sprite[:, :] = (0, 255, 0)  # 纯绿 #00FF00
+    sprite[4 : height - 4, 4 : width - 4] = rng.integers(
+        60, 200, (height - 8, width - 8, 3), dtype=np.uint8
+    )
+    return sprite
+
+
+def test_template_dir_scans_subfolders_and_labels_by_folder(tmp_path):
+    folder = tmp_path / "100101"
+    folder.mkdir()
+    cv2.imwrite(str(folder / "100101_1.png"), _green_sprite())
+    cv2.imwrite(str(tmp_path / "plain.png"), np.full((10, 10, 3), 200, np.uint8))
+
+    detector = TemplateTargetDetector(template_dir=tmp_path)
+
+    assert detector.labels == ("100101/100101_1", "plain"), (
+        "子文件夹里的模板必须被扫描到，并用「文件夹/文件名」作为标签"
+    )
+
+
+def test_green_screen_template_matches_when_frame_has_no_green_background(tmp_path):
+    """绿底精灵去绿后应能匹配到普通游戏背景上的怪物，而不是要求画面里也有绿底。"""
+    sprite = _green_sprite()
+    cv2.imwrite(str(tmp_path / "green.png"), sprite)
+    detector = TemplateTargetDetector(template_dir=tmp_path)
+
+    rng = np.random.default_rng(5)
+    frame = rng.integers(80, 140, (160, 190, 3), dtype=np.uint8)
+    height, width = sprite.shape[:2]
+    frame[74 : 74 + height - 8, 94 : 94 + width - 8] = sprite[4:-4, 4:-4]  # 只贴怪物身体
+
+    boxes = detector(frame)
+
+    assert len(boxes) == 1, f"应命中 1 个目标，实际 {[(b.label, b.x1, b.y1) for b in boxes]}"
+    assert (boxes[0].x1, boxes[0].y1) == (94, 74), "命中位置必须对准怪物身体左上角"
+
+
+# ---------------- 后台异步识别（主循环不等待） ----------------
+
+
+def _wait_for(result_fn, timeout_sec: float = 2.0):
+    """轮询等待后台线程发布结果，超时则返回最后一次结果。"""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        boxes = result_fn()
+        if boxes:
+            return boxes
+        time.sleep(0.01)
+    return result_fn()
+
+
+def test_async_detector_never_blocks_and_publishes_latest_result():
+    """识别线程耗时远超帧间隔时，调用方必须立刻返回，并在后台算完后拿到结果。"""
+    release = threading.Event()
+
+    def slow_infer(image: np.ndarray) -> tuple[DetectionBox, ...]:
+        release.wait(1.0)  # 模拟模板匹配的百毫秒级耗时
+        return (DetectionBox("monster", 10, 20, 40, 50, 0.9, "fake"),)
+
+    async_detector = AsyncTargetDetector(slow_infer)
+    image = np.zeros((60, 80, 3), dtype=np.uint8)
+    try:
+        started = time.monotonic()
+        first = async_detector(_frame(image))
+        elapsed = time.monotonic() - started
+
+        assert first == (), "后台还没算出结果时，主循环必须立刻返回空而不是阻塞"
+        assert elapsed < 0.2, f"主循环被识别阻塞了 {elapsed:.2f}s"
+
+        release.set()
+        boxes = _wait_for(lambda: async_detector(_frame(image)))
+        assert [box.label for box in boxes] == ["monster"]
+    finally:
+        async_detector.close()
+
+
+def test_async_detector_overwrites_pending_frames_instead_of_queueing():
+    """容量为 1 的最新帧槽：投递多帧时后台只处理最新帧，不积压历史帧。"""
+    processed: list[int] = []
+
+    def infer(frame: FramePacket) -> tuple[DetectionBox, ...]:
+        processed.append(int(frame.image[0, 0, 0]))
+        time.sleep(0.05)
+        return ()
+
+    async_detector = AsyncTargetDetector(infer)
+    try:
+        async_detector(_frame(np.full((8, 8, 3), 1, np.uint8)))  # 先在后台跑一帧
+        time.sleep(0.01)
+        for seq in range(2, 22):  # 连续投递 20 帧
+            async_detector(_frame(np.full((8, 8, 3), seq, np.uint8)))
+        time.sleep(0.2)
+        assert len(processed) < 20, "历史帧必须被覆盖丢弃，而不是逐帧积压"
+        assert max(processed) > 10, "后台线程必须处理到最新帧"
+    finally:
+        async_detector.close()
+
+
+def test_async_detector_drops_expired_result():
+    """结果超过保鲜期必须按「无目标」处理，避免拿过期框打空气。"""
+    async_detector = AsyncTargetDetector(
+        lambda image: (DetectionBox("monster", 0, 0, 10, 10, 0.9, "fake"),),
+        result_ttl_sec=0.05,
+    )
+    image = np.zeros((16, 16, 3), dtype=np.uint8)
+    try:
+        boxes = _wait_for(lambda: async_detector(_frame(image)))
+        assert len(boxes) == 1
+        time.sleep(0.2)  # 期间不再投递新帧，也不刷新结果
+        assert async_detector(_frame(image)) == ()
+    finally:
+        async_detector.close()
+
+
+def test_async_detector_reports_worker_failure_instead_of_returning_stale_boxes():
+    """后台识别抛异常时必须显式失效并清空结果，绝不返回旧框。"""
+
+    def boom(image: np.ndarray) -> tuple[DetectionBox, ...]:
+        raise RuntimeError("模板损坏")
+
+    async_detector = AsyncTargetDetector(boom)
+    image = np.zeros((16, 16, 3), dtype=np.uint8)
+    try:
+        deadline = time.monotonic() + 2.0
+        while async_detector.error is None and time.monotonic() < deadline:
+            async_detector(_frame(image))
+            time.sleep(0.01)
+        assert async_detector.error is not None, "后台异常必须被记录，不能静默吞掉"
+        assert "模板损坏" in async_detector.error
+        assert async_detector(_frame(image)) == ()
+    finally:
+        async_detector.close()
+

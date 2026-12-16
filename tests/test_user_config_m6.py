@@ -61,8 +61,9 @@ def _broken_map(tmp_path: Path) -> Path:
 def test_default_config_is_valid_and_complete():
     config = default_user_config()
     assert config.window_title
-    assert config.map_path == "maps/default_map.json"
-    assert config.skill_path == "config/skills/warrior.json"
+    # 默认路径由 Path 拼出，分隔符随平台：统一按 Path 语义比较，避免写死 "/"
+    assert Path(config.map_path) == Path("maps/default_map.json")
+    assert Path(config.skill_path) == Path("config/skills/warrior.json")
     assert config.vitals == DEFAULT_VITALS
     assert 0.0 < config.emergency_hp_threshold < config.potion_hp_threshold
     payload = config.to_mapping()

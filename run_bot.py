@@ -53,6 +53,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import logging
 import random
@@ -60,7 +61,7 @@ import signal
 import sys
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -115,6 +116,8 @@ from perception.minimap import (
     YellowDotTracker,
 )
 from perception.target_detector import (
+    AsyncTargetDetector,
+    DEFAULT_ASYNC_RESULT_TTL_SEC,
     DetectorConfig,
     HybridTargetDetector,
     LieBannerProbe,
@@ -144,6 +147,7 @@ DEFAULT_CONFIG_PATH = Path("config/default_bot.json")
 DEFAULT_MAP_PATH = Path("maps/default_map.json")
 DEFAULT_MAP_OVERRIDE_NAME = "map_override.json"
 VALID_MODES = ("standard", "advanced")
+
 
 TargetDetectorFn = Callable[[FramePacket], tuple[DetectionBox, ...]]
 
@@ -475,6 +479,37 @@ def _resolve_detect_interval(
     return int(value)
 
 
+def _spawn_world_position(topology: MapTopology) -> tuple[float, float, str] | None:
+    """出生平台中心 (x, y, node_id)：运动学定位必须以它为起点才能对上地图坐标。"""
+    nodes = list(topology.nodes)
+    if not nodes:
+        return None
+    spawns = [node for node in nodes if getattr(node, "spawn", False)]
+    node = spawns[0] if spawns else max(nodes, key=lambda item: (item.y, item.node_id))
+    return ((node.x_min + node.x_max) / 2.0, float(node.y), node.node_id)
+
+
+def _relabel_template_boxes(
+    infer: Callable[[Any], list[DetectionBox]],
+) -> Callable[[Any], list[DetectionBox]]:
+    """把模板识别的标签改成裁决层认识的类名。
+
+    模板标签是「文件夹/文件名」：
+    - player 文件夹（角色截图）→ 保留成 player，用作把怪框换算成世界坐标的锚点；
+    - 其余（怪物截图）→ 统一成 monster，裁决层只认 monster/mob/target/enemy，
+      不映射的话识别结果会全部被丢掉，表现为「有怪但永远不打」。
+    """
+
+    def wrapped(image: Any) -> list[DetectionBox]:
+        boxes: list[DetectionBox] = []
+        for box in infer(image):
+            is_player = box.label.split("/", 1)[0].lower().startswith("player")
+            boxes.append(replace(box, label="player" if is_player else "monster"))
+        return boxes
+
+    return wrapped
+
+
 def _resolve_target_detector(
     *,
     model_path: str | Path | None,
@@ -511,7 +546,7 @@ def _resolve_target_detector(
                 template_search,
             )
             return HybridTargetDetector(
-                config=detector_config, infer_fn=template_detector
+                config=detector_config, infer_fn=_relabel_template_boxes(template_detector)
             )
     elif template_dir is not None:
         logger.warning("指定的模板目录不存在：%s", resolved_templates)
@@ -847,11 +882,31 @@ def build_runner(
 
     source = frame_source if frame_source is not None else WindowFrameSource(window_title=window_title)
     locator = KinematicsFusionLocator()
+    spawn_anchor = _spawn_world_position(topo)
+    if spawn_anchor is not None:
+        # 运动学定位默认从 (0,0) 起步，而地图坐标是按平台给出的；不对齐到出生平台，
+        # 裁决层永远判断不出「我站在哪个平台」，实测表现为有怪也只会原地待机。
+        locator.reanchor(spawn_anchor[0], spawn_anchor[1])
+        logger.info(
+            "运动学定位起点已对齐到出生平台 %s（%.1f, %.1f）",
+            spawn_anchor[2],
+            spawn_anchor[0],
+            spawn_anchor[1],
+        )
     tracker = MinimapTracker(minimap_roi=minimap_roi)
 
+    # 模板识别一次全屏约 1.5s（9 张模板 × 1280x720 带掩码匹配），塞进主循环必然触发硬超时。
+    # 但只扫玩家身边 240x160 又看不到屏幕边缘的怪（实测怪在 x=1200）。
+    # 解法：模板模式把识别整体挪到后台线程，且每次检测都做全屏扫描——
+    # 主循环只投入最新帧、读取最新结果，永不等待（识别结果约 1.5s 刷新一次）。
+    # 后台不能保留"中央凹扫空就清空结果"的调度，否则主循环会在有目标/无目标之间抖动。
+    template_mode = model_path is None and resolve_resource(DEFAULT_MODEL_PATH) is None
     detector_config = (
-        DetectorConfig(detect_interval=resolved_detect_interval)
-        if resolved_detect_interval != 1
+        DetectorConfig(
+            detect_interval=resolved_detect_interval,
+            attention_enabled=not template_mode,
+        )
+        if resolved_detect_interval != 1 or template_mode
         else None
     )
     detector = _resolve_target_detector(
@@ -861,6 +916,15 @@ def build_runner(
         has_external_perceiver=perceiver is not None,
         detector_config=detector_config,
     )
+    if template_mode and target_detector is None and detector is not None:
+        async_detector = AsyncTargetDetector(detector)
+        atexit.register(async_detector.close)
+        detector = async_detector
+        logger.info(
+            "模板识别已切到后台线程：主循环不再等待识别，每次全屏扫描；"
+            "识别结果保鲜 %.1fs（过期按无目标处理）",
+            DEFAULT_ASYNC_RESULT_TTL_SEC,
+        )
     lie_probe = (
         LieBannerProbe(template_path=lie_template_path)
         if lie_template_path is not None
@@ -963,6 +1027,10 @@ def build_runner(
         manual_pause_probe=pause_probe,
         manual_dump_probe=hotkeys.consume_snapshot_request if hotkeys is not None else None,
         periodic_dump_interval_sec=periodic_interval,
+        # 本机实测：1280x720 抓屏 + 视觉的基础循环本身就要约 50ms，默认 35ms 阈值必然
+        # 每 2 秒误判一次并触发停手保护。这里按实测放宽到 70ms；看门狗软/硬超时不变。
+        slow_step_ms=70.0,
+        sustained_slow_sec=4.0,
     )
     estop_relay.bind(runner)
     return runner
