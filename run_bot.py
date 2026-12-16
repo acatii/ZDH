@@ -95,7 +95,7 @@ from runtime.hotkeys import HotkeyToggle, check_hotkey_accessibility
 from runtime.runner import BotRunner, DefaultPerceptionAdapter, PerceptionAdapter
 from runtime.watchdog import SafetyWatchdog
 from spatial.calibration import CalibrationProfile, MinimapCalibrator
-from spatial.topology import MapTopology
+from spatial.topology import ConnectivityReport, MapTopology, apply_override
 
 logger = logging.getLogger("run_bot")
 
@@ -110,6 +110,7 @@ DEFAULT_MODEL_PATH = Path("models/best.pt")
 DEFAULT_TEMPLATE_DIR = Path("models/templates")
 DEFAULT_CONFIG_PATH = Path("config/default_bot.json")
 DEFAULT_MAP_PATH = Path("maps/default_map.json")
+DEFAULT_MAP_OVERRIDE_NAME = "map_override.json"
 VALID_MODES = ("standard", "advanced")
 
 TargetDetectorFn = Callable[[FramePacket], tuple[DetectionBox, ...]]
@@ -383,6 +384,59 @@ def _load_map_data(map_path: str | Path) -> dict:
     return data
 
 
+def _load_map_override(override_path: str | Path) -> dict:
+    """读取 map_override.json；文件缺失或格式非法显式报错。"""
+    path = Path(override_path)
+    if not path.is_file():
+        raise ValueError(f"map_override 文件不存在：{path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"map_override JSON 解析失败：{path}（{exc}）") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"map_override JSON 顶层必须是对象：{path}")
+    return data
+
+
+def _apply_default_override_if_present(
+    map_data: dict, map_path: str | Path, override_path: str | Path | None
+) -> tuple[dict, Path | None]:
+    """按显式路径或地图同目录的 map_override.json 叠加覆写；不存在则跳过。"""
+    if override_path is not None:
+        resolved = Path(override_path)
+        logger.info("叠加地图覆写：%s", resolved)
+        return apply_override(map_data, _load_map_override(resolved), label=str(resolved)), resolved
+    sibling = Path(map_path).resolve().parent / DEFAULT_MAP_OVERRIDE_NAME
+    if not sibling.is_file():
+        return map_data, None
+    logger.info("叠加地图覆写：%s", sibling)
+    return apply_override(map_data, _load_map_override(sibling), label=str(sibling)), sibling
+
+
+def _enforce_map_connectivity(topology: MapTopology, map_label: str) -> ConnectivityReport:
+    """启动时连通性自检：ERROR 阻断启动并给中文修复提示，WARNING 全部落日志。"""
+    report = topology.validate_connectivity()
+    for issue in report.warnings:
+        logger.warning("地图连通性 WARNING [%s]：%s", issue.code, issue.message)
+    if report.ok:
+        logger.info(
+            "地图 %s 连通性自检通过：%d 个平台/强连通分量 %d 个，锚点 %s",
+            map_label,
+            len(topology.nodes),
+            len(report.sccs),
+            report.spawn_node_id,
+        )
+        return report
+    details = "\n".join(
+        f"  - [{issue.level}] {issue.code}：{issue.message}" for issue in report.errors
+    )
+    raise ValueError(
+        f"地图 {map_label} 连通性自检失败（{len(report.errors)} 个 ERROR）：\n{details}\n"
+        f"修复办法：运行 python tools/map_check.py {map_label} 定位缺失的爬绳/跳跃/传送边，"
+        "改地图 JSON 或写入 maps/map_override.json（可用 maps/map_override.example.json 起步）"
+    )
+
+
 def _build_calibrator(map_id: str, data: object) -> MinimapCalibrator | None:
     """按 JSON 中的 calibration 字段构造标定器；字段非法时跳过并报错日志。"""
     if not isinstance(data, dict):
@@ -459,6 +513,7 @@ def build_runner(
     vitals: VitalsProfile | None = None,
     minimap_roi: tuple[int, int, int, int] | None = None,
     map_path: str | Path | None = None,
+    map_override_path: str | Path | None = None,
     config_path: str | Path | None = None,
     detect_interval: int | None = None,
     physics_path: str | Path | None = None,
@@ -519,9 +574,19 @@ def build_runner(
             )
     resolved_map_id = map_id
     if map_data is not None:
+        map_data, applied_override = _apply_default_override_if_present(
+            map_data, resolved_map_path, map_override_path
+        )
+        if applied_override is not None:
+            logger.info("地图覆写已生效：%s（禁用→节点覆写→边微调→手动补边）", applied_override)
         raw_map_id = str(map_data.get("map_id") or "").strip()
         if raw_map_id:
             resolved_map_id = raw_map_id
+    elif map_override_path is not None:
+        raise ValueError(
+            f"指定了地图覆写 {map_override_path} 但没有加载任何地图文件；"
+            "请同时用 --map 指定地图，或去掉 --map-override"
+        )
 
     resolved_physics = (
         physics
@@ -576,10 +641,13 @@ def build_runner(
             )
     if topology is not None:
         topo = topology
+        _enforce_map_connectivity(topo, resolved_map_id or "注入拓扑")
     elif map_data is not None:
         topo = MapTopology.from_dict(map_data)
+        _enforce_map_connectivity(topo, str(resolved_map_path))
     else:
         topo = MapTopology.from_dict(_default_topology_data(resolved_map_id))
+        _enforce_map_connectivity(topo, "单平台占位地图")
     config = (
         BotConfig.standard(resolved_map_id, profile)
         if mode == "standard"
@@ -806,6 +874,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "不传则自动加载 maps/default_map.json）",
     )
     parser.add_argument(
+        "--map-override",
+        default=None,
+        help="地图覆写 JSON 路径（禁用/覆写/微调/补边；不传则尝试加载地图同目录的 "
+        "map_override.json，示例见 maps/map_override.example.json）",
+    )
+    parser.add_argument(
         "--skills",
         default=None,
         help="职业技能档案 JSON；不传则自动加载 config/skills/warrior.json",
@@ -907,6 +981,7 @@ def main(argv: list[str] | None = None) -> int:
             template_dir=args.template_dir,
             lie_template_path=args.lie_template,
             map_path=args.map,
+            map_override_path=args.map_override,
             blackbox_dir=args.blackbox_dir,
             log_dir=args.log_dir,
             blackbox_interval_sec=args.blackbox_interval,

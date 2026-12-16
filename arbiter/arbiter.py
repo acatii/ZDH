@@ -28,6 +28,7 @@ from config.skill_profile import (
 from core.contracts import ActionIntent, DetectionBox, WorldSnapshot
 from core.failcodes import FailCode
 from spatial.memory import MapExperienceMemory
+from spatial.positioning import select_aoe_station
 from spatial.topology import MapTopology, PathLatch, PlatformNode
 
 logger = logging.getLogger(__name__)
@@ -572,7 +573,30 @@ class Arbiter:
             snapshot.world_x, snapshot.world_y, goal[0], goal[1], blocked_edges=blocked
         )
         latch = ctx.latch if ctx.latch is not None else self._latch
-        path = latch.update(goal_node.node_id, planned, blocked, now=now)
+        path = latch.update(
+            goal_node.node_id,
+            planned,
+            blocked,
+            now=now,
+            goal_xy=(goal[0], goal[1]),
+        )
+        if path and node is not None and path[0].from_node != node.node_id:
+            # 落地偏离（下跳/跳跃落到别的平台）：只重算到原目标的局部路径，
+            # 目标与任务链保持不变，不重启整条导航链。
+            logger.info(
+                "落地偏离：路径首边 %s 起点为 %s，当前在 %s，局部重算到原目标 %s",
+                path[0].edge_id,
+                path[0].from_node,
+                node.node_id,
+                goal_node.node_id,
+            )
+            path = latch.rebase(
+                ctx.topology,
+                snapshot.world_x,
+                snapshot.world_y,
+                blocked,
+                now=now,
+            )
         if path is None:
             return self._attach_side(
                 ActionIntent(
@@ -676,7 +700,31 @@ class Arbiter:
         if ctx.goal_x is not None and ctx.goal_y is not None:
             return (ctx.goal_x, ctx.goal_y)
 
-        # 5) 无怪且久未溜达：本平台顺路溜达点清地板捡漏
+        # 5) AOE 站位：本平台看得见怪但任何技能都够不着 → 走到命中数最多的群攻站位
+        if (
+            monsters
+            and node is not None
+            and self._reachable_hits(ctx.skills, snapshot, monsters) == 0
+        ):
+            station = select_aoe_station(
+                ctx.skills,
+                node,
+                monsters,
+                snapshot.world_x,
+                edge_margin=cfg.safety.edge_margin,
+            )
+            if station is not None:
+                logger.info(
+                    "AOE 站位：目标 x=%.1f 命中 %d 只（技能 %s 朝向 %d，怪堆 %d 只）",
+                    station.goal_x,
+                    station.expected_hits,
+                    station.skill_id,
+                    station.facing,
+                    station.cluster_size,
+                )
+                return (station.goal_x, station.goal_y)
+
+        # 6) 无怪且久未溜达：本平台顺路溜达点清地板捡漏
         if node is not None and not monsters:
             if state.patrol_sweep_due(now, SWEEP_INTERVAL_SEC):
                 state.mark_sweep(now)
@@ -685,7 +733,7 @@ class Arbiter:
                 logger.info("无怪溜达清地板：目标 x=%.1f", sweep_x)
                 return (sweep_x, node.y)
 
-        # 6) 就地巡游 / 站位微调
+        # 7) 就地巡游 / 站位微调
         if node is not None:
             return ((node.x_min + node.x_max) / 2.0, node.y)
         return None
@@ -884,6 +932,21 @@ class Arbiter:
             self._state.mark_pet_fed(now)
             return ["pet_feed"]
         return []
+
+    def _reachable_hits(
+        self,
+        skills: JobSkillProfile,
+        snapshot: WorldSnapshot,
+        monsters: list[tuple[float, float]],
+    ) -> int:
+        """当前站位、两个朝向、所有攻击技能合计能打到多少只怪（用于判断是否需要挪位）。"""
+        total = 0
+        for facing in (1, -1):
+            for skill in skills.attacks:
+                total += skills.count_hits(
+                    skill, snapshot.world_x, snapshot.world_y, facing, monsters
+                )
+        return total
 
     def _choose_facing(
         self,

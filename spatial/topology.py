@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
+import copy
 import heapq
 import itertools
 import json
 import logging
 import time
-from collections.abc import Set as AbstractSet
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,21 +23,90 @@ PATH_LOCK_DURATION_SEC = 0.6
 # 在加载边界统一归一化，避免爬绳边被当成普通走位而永远上不去。
 EDGE_ACTION_ALIASES = {"climb": "climb_up"}
 
+# 边类型（几何语义）：决定"这条边靠什么位移、需要哪些附加坐标"。
+# action 是执行器认得的按键动作，edge_type 是给规划/校验用的分类；
+# 旧 JSON 只写 action 时由 action 推导 edge_type，因此两者都保留。
+EDGE_TYPES = frozenset(
+    {
+        "walk",  # 同层走位/走桥
+        "climb_up",  # 向上爬绳
+        "climb_down",  # 向下爬绳
+        "drop_down",  # 穿透平台下跳
+        "jump_up",  # 向上跳（小台阶/矮台）
+        "jump_across",  # 跨空隙跳到对岸（需要 land_x）
+        "walk_off",  # 走出平台边缘自然下落（需要 land_x/exit_y）
+        "rope_to_rope",  # 绳与绳之间横移换绳
+        "teleport",  # 传送/瞬移
+        "portal",  # 地图传送门
+        "other",  # 未知/自定义动作，加载时保留但不参与额外校验
+    }
+)
+EDGE_TYPE_ALIASES = {
+    "climb": "climb_up",
+    "rope": "climb_up",
+    "drop": "drop_down",
+    "jump": "jump_up",
+}
+SLOPE_EDGE_TYPES = frozenset({"walk", "walk_off"})
+LAND_X_REQUIRED_TYPES = frozenset({"jump_across", "walk_off"})
+
+LEVEL_ERROR = "ERROR"
+LEVEL_WARNING = "WARNING"
+
+# map_override.json 四步合并的可写字段白名单（顺序即合并顺序）
+OVERRIDE_DISABLE_KEYS = ("disable_nodes", "disable_edges")
+OVERRIDE_NODE_FIELDS = frozenset(
+    {"x_min", "x_max", "y", "pass_through", "spawn", "terminal", "decoration"}
+)
+OVERRIDE_EDGE_FIELDS = frozenset(
+    {
+        "from_node",
+        "to_node",
+        "action",
+        "edge_type",
+        "trigger_x_min",
+        "trigger_x_max",
+        "target_x",
+        "base_cost",
+        "takeoff_x",
+        "land_x",
+        "exit_y",
+        "y_min",
+        "y_max",
+    }
+)
+
 
 def normalize_edge_action(action: str) -> str:
     """把历史动作名归一化为执行器认得的动作名。"""
     return EDGE_ACTION_ALIASES.get(str(action), str(action))
 
 
+def normalize_edge_type(edge_type: str | None, action: str) -> str:
+    """把边类型归一化；未显式给出时由 action 推导，未知动作归为 other。"""
+    raw = str(edge_type) if edge_type else str(action)
+    resolved = EDGE_TYPE_ALIASES.get(raw, raw)
+    return resolved if resolved in EDGE_TYPES else "other"
+
+
 @dataclass(frozen=True, slots=True)
 class PlatformNode:
-    """可站立平台：x 区间 + 高度。"""
+    """可站立平台：x 区间 + 高度。
+
+    spawn/terminal/decoration 只参与地图连通性自检，不影响寻路几何：
+    - spawn：出生/锚点平台，连通性以它为起点做正向/反向可达性检查；
+    - terminal：允许成为终点的平台（如单向 Boss 房），不因无出边报 ERROR；
+    - decoration：装饰性平台（浮空摆件等），豁免孤立/汇点 ERROR。
+    """
 
     node_id: str
     x_min: float
     x_max: float
     y: float
     pass_through: bool = True
+    spawn: bool = False
+    terminal: bool = False
+    decoration: bool = False
 
     def __post_init__(self) -> None:
         if self.x_max <= self.x_min:
@@ -45,7 +115,15 @@ class PlatformNode:
 
 @dataclass(frozen=True, slots=True)
 class TopologyEdge:
-    """平台之间的有向移动（爬绳、下跳、走桥）。"""
+    """平台之间的有向移动（爬绳、下跳、走桥、跳跃、传送）。
+
+    旧字段（edge_id/from_node/to_node/action/trigger_*/target_x/base_cost）保持不变；
+    新增字段全部可选，旧 JSON 不写也能加载：
+    - edge_type：几何分类，缺省由 action 推导；
+    - takeoff_x / land_x：起跳点与落点 x（jump_across/walk_off 必须给 land_x）；
+    - exit_y：离开平台时的 y（走出边缘/跳出平台瞬间的高度）；
+    - y_min / y_max：斜坡边的可用高度区间（上坡/下坡走位段）。
+    """
 
     edge_id: str
     from_node: str
@@ -55,12 +133,345 @@ class TopologyEdge:
     trigger_x_max: float
     target_x: float
     base_cost: float = 1.0
+    edge_type: str = ""
+    takeoff_x: float | None = None
+    land_x: float | None = None
+    exit_y: float | None = None
+    y_min: float | None = None
+    y_max: float | None = None
 
     def __post_init__(self) -> None:
         if self.trigger_x_max < self.trigger_x_min:
             raise ValueError(f"边触发区间非法：{self.edge_id}")
         if self.base_cost <= 0:
             raise ValueError(f"边代价必须为正：{self.edge_id}")
+
+        resolved_type = normalize_edge_type(self.edge_type, self.action)
+        object.__setattr__(self, "edge_type", resolved_type)
+
+        if (self.y_min is None) != (self.y_max is None):
+            raise ValueError(f"斜坡边 y_min/y_max 必须成对给出：{self.edge_id}")
+        if self.y_min is not None and self.y_max is not None and self.y_max < self.y_min:
+            raise ValueError(
+                f"斜坡边高度区间非法（y_max < y_min）：{self.edge_id}"
+                f" [{self.y_min}, {self.y_max}]"
+            )
+        if (
+            self.y_min is not None
+            and resolved_type not in SLOPE_EDGE_TYPES
+            and resolved_type != "other"
+        ):
+            logger.warning(
+                "边 %s 的类型 %s 不是斜坡类型却给了 y_min/y_max，已保留但请确认配置",
+                self.edge_id,
+                resolved_type,
+            )
+        if resolved_type in LAND_X_REQUIRED_TYPES and self.land_x is None:
+            raise ValueError(
+                f"{resolved_type} 边必须给出 land_x（落点 x）：{self.edge_id}"
+            )
+
+    @property
+    def is_slope(self) -> bool:
+        """是否带高度区间的斜坡边。"""
+        return self.y_min is not None and self.y_max is not None
+
+
+@dataclass(frozen=True, slots=True)
+class MapIssue:
+    """连通性自检单条问题：level 为 ERROR/WARNING，code 供日志与脚本匹配。"""
+
+    level: str
+    code: str
+    message: str
+    node_ids: tuple[str, ...] = ()
+    edge_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectivityReport:
+    """地图连通性自检结果：Tarjan SCC + 正/反向 BFS 可达性。"""
+
+    map_id: str
+    issues: tuple[MapIssue, ...]
+    sccs: tuple[tuple[str, ...], ...]
+    spawn_node_id: str | None
+
+    @property
+    def errors(self) -> tuple[MapIssue, ...]:
+        return tuple(issue for issue in self.issues if issue.level == LEVEL_ERROR)
+
+    @property
+    def warnings(self) -> tuple[MapIssue, ...]:
+        return tuple(issue for issue in self.issues if issue.level == LEVEL_WARNING)
+
+    @property
+    def ok(self) -> bool:
+        """无 ERROR 即视为可上线（WARNING 只记录日志，不阻断）。"""
+        return not self.errors
+
+    def format_issues(self) -> str:
+        """多行中文摘要，供 CLI 与启动日志直接打印。"""
+        if not self.issues:
+            return f"地图 {self.map_id} 连通性自检通过（SCC={len(self.sccs)}，锚点={self.spawn_node_id}）"
+        lines = [
+            f"[{issue.level}] {issue.code}：{issue.message}"
+            for issue in self.issues
+        ]
+        return "\n".join(lines)
+
+
+def _optional_float(item: Mapping[str, Any], key: str) -> float | None:
+    """读取可选数值字段：缺失或 null 返回 None，其余转 float（非法值抛 ValueError）。"""
+    raw = item.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{key} 必须是数字：{raw!r}")
+    return float(raw)
+
+
+def _override_id_set(raw: Any) -> set[str]:
+    """把 disable_* 统一成 id 集合（支持单个字符串或数组）。"""
+    if raw is None:
+        return set()
+    if isinstance(raw, str):
+        return {raw} if raw else set()
+    if isinstance(raw, Sequence):
+        return {str(value) for value in raw}
+    logger.warning("map_override：disable_* 必须是字符串或数组，已忽略：%r", raw)
+    return set()
+
+
+def _override_items(raw: Any, label: str, key: str) -> list[dict[str, Any]]:
+    """把 override 的节点/边段落统一成 list[dict]（既支持对象映射也支持数组）。"""
+    if raw is None:
+        return []
+    if isinstance(raw, Mapping):
+        items: list[dict[str, Any]] = []
+        id_key = "node_id" if key == "node" else "edge_id"
+        for item_id, fields in raw.items():
+            if not isinstance(fields, Mapping):
+                logger.warning("%s：%s %s 的覆写内容不是对象，已跳过", label, key, item_id)
+                continue
+            item = {id_key: str(item_id)}
+            item.update({str(k): v for k, v in fields.items()})
+            items.append(item)
+        return items
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return [dict(item) for item in raw if isinstance(item, Mapping)]
+    logger.warning("%s：%s 段落必须是对象或数组，已跳过", label, key)
+    return []
+
+
+def apply_override(
+    map_data: Mapping[str, Any],
+    override: Mapping[str, Any],
+    *,
+    label: str = "map_override",
+) -> dict[str, Any]:
+    """按四步确定性顺序合并 map_override：禁用 → 节点覆写 → 边微调 → 手动补边。
+
+    - 顺序固定，同样输入必得同样输出，便于 diff 复盘；
+    - 引用了不存在的节点/边时打印 WARNING 并跳过（不猜、不静默新建）；
+    - 禁用节点时，所有引用它的边一并删除并 WARNING；
+    - 返回深拷贝后的新地图 dict，不改动入参。
+    """
+    data = copy.deepcopy(dict(map_data))
+
+    known_keys = {
+        "description",
+        "disable_nodes",
+        "disable_edges",
+        "node_overrides",
+        "edge_overrides",
+        "extra_nodes",
+        "extra_edges",
+        "add_nodes",
+        "add_edges",
+    }
+    unknown = sorted(str(key) for key in override if str(key) not in known_keys)
+    if unknown:
+        logger.warning("%s：忽略未知字段 %s", label, unknown)
+
+    nodes: list[dict[str, Any]] = [dict(item) for item in data.get("nodes", [])]
+    edges: list[dict[str, Any]] = [dict(item) for item in data.get("edges", [])]
+    node_ids = {str(item.get("node_id")) for item in nodes}
+    edge_ids = {str(item.get("edge_id")) for item in edges}
+
+    # ---- 第 1 步：禁用节点/边 ----
+    disable_nodes = _override_id_set(override.get("disable_nodes"))
+    for node_id in sorted(disable_nodes):
+        if node_id not in node_ids:
+            logger.warning("%s：禁用节点 %s 不存在，已跳过", label, node_id)
+            continue
+        nodes = [item for item in nodes if str(item.get("node_id")) != node_id]
+        node_ids.discard(node_id)
+        dropped = [
+            str(item.get("edge_id"))
+            for item in edges
+            if str(item.get("from_node")) == node_id or str(item.get("to_node")) == node_id
+        ]
+        if dropped:
+            logger.warning(
+                "%s：禁用节点 %s 连带删除 %d 条边 %s",
+                label,
+                node_id,
+                len(dropped),
+                dropped,
+            )
+        edges = [item for item in edges if str(item.get("edge_id")) not in set(dropped)]
+        edge_ids.difference_update(dropped)
+
+    disable_edges = _override_id_set(override.get("disable_edges"))
+    for edge_id in sorted(disable_edges):
+        if edge_id not in edge_ids:
+            logger.warning("%s：禁用边 %s 不存在，已跳过", label, edge_id)
+            continue
+        edges = [item for item in edges if str(item.get("edge_id")) != edge_id]
+        edge_ids.discard(edge_id)
+
+    # ---- 第 2 步：节点覆写 ----
+    for patch in _override_items(override.get("node_overrides"), label, "node"):
+        node_id = str(patch.get("node_id"))
+        if node_id not in node_ids:
+            logger.warning("%s：节点覆写目标 %s 不存在，已跳过", label, node_id)
+            continue
+        unknown_fields = sorted(set(patch) - {"node_id"} - OVERRIDE_NODE_FIELDS)
+        if unknown_fields:
+            logger.warning(
+                "%s：节点 %s 的覆写含未知字段 %s，已忽略", label, node_id, unknown_fields
+            )
+        target = next(item for item in nodes if str(item.get("node_id")) == node_id)
+        for field, value in patch.items():
+            if field in OVERRIDE_NODE_FIELDS:
+                target[str(field)] = value
+
+    # ---- 第 3 步：边微调 ----
+    for patch in _override_items(override.get("edge_overrides"), label, "edge"):
+        edge_id = str(patch.get("edge_id"))
+        if edge_id not in edge_ids:
+            logger.warning("%s：边微调目标 %s 不存在，已跳过", label, edge_id)
+            continue
+        unknown_fields = sorted(set(patch) - {"edge_id"} - OVERRIDE_EDGE_FIELDS)
+        if unknown_fields:
+            logger.warning(
+                "%s：边 %s 的微调含未知字段 %s，已忽略", label, edge_id, unknown_fields
+            )
+        target = next(item for item in edges if str(item.get("edge_id")) == edge_id)
+        for field, value in patch.items():
+            if field in OVERRIDE_EDGE_FIELDS:
+                target[str(field)] = value
+
+    # ---- 第 4 步：手动补节点/补边 ----
+    for raw_node in _override_items(
+        override.get("extra_nodes", override.get("add_nodes")), label, "node"
+    ):
+        node_id = str(raw_node.get("node_id"))
+        if not node_id:
+            logger.warning("%s：补节点缺少 node_id，已跳过", label)
+            continue
+        if node_id in node_ids:
+            logger.warning("%s：补节点 %s 与已有节点重名，已跳过", label, node_id)
+            continue
+        nodes.append(dict(raw_node))
+        node_ids.add(node_id)
+
+    for raw_edge in _override_items(
+        override.get("extra_edges", override.get("add_edges")), label, "edge"
+    ):
+        edge_id = str(raw_edge.get("edge_id"))
+        if not edge_id:
+            logger.warning("%s：补边缺少 edge_id，已跳过", label)
+            continue
+        if edge_id in edge_ids:
+            logger.warning("%s：补边 %s 与已有边重名，已跳过", label, edge_id)
+            continue
+        from_node = str(raw_edge.get("from_node"))
+        to_node = str(raw_edge.get("to_node"))
+        missing = [node for node in (from_node, to_node) if node not in node_ids]
+        if missing:
+            logger.warning(
+                "%s：补边 %s 引用了不存在的平台 %s，已跳过", label, edge_id, missing
+            )
+            continue
+        edges.append(dict(raw_edge))
+        edge_ids.add(edge_id)
+
+    data["nodes"] = nodes
+    data["edges"] = edges
+    return data
+
+
+def _tarjan_scc(
+    node_ids: Sequence[str], adjacency: Mapping[str, Sequence[str]]
+) -> tuple[tuple[str, ...], ...]:
+    """迭代版 Tarjan 求强连通分量（避免深图递归爆栈），分量与内部节点均按 id 排序。"""
+    index_of: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    stack: list[str] = []
+    counter = 0
+    components: list[tuple[str, ...]] = []
+
+    for root in node_ids:
+        if root in index_of:
+            continue
+        index_of[root] = lowlink[root] = counter
+        counter += 1
+        stack.append(root)
+        on_stack.add(root)
+        work: list[tuple[str, Any]] = [(root, iter(adjacency[root]))]
+
+        while work:
+            node_id, neighbours = work[-1]
+            advanced = False
+            for neighbour in neighbours:
+                if neighbour not in index_of:
+                    index_of[neighbour] = lowlink[neighbour] = counter
+                    counter += 1
+                    stack.append(neighbour)
+                    on_stack.add(neighbour)
+                    work.append((neighbour, iter(adjacency.get(neighbour, ()))))
+                    advanced = True
+                    break
+                if neighbour in on_stack:
+                    lowlink[node_id] = min(lowlink[node_id], index_of[neighbour])
+            if advanced:
+                continue
+
+            work.pop()
+            if work:
+                parent = work[-1][0]
+                lowlink[parent] = min(lowlink[parent], lowlink[node_id])
+            if lowlink[node_id] != index_of[node_id]:
+                continue
+
+            component: list[str] = []
+            while True:
+                member = stack.pop()
+                on_stack.discard(member)
+                component.append(member)
+                if member == node_id:
+                    break
+            components.append(tuple(sorted(component)))
+
+    return tuple(sorted(components, key=lambda comp: comp[0]))
+
+
+def _bfs(start: str, adjacency: Mapping[str, Sequence[str]]) -> set[str]:
+    """从 start 出发的可达集合（含 start 本身）。"""
+    seen = {start}
+    queue = [start]
+    while queue:
+        current = queue.pop()
+        for neighbour in adjacency.get(current, ()):
+            if neighbour in seen:
+                continue
+            seen.add(neighbour)
+            queue.append(neighbour)
+    return seen
+
 
 
 class MapTopology:
@@ -136,6 +547,9 @@ class MapTopology:
                     x_max=float(item["x_max"]),
                     y=float(item["y"]),
                     pass_through=bool(item.get("pass_through", True)),
+                    spawn=bool(item.get("spawn", False)),
+                    terminal=bool(item.get("terminal", False)),
+                    decoration=bool(item.get("decoration", False)),
                 )
                 for item in data.get("nodes", [])
             ]
@@ -149,6 +563,12 @@ class MapTopology:
                     trigger_x_max=float(item["trigger_x_max"]),
                     target_x=float(item["target_x"]),
                     base_cost=float(item.get("base_cost", 1.0)),
+                    edge_type=str(item.get("edge_type") or ""),
+                    takeoff_x=_optional_float(item, "takeoff_x"),
+                    land_x=_optional_float(item, "land_x"),
+                    exit_y=_optional_float(item, "exit_y"),
+                    y_min=_optional_float(item, "y_min"),
+                    y_max=_optional_float(item, "y_max"),
                 )
                 for item in data.get("edges", [])
             ]
@@ -171,6 +591,23 @@ class MapTopology:
             raise ValueError(f"地图骨架 JSON 顶层必须是对象：{path}")
         return cls.from_dict(data)
 
+    @classmethod
+    def from_files(
+        cls, map_path: str, override_path: str | None = None
+    ) -> MapTopology:
+        """读取地图 JSON，并可选地叠加 map_override.json 后构建拓扑。"""
+        with open(map_path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise ValueError(f"地图骨架 JSON 顶层必须是对象：{map_path}")
+        if override_path:
+            with open(override_path, encoding="utf-8") as handle:
+                override = json.load(handle)
+            if not isinstance(override, dict):
+                raise ValueError(f"map_override JSON 顶层必须是对象：{override_path}")
+            data = apply_override(data, override, label=str(override_path))
+        return cls.from_dict(data)
+
     # ---------------- 查询 ----------------
 
     @property
@@ -191,6 +628,153 @@ class MapTopology:
         if from_node_id == to_node_id:
             return 0.0
         return self._all_pairs_cost.get((from_node_id, to_node_id))
+
+    # ---------------- 连通性自检 ----------------
+
+    def validate_connectivity(self) -> ConnectivityReport:
+        """Tarjan SCC + 正向/反向 BFS：把"掉下去上不来"和"到不了"显式分级报出。
+
+        分级规则（ERROR 阻断上线，WARNING 只留日志）：
+        - ERROR MAP_EMPTY：地图没有任何平台；
+        - ERROR ISOLATED_NODE：多平台地图里既无入边也无出边，且不是装饰/出生点/绳门端点；
+        - ERROR SINK_SCC：汇点强连通分量（无对外出边），缺上行爬绳/传送/跳跃边；
+          含出生点或被标记 terminal/decoration 的分量豁免；
+        - WARNING NO_SPAWN_DECLARED：多平台地图未显式标记 spawn，已回退到最低平台做锚点；
+        - WARNING MULTIPLE_SPAWN：多个 spawn，只用 id 最小的那个；
+        - WARNING UNREACHABLE_NODE：从锚点正向 BFS 到不了；
+        - WARNING NO_RETURN_NODE：能到但回不到锚点（反向 BFS 不可达）。
+        """
+        node_ids = tuple(self._nodes)
+        if not node_ids:
+            issue = MapIssue(LEVEL_ERROR, "MAP_EMPTY", "地图没有任何平台节点，无法寻路")
+            return ConnectivityReport(self.map_id, (issue,), (), None)
+
+        adjacency = {node_id: [] for node_id in node_ids}
+        reverse: dict[str, list[str]] = {node_id: [] for node_id in node_ids}
+        for edge in self._edges.values():
+            if edge.to_node not in adjacency[edge.from_node]:
+                adjacency[edge.from_node].append(edge.to_node)
+            if edge.from_node not in reverse[edge.to_node]:
+                reverse[edge.to_node].append(edge.from_node)
+        for node_id in node_ids:
+            adjacency[node_id].sort()
+            reverse[node_id].sort()
+
+        sccs = _tarjan_scc(node_ids, adjacency)
+        scc_members = {node_id: index for index, comp in enumerate(sccs) for node_id in comp}
+
+        issues: list[MapIssue] = []
+        multi_node = len(node_ids) > 1
+
+        # 锚点：显式 spawn 优先，否则回退到最低平台（y 最大）
+        spawns = sorted(node_id for node_id in node_ids if self._nodes[node_id].spawn)
+        if len(spawns) > 1:
+            issues.append(
+                MapIssue(
+                    LEVEL_WARNING,
+                    "MULTIPLE_SPAWN",
+                    f"地图标记了多个出生点 {spawns}，只用 {spawns[0]} 做连通性锚点",
+                    tuple(spawns),
+                )
+            )
+        if spawns:
+            spawn_id: str | None = spawns[0]
+        else:
+            spawn_id = sorted(node_ids, key=lambda nid: (-self._nodes[nid].y, nid))[0]
+            if multi_node:
+                issues.append(
+                    MapIssue(
+                        LEVEL_WARNING,
+                        "NO_SPAWN_DECLARED",
+                        f"地图未标记 spawn，已用最低平台 {spawn_id} 作为连通性锚点",
+                        (spawn_id,),
+                    )
+                )
+
+        # 孤立节点：无任何入边/出边（自环不算连接）
+        isolated: set[str] = set()
+        for node_id in node_ids:
+            node = self._nodes[node_id]
+            if adjacency[node_id] or reverse[node_id]:
+                continue
+            isolated.add(node_id)
+            if not multi_node:
+                continue
+            if node.decoration:
+                logger.info("孤立平台 %s 已标记 decoration，豁免 ERROR", node_id)
+                continue
+            if node.spawn:
+                logger.warning("孤立平台 %s 是出生点：请补边，否则机器人出生后无路可走", node_id)
+                continue
+            issues.append(
+                MapIssue(
+                    LEVEL_ERROR,
+                    "ISOLATED_NODE",
+                    f"孤立平台 {node_id}：没有任何入边/出边，也不是装饰平台或绳门端点；"
+                    "请在节点上补爬绳/跳跃/传送边，或标记 decoration",
+                    (node_id,),
+                )
+            )
+
+        # 汇点 SCC：无对外出边的强连通分量（掉下去上不来）
+        for index, comp in enumerate(sccs):
+            members = set(comp)
+            if members <= isolated:
+                continue  # 已在孤立节点里报过，不重复
+            has_outgoing = any(
+                scc_members[nxt] != index
+                for node_id in comp
+                for nxt in adjacency[node_id]
+            )
+            if has_outgoing:
+                continue
+            if spawn_id in members:
+                continue
+            if any(
+                self._nodes[node_id].terminal or self._nodes[node_id].decoration
+                for node_id in comp
+            ):
+                logger.info("汇点 SCC %s 已标记 terminal/decoration，豁免 ERROR", list(comp))
+                continue
+            issues.append(
+                MapIssue(
+                    LEVEL_ERROR,
+                    "SINK_SCC",
+                    f"汇点强连通分量 {list(comp)}：没有对外出边，掉进去就上不来；"
+                    "请补 climb_up/jump_up/teleport 等上行边，或在终点平台标记 terminal",
+                    tuple(comp),
+                )
+            )
+
+        # 正向/反向可达性
+        if spawn_id is not None:
+            reachable = _bfs(spawn_id, adjacency)
+            returnable = _bfs(spawn_id, reverse)
+            for node_id in node_ids:
+                if node_id == spawn_id:
+                    continue
+                if node_id not in reachable:
+                    issues.append(
+                        MapIssue(
+                            LEVEL_WARNING,
+                            "UNREACHABLE_NODE",
+                            f"平台 {node_id} 从锚点 {spawn_id} 无法到达",
+                            (node_id,),
+                        )
+                    )
+                    continue
+                if node_id not in returnable:
+                    issues.append(
+                        MapIssue(
+                            LEVEL_WARNING,
+                            "NO_RETURN_NODE",
+                            f"平台 {node_id} 无法回到锚点 {spawn_id}（单向通道）",
+                            (node_id,),
+                        )
+                    )
+
+        return ConnectivityReport(self.map_id, tuple(issues), sccs, spawn_id)
+
 
     # ---------------- 自动下跳推导 ----------------
 
@@ -351,19 +935,32 @@ class MapTopology:
 
 
 class PathLatch:
-    """路径锁存防抖：锁存期内目标不变且路径未被拉黑时，不因更短候选而抖动切换。"""
+    """路径锁存防抖：锁存期内目标不变且路径未被拉黑时，不因更短候选而抖动切换。
+
+    除锁存外还承担"局部重规划"：落地偏离目标平台时用 rebase() 只重算到原目标的
+    局部路径（保留目标与任务链），而不是清空锁存从零重启。
+    """
 
     def __init__(self, lock_duration_sec: float = PATH_LOCK_DURATION_SEC) -> None:
         if lock_duration_sec <= 0:
             raise ValueError(f"锁存时长必须为正：{lock_duration_sec}")
         self._lock_duration_sec = lock_duration_sec
         self._goal_node: str | None = None
+        self._goal_xy: tuple[float, float] | None = None
         self._path: list[TopologyEdge] | None = None
         self._locked_at = 0.0
 
     @property
+    def lock_duration_sec(self) -> float:
+        return self._lock_duration_sec
+
+    @property
     def locked_goal(self) -> str | None:
         return self._goal_node
+
+    @property
+    def locked_goal_xy(self) -> tuple[float, float] | None:
+        return self._goal_xy
 
     @property
     def locked_path(self) -> list[TopologyEdge] | None:
@@ -372,8 +969,13 @@ class PathLatch:
     def invalidate(self) -> None:
         """显式解锁：换图、到达后、或动作完成需重新规划时调用。"""
         self._goal_node = None
+        self._goal_xy = None
         self._path = None
         self._locked_at = 0.0
+
+    def reset(self) -> None:
+        """reset() 与 invalidate() 等价，供通用复位路径调用。"""
+        self.invalidate()
 
     def update(
         self,
@@ -381,9 +983,15 @@ class PathLatch:
         candidate_path: list[TopologyEdge] | None,
         blocked_edges: AbstractSet[str],
         now: float | None = None,
+        goal_xy: tuple[float, float] | None = None,
     ) -> list[TopologyEdge] | None:
         """返回应当执行的路径；锁存有效期内保持原路径，否则按候选重上锁。"""
         current = time.monotonic() if now is None else float(now)
+
+        if goal_xy is not None:
+            self._goal_xy = (float(goal_xy[0]), float(goal_xy[1]))
+        elif self._goal_node != goal_node:
+            self._goal_xy = None  # 目标换了又没给坐标：不沿用旧目标点
 
         if self._path is not None and self._goal_node == goal_node:
             within_lock = (current - self._locked_at) < self._lock_duration_sec
@@ -395,3 +1003,49 @@ class PathLatch:
         self._path = None if candidate_path is None else list(candidate_path)
         self._locked_at = current
         return self.locked_path
+
+    def rebase(
+        self,
+        topology: MapTopology,
+        current_x: float,
+        current_y: float,
+        blocked_edges: AbstractSet[str] = frozenset(),
+        now: float | None = None,
+    ) -> list[TopologyEdge] | None:
+        """落地偏离/位置跳变后，只重算到原锁存目标的局部路径。
+
+        - 目标不变（locked_goal/locked_goal_xy 保留），不重启任务链；
+        - 目标点缺失时退化为目标平台中心，仍按平台吸附，不猜坐标；
+        - 目标不可达返回 None 并显式告警，把"原地等待重规划"交给上层决定。
+        """
+        current = time.monotonic() if now is None else float(now)
+        if self._goal_node is None:
+            return None
+
+        goal_node = topology.node(self._goal_node)
+        goal_xy = self._goal_xy
+        if goal_xy is None:
+            if goal_node is None:
+                logger.warning("局部重规划失败：锁存目标 %s 已不在当前地图", self._goal_node)
+                self._path = None
+                self._locked_at = current
+                return None
+            goal_xy = ((goal_node.x_min + goal_node.x_max) / 2.0, goal_node.y)
+
+        planned = topology.plan_path(
+            current_x, current_y, goal_xy[0], goal_xy[1], blocked_edges=blocked_edges
+        )
+        self._locked_at = current
+        if planned is None:
+            self._path = None
+            logger.warning(
+                "局部重规划失败：从 (%.1f,%.1f) 到原目标 %s 无路可达（blocked=%s）",
+                current_x,
+                current_y,
+                self._goal_node,
+                sorted(blocked_edges),
+            )
+            return None
+        self._path = planned
+        return list(planned)
+
