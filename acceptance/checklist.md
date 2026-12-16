@@ -67,10 +67,10 @@
 | ID | 验收项 | 判定标准 | 证据要求 | 状态 |
 | --- | --- | --- | --- | --- |
 | PK-01 | 打包配置静态检查（阻断） | `python packaging/build_exe.py --check-only` 通过 | 命令输出 | 离线已验证（tests/test_packaging.py） |
-| PK-02 | exe 构建成功（阻断） | Windows 构建机产出 `dist/ZDH/ZDH.exe`，无 PyInstaller 报错 | 构建日志 + 文件清单 | 待实机确认 |
+| PK-02 | exe 构建成功（阻断） | Windows 构建机运行 `packaging\build_exe.bat` 产出 `dist/ZDH.exe`，无 PyInstaller 报错 | 构建日志 + 文件清单 + SHA256 | 待实机确认 |
 | PK-03 | 资源外置（阻断） | `config/`、`maps/`、`docs/` 位于 exe 同目录；`models/`、`logs/` 自动创建 | 目录截图 | 待实机确认 |
 | PK-04 | 无 Python 环境可运行（阻断） | 在未安装 Python 的机器上双击 exe 能启动 | 干净机器截图 | 待实机确认 |
-| PK-05 | exe 冒烟（阻断） | `ZDH.exe --dry-run` 完整跑演练，日志正常落盘 | 冒烟日志 | 待实机确认 |
+| PK-05 | exe 冒烟（阻断） | `packaging\smoke_test.bat` 全绿（`--version`/`--help`/`--offline`/`--config-ui`），且 `ZDH.exe --dry-run` 日志正常落盘 | 冒烟日志 + selfcheck JSON | 待实机确认 |
 | PK-06 | exe 实机链路（阻断） | exe + 真实串口能完成固件握手并挂机 | 日志片段 | 待实机确认 |
 | PK-07 | 杀毒误报（告警） | 主流杀软扫描不误报（已关闭 UPX）；如误报，记录型号与处理方式 | 扫描结果截图 | 待实机确认 |
 | PK-08 | 体积与启动耗时回填（告警） | 实测体积/冷启动时间写回 `docs/packaging_plan.md` 第 4 节 | 文档 diff | 待实机确认 |

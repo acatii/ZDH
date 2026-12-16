@@ -9,8 +9,8 @@
 | 项 | 内容 |
 | --- | --- |
 | 项目 | ZDH —《冒险岛》单机挂机机器人 |
-| 版本 / 提交号 | 版本 0.5.0（`pyproject.toml`）/ commit `______________` |
-| 构建产物 | 源码运行 ☐　exe（`dist/ZDH/ZDH.exe`）☐ |
+| 版本 / 提交号 | 版本 1.0.0（`pyproject.toml` / `core/version.py`）/ commit `______________` |
+| 构建产物 | 源码运行 ☐　exe（`dist/ZDH.exe`，SHA256 `______________`）☐ |
 | 验收阶段 | M7 验收与移交 |
 | 验收日期 | 20__ 年 __ 月 __ 日 |
 | 验收环境 | Windows ___（版本/内部版本号） / Python ___ / Arduino Leonardo R3 / 游戏分辨率 ___ |
@@ -46,7 +46,7 @@
 | 24h 长跑 | 同 8h，且内存增长 ≤ 20% | |  |
 | 故障注入 | FI-01~FI-10 全部通过 | ___ / 10 |  |
 | 急停链路 | F12 与物理急停均在 100ms 内全释放 | |  |
-| 打包冒烟 | `ZDH.exe --dry-run` 与实机链路通过（如交付 exe） | |  |
+| 打包冒烟 | `packaging\smoke_test.bat`（版本/帮助/--offline/配置页）与 `ZDH.exe --dry-run` 通过（如交付 exe） | |  |
 
 ---
 

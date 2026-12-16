@@ -65,11 +65,11 @@
 
 | 项 | 状态 | 说明与规避 |
 | --- | --- | --- |
-| 未提供 exe | 设计限制（本阶段） | M7 只做验收与移交准备；最终构建在交付阶段执行，见 `docs/packaging_plan.md` |
-| 体积与冷启动耗时 | 待实机确认 | 文档中的 100–160MB / 2–6s 是估算值，需 Windows 构建机实测回填 |
+| 未提供 exe 成品 | 设计限制（本阶段） | 1.0.0 已交付 Windows 一键构建包（`packaging/build_exe.bat` + `smoke_test.bat` + CI 工作流），但 Linux 沙箱不能产出 Windows exe；需在 Windows 构建机执行并回填 SHA256/体积。见 `docs/packaging_plan.md` |
+| 体积与冷启动耗时 | 待实机确认 | 文档中的 110–170MB / 2–6s 是估算值，需 Windows 构建机实测回填 |
 | 杀毒软件误报 | 待实机确认 | 已关闭 UPX 降低误报；仍可能被启发式拦截，需记录型号与处理方式 |
 | onefile 解包路径 | 待实机确认 | `runtime/paths.py` 的外置优先逻辑由单测覆盖，真实 `sys._MEIPASS` 取值需实机确认 |
-| 版本号未随里程碑递增 | 待处理 | 当前 `pyproject.toml` 为 0.5.0；交付构建前必须递增并同步文档与签收表 |
+| 版本号 | 已验证（离线） | 已统一为 1.0.0（`pyproject.toml` / `core/version.py` / UI 标题 / 文档），`tests/test_version.py` 强制一致 |
 
 ---
 

@@ -1,10 +1,20 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 打包配置：单文件 exe + 资源外置（本阶段只做静态检查，不产出 exe）。
+"""PyInstaller 打包配置：单文件 exe（onefile）+ 资源外置（最终交付阶段使用）。
 
-构建（仅 Windows 构建机，最终交付阶段执行）：
-    pyinstaller --clean --noconfirm packaging/zdh.spec
+构建（仅 Windows 构建机，推荐双击 packaging/build_exe.bat）：
+    pyinstaller --clean --noconfirm --distpath dist --workpath build packaging/zdh.spec
 或：
     python packaging/build_exe.py
+
+产物：
+    dist/ZDH.exe            ← 单文件主程序（含 Python 运行时、numpy、OpenCV、tkinter）
+    dist/config|maps|docs   ← 外置资源，由打包脚本复制到 exe 同目录
+    dist/models|logs        ← 外置可写目录，由打包脚本预建
+
+入口与 UI：
+    run_bot.py 是唯一入口；`ZDH.exe --config-ui` 打开 tkinter 配置页，
+    因此 hiddenimports 必须包含 tools.config_ui（及其 tkinter 依赖），
+    excludes 中**不得**排除 tkinter，否则配置页在 exe 中无法启动。
 
 资源策略：
     models/ maps/ config/ logs/ docs/ 一律放在 exe 同目录（见 runtime/paths.py），
@@ -23,23 +33,34 @@ analysis = Analysis(
     # 资源外置：这里刻意不打包 models/maps/config/logs，避免升级 exe 时覆盖用户配置
     datas=[],
     hiddenimports=[
+        # 串口与抓屏
         "serial",
         "serial.tools",
         "serial.tools.list_ports",
         "mss",
         "cv2",
         "numpy",
+        # 配置页入口（run_bot.py --config-ui 延迟导入）
+        "tools.config_ui",
+        # 离线自检入口（run_bot.py --offline 延迟导入）
+        "tools.selfcheck",
+        # tkinter 配置页：显式声明，避免被静态分析漏掉
+        "tkinter",
+        "tkinter.ttk",
+        "tkinter.filedialog",
+        "tkinter.messagebox",
+        "tkinter.font",
     ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    # 可选依赖体积巨大且未实机验证：默认不打包，需要 YOLO 时按 packaging_plan.md 手工加回
+    # 可选依赖体积巨大且未实机验证：默认不打包（缺失时感知层自动降级为不攻击）
+    # 注意：tkinter 是标准库且配置页必需，绝不能出现在 excludes 里。
     excludes=[
         "torch",
         "torchvision",
         "ultralytics",
         "matplotlib",
-        "tkinter",
         "PyQt5",
         "PySide6",
         "IPython",
@@ -50,6 +71,7 @@ analysis = Analysis(
 
 pyz = PYZ(analysis.pure)
 
+# onefile：binaries/datas 直接挂到 EXE 上，不生成 COLLECT 目录
 exe = EXE(
     pyz,
     analysis.scripts,

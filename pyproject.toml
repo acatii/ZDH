@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zdh-maplebot"
-version = "0.5.0"
+version = "1.0.0"
 description = "《冒险岛》单机挂机自动化：抓屏感知 + 仲裁决策 + Arduino Leonardo 串口 HID 桥"
 readme = "README.md"
 requires-python = ">=3.13"

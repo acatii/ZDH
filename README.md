@@ -3,10 +3,11 @@
 抓屏 → 感知 → 仲裁 → 执行 → 硬件 的单向数据流，通过 Arduino Leonardo R3 串口 HID 桥
 发出**真实**键鼠输入。不读游戏内存、不注入 DLL、不解析网络封包。
 
-> 当前进度：M0–M7 已完成（生命体征/急停、安全与可观测性、标定、地图寻路、人性化演练、
-> 固件与打包准备、配置页、验收与移交准备）。**尚未产出 exe**，最终打包见
-> [packaging_plan](docs/packaging_plan.md)；验收与移交见 [acceptance/README](acceptance/README.md)
-> 与 [handover](docs/handover.md)。
+> 当前版本：**1.0.0**。M0–M7 已完成（生命体征/急停、安全与可观测性、标定、地图寻路、
+> 人性化演练、固件与打包准备、配置页、验收与移交准备），并完成 1.0.0 发布打包准备：
+> Windows 一键构建脚本、冒烟脚本与 CI 工作流已就绪。**Linux 沙箱不产出 exe**，
+> 最终构建必须在 Windows 构建机执行，见 [packaging_plan](docs/packaging_plan.md)；
+> 验收与移交见 [acceptance/README](acceptance/README.md) 与 [handover](docs/handover.md)。
 
 ---
 
@@ -81,6 +82,11 @@ python run_bot.py --dry-run
 # 实机运行
 python run_bot.py --window-title "MapleStory" --serial-port COM3
 
+# 配置页 / 版本 / 离线自检
+python run_bot.py --config-ui
+python run_bot.py --version
+python run_bot.py --offline
+
 # 常用参数
 #   --mode standard|advanced        配置预设
 #   --map maps/xxx.json             指定地图
@@ -112,7 +118,7 @@ ZDH/
 ├── tests/                  # 单元测试（Linux CI 跑纯逻辑部分）
 ├── acceptance/             # 验收包：六维清单、故障注入、长跑、签收、发布检查
 ├── docs/                   # 标定、刷机、打包、移交、已知限制、FAQ、支持
-└── packaging/              # PyInstaller spec 与构建脚本（暂不产出 exe）
+└── packaging/              # PyInstaller spec、Windows 一键构建与冒烟脚本（1.0.0）
 ```
 
 ## 8. 自检、验收与移交
@@ -140,7 +146,9 @@ python tools/soak_report.py --log-dir logs --require-hours 8 --out reports/soak_
 
 - **仅 Windows 实机可跑完整链路**：热键、客户区抓屏、权限检查依赖 `ctypes.windll`；
   Linux 上只能验证纯逻辑（CI 只跑这部分）。详见 [known_limits](docs/known_limits.md)。
-- **尚未提供 exe**：`packaging/` 下只有配置与脚本，最终构建留到交付阶段。
+- **尚未提供 exe 成品**：1.0.0 已交付 Windows 一键构建包（`packaging/build_exe.bat`、
+  `packaging/smoke_test.bat`、GitHub Actions 工作流），但 Linux 沙箱无法产出 Windows exe，
+  需在 Windows 构建机执行并回填 SHA256/体积/冒烟结果。
 - **标定数据未实机验证**：地图/技能/物理档案中的坐标与射程多为估计值，
   首次使用请按 `docs/calibration_guide.md` 实测。
 - **YOLO 权重不随仓库分发**：`models/` 缺失时降级为模板匹配或「不攻击」。

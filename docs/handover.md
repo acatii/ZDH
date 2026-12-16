@@ -16,7 +16,10 @@
 | 工具 | `tools/` | 自检、长跑分析、地图标定、物理标定、地图体检、配置页、离线预演 |
 | 验收包 | `acceptance/` | 六维清单、故障注入、长跑流程、签收表、发布检查 |
 | 文档 | `docs/` | 配置页、标定、刷机、打包、拟人化、已知限制、FAQ、支持 |
-| 打包配置 | `packaging/` | PyInstaller spec 与构建脚本（**本阶段不产出 exe**） |
+| 打包配置 | `packaging/` | PyInstaller spec、Windows 一键构建 `build_exe.bat`、离线冒烟 `smoke_test.bat` |
+
+当前版本：**1.0.0**（与 `pyproject.toml`、`core/version.py`、UI 标题一致，
+由 `tests/test_version.py` 强制）。
 
 依赖与版本：[`requirements.txt`](../requirements.txt)、[`pyproject.toml`](../pyproject.toml)。
 
@@ -171,8 +174,26 @@ exe 运行（最终交付形态，构建流程见 [packaging_plan](packaging_pla
 
 1. 备份 `config/`、`maps/`、`models/`、`logs/`；
 2. 用新的 `ZDH.exe` 覆盖旧 exe（**不要删除同目录资源文件夹**）；
-3. 双击启动，确认版本号与「当前进度」说明一致；
+3. 双击启动，确认版本号（1.0.0）与「当前进度」说明一致；
 4. 跑 `ZDH.exe --dry-run` 冒烟，再实机。
+
+### 8.1 在 Windows 构建机上生成 1.0.0 exe
+
+```bat
+rem 1) 一键构建（检查 Python 3.13、独立 venv、装依赖、运行 spec、校验产物、算 SHA256）
+packaging\build_exe.bat
+
+rem 2) 离线冒烟（版本/帮助/--offline 自检/配置页启动/日志落盘）
+packaging\smoke_test.bat
+```
+
+- 产物：`dist\ZDH.exe`（onefile），外置资源 `dist\config|maps|docs|models|logs`；
+- 预期体积：约 110–170 MB（不含 YOLO，需实测回填）；
+- SHA256 记录：`dist\ZDH.exe.sha256.txt`，同时打印在构建窗口；
+- 常见错误（缺 VC 运行库、杀软误报、tkinter 缺失等）与完整验收顺序见
+  [packaging_plan](packaging_plan.md) 第 7、8 节。
+
+> Linux 沙箱只能做静态检查与单测，**不能产出 Windows exe**，也没有伪造任何 SHA256。
 
 升级注意：
 
@@ -193,6 +214,8 @@ exe 运行（最终交付形态，构建流程见 [packaging_plan](packaging_pla
 | 离线预演（百倍速） | `python tools/rehearse_humanize.py --hours 8` |
 | 回归单测 | `python -m pytest -q` |
 | 打包静态检查 | `python packaging/build_exe.py --check-only` |
+| Windows 一键构建 exe | `packaging\build_exe.bat`（仅 Windows 构建机） |
+| exe 离线冒烟 | `packaging\smoke_test.bat`（仅 Windows） |
 
 ---
 

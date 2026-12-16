@@ -4,6 +4,8 @@
     python run_bot.py --window-title "MapleStory" --serial-port COM3 --mode standard
     python run_bot.py --dry-run            # 安全演练：不发送任何真实键鼠
     python run_bot.py --config-ui          # 打开五步可视化配置页
+    python run_bot.py --version            # 打印版本号后退出
+    python run_bot.py --offline            # 离线自检（不连接游戏/控制板）后退出
 
 配置加载优先级（从高到低）：
     1. 命令行显式参数（--window-title / --serial-port / --hp-roi 等）；
@@ -96,6 +98,7 @@ from config.vitals import (
     parse_roi,
 )
 from core.contracts import DetectionBox, FramePacket
+from core.version import APP_VERSION, version_text
 from executor.executor import Executor
 from hardware.backend import InputBackend, MockInputBackend
 from hardware.leonardo_serial import (
@@ -1005,9 +1008,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--serial-port", default=None, help="Leonardo 串口，如 COM3")
     parser.add_argument(
+        "--version",
+        action="version",
+        version=version_text(),
+        help="打印版本号后退出",
+    )
+    parser.add_argument(
         "--config-ui",
         action="store_true",
         help="启动五步可视化配置页（tkinter），保存到 config/user_config.json 后退出",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="只做离线自检（依赖/资源/档案/日志路径）后退出，不启动主循环、不连接控制板",
     )
     parser.add_argument(
         "--model",
@@ -1148,6 +1162,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     # 冻结（exe）运行时把工作目录切到 exe 同目录，保证 logs/config/models/maps 外置生效
     ensure_workdir()
+    if args.offline:
+        try:
+            from tools.selfcheck import main as run_selfcheck
+        except ImportError as exc:
+            print(
+                f"[离线自检无法启动] 找不到自检模块：{exc}\n"
+                "请确认 tools/selfcheck.py 与 run_bot.py 在同一程序目录下。",
+                file=sys.stderr,
+            )
+            return 2
+        return run_selfcheck(["--offline", "--log-dir", str(args.log_dir)])
     if args.config_ui:
         if args.config:
             print(
@@ -1165,6 +1190,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return launch_config_ui(DEFAULT_USER_CONFIG_PATH)
     configure_logging(args.log_dir, args.log_retention_days)
+    logger.info("ZDH v%s 启动（Python %s）", APP_VERSION, sys.version.split()[0])
     try:
         options = resolve_launch_options(
             window_title=args.window_title,

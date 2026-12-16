@@ -10,12 +10,12 @@
 
 | 项 | 当前值 | 核对结果 |
 | --- | --- | --- |
-| 项目版本 | `pyproject.toml` → `version = "0.5.0"` | ☐ 已核对；**M7 未递增版本号，交付构建前必须递增并回填本表与签收表** |
+| 项目版本 | `pyproject.toml` → `version = "1.0.0"`；`core/version.py` → `APP_VERSION = "1.0.0"` | ☐ 一致；`tests/test_version.py` 强制 |
 | 代码提交号 | `git rev-parse HEAD` → `______________` | ☐ 已记录到签收表 |
 | 固件版本 | `hardware/leonardo_firmware/leonardo_hid.ino` → `FW_VERSION = "1.1.0"`；主机最低要求 `FIRMWARE_MIN_VERSION=(1,1,0)` | ☐ 两处一致（`tests/test_firmware_handshake.py` 覆盖） |
 | 配置 schema | `user_config.py` / `skill_profile.py` / `physics_profile.py` → `SCHEMA_VERSION = 1` | ☐ 三处一致，改动需迁移说明 |
-| 构建产物 | 本阶段**未构建 exe** | ☐ 最终构建后回填 `dist/ZDH/ZDH.exe` 的 SHA256 与体积 |
-| 文档版本 | M7 验收与移交准备 | ☐ README「当前进度」已更新到 M7 |
+| 构建产物 | 目标路径 `dist/ZDH.exe`（onefile，资源外置）；SHA256 记录在 `dist/ZDH.exe.sha256.txt` | ☐ **本阶段未执行 Windows 构建**；构建后回填 SHA256 与体积 |
+| 文档版本 | 1.0.0 发布打包准备 | ☐ README「当前进度」已更新到 1.0.0 |
 
 > 版本号核查命令：
 > `python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"`
@@ -48,9 +48,11 @@
 
 | 项 | 结论 | 证据 |
 | --- | --- | --- |
-| 全量单元测试 | 通过 | `python -m pytest -q` → 见本次验收报告（2 例 UI smoke 按环境 skip） |
+| 全量单元测试 | 通过 | `python -m pytest -q` → 见本次报告（2 例 UI smoke 按环境 skip） |
+| 版本一致性（1.0.0） | 通过 | `tests/test_version.py`：pyproject / core/version.py / UI 标题 / 文档 |
 | 依赖与打包声明一致性 | 通过 | `tests/test_packaging.py` |
 | 打包 spec 静态检查 | 通过 | `python packaging/build_exe.py --check-only` |
+| Windows 构建/冒烟脚本齐全 | 通过 | `tests/test_version.py` 检查 `build_exe.bat`、`smoke_test.bat`、CI 工作流关键步骤 |
 | 自检工具离线逻辑 | 通过 | `python tools/selfcheck.py --offline`；`tests/test_selfcheck_m7.py` |
 | 长跑分析工具（合成数据） | 通过 | `tests/test_soak_report_m7.py` |
 | 验收文档完整性与链接 | 通过 | `tests/test_acceptance_docs_m7.py` |
@@ -75,7 +77,7 @@
 | 窗口关闭/最小化等待恢复 | ST-04、FI-02、FI-03 | 待实机确认 |
 | 配置页在 Windows 的窗口枚举/抓屏取色/串口测试 | UI-02、UI-03、UI-04 | 待实机确认 |
 | 8h / 24h 长跑（内存/句柄/误急停） | ST-01、ST-02、ST-10、PF-04 | 待实机确认 |
-| exe 构建、体积、冷启动、杀毒误报 | PK-02~PK-08 | 未执行（本阶段不产 exe） |
+| exe 构建、体积、冷启动、杀毒误报 | PK-02~PK-08 | 未执行（需 Windows 构建机运行 `packaging\build_exe.bat`） |
 | 地图/技能/物理档案实测标定 | FN-04、DOC-02 | 待实机确认 |
 
 > 以上任何一项没有证据，就只能在签收表里写「未覆盖」。
@@ -89,9 +91,9 @@
 
 - [ ] 完整链路仅 Windows 可用（`ctypes.windll`、客户区抓屏、全局热键）
 - [ ] 地图/技能/物理档案默认值多为估计，需实机标定
-- [ ] YOLO 权重不随仓库/ exe 分发，缺失时降级「不攻击」
+- [ ] YOLO 权重不随仓库 / exe 分发，缺失时降级「不攻击」
 - [ ] 固件默认 `warn` 策略只告警；`block` 才锁死输入
-- [ ] 未提供 exe（最终构建单独进行）
+- [ ] 未提供 exe 成品（构建包已就绪，需 Windows 构建机执行）
 - [ ] 长跑与故障注入数据尚未在实机采集
 - [ ] 仅限单机使用；不读内存、不注入、不解析封包
 
@@ -113,10 +115,10 @@
 
 | 项 | 结论 |
 | --- | --- |
-| 离线交付物（源码 + 工具 + 文档 + 补丁） | 可交付 ☐ / 不可交付 ☐ |
+| 离线交付物（源码 + 工具 + 文档 + 补丁 + Windows 构建包） | 可交付 ☐ / 不可交付 ☐ |
 | Windows 实机验收 | 已完成 ☐ / 未完成 ☐ |
-| exe 构建 | 已完成 ☐ / 未执行（本阶段不构建）☐ |
-| 阻塞项 | 1）版本号未递增；2）实机验收未执行；3）exe 未构建；4）模型/标定数据未入库 |
-| 备注 | |
+| exe 构建 | 已完成 ☐ / 未执行（需 Windows 构建机）☐ |
+| 阻塞项 | 1）无 Windows 构建机/runner，exe 未产出；2）实机验收未执行；3）模型/标定数据未入库；4）GitHub 工作流需可推送仓库才能运行 |
+| 备注 | 本阶段未伪造 exe 或 SHA256；构建后请回填 `dist/ZDH.exe` 的 SHA256、体积与 smoke 结果 |
 
 > 阻塞项未清空前，对外只能表述为「M7 验收与移交材料已就绪，待 Windows 实机验收」。

@@ -1,0 +1,111 @@
+name: Windows 构建 ZDH.exe
+
+# 实际运行前提（缺一不可，当前环境不满足，未在此实际执行）：
+#   1) 仓库已推送到 GitHub，且该仓库的 Actions 已启用；
+#   2) 有可用的 windows-latest runner（公共仓库免费，私有仓库消耗 Actions 额度）；
+#   3) 具备推送权限（workflow_dispatch 需要仓库写权限，tag 触发需要能推送 tag）。
+#
+# 触发方式：手动 Run workflow，或推送形如 v1.0.0 的 tag。
+# 不在每次 push 时构建 exe，避免产生未经实机冒烟的非正式产物。
+#
+# 说明：GitHub Actions 的 Windows runner 没有交互式桌面会话，
+# 配置页（--config-ui）无法在 CI 中真正弹窗；配置页启动检查由
+# packaging/smoke_test.bat 在本地 Windows 桌面执行。
+
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        description: "本次构建说明（例如：1.0.0 首次正式构建）"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Windows 构建与离线冒烟（Python 3.13）
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.13（启用 pip 缓存）
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            pyproject.toml
+
+      - name: 安装依赖（核心 + dev + build）
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,build]"
+
+      - name: 全量单元测试（Linux 已通过，这里验证 Windows 纯逻辑同样通过）
+        run: python -m pytest -q
+
+      - name: 打包静态检查（spec 语法与关键节点）
+        run: python packaging/build_exe.py --check-only
+
+      - name: 构建单文件 exe（onefile + 资源外置）
+        run: python packaging/build_exe.py
+
+      - name: 校验产物并计算 SHA256
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/ZDH.exe")) {
+            Write-Error "构建结束但未生成 dist/ZDH.exe"
+            exit 1
+          }
+          $exe = Get-Item "dist/ZDH.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe.FullName).Hash.ToLower()
+          "$hash  ZDH.exe" | Set-Content -Encoding ASCII -LiteralPath "dist/ZDH.exe.sha256.txt"
+          Write-Host "产物：$($exe.FullName)"
+          Write-Host "大小：$($exe.Length) 字节"
+          Write-Host "SHA256：$hash"
+          Write-Output "### ZDH.exe 构建信息" | Out-File -Encoding UTF8 -Append $env:GITHUB_STEP_SUMMARY
+          Write-Output "- 提交：${{ github.sha }}" | Out-File -Encoding UTF8 -Append $env:GITHUB_STEP_SUMMARY
+          Write-Output "- 大小：$($exe.Length) 字节" | Out-File -Encoding UTF8 -Append $env:GITHUB_STEP_SUMMARY
+          Write-Output "- SHA256：$hash" | Out-File -Encoding UTF8 -Append $env:GITHUB_STEP_SUMMARY
+
+      - name: 离线冒烟（不含需要交互桌面的配置页弹窗）
+        shell: pwsh
+        run: |
+          $exe = "dist/ZDH.exe"
+          $version = & $exe --version
+          if ($LASTEXITCODE -ne 0) { Write-Error "--version 退出码 $LASTEXITCODE"; exit 1 }
+          if ($version -notmatch "1\.0\.0") { Write-Error "--version 输出不含 1.0.0：$version"; exit 1 }
+          & $exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { Write-Error "--help 退出码 $LASTEXITCODE"; exit 1 }
+          Push-Location dist
+          & ".\ZDH.exe" --offline
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { Write-Error "--offline 退出码 $code（存在 FAIL 项）"; exit 1 }
+          Write-Host "离线冒烟通过：版本、帮助、离线自检"
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: zdh-windows-x64
+          path: |
+            dist/ZDH.exe
+            dist/ZDH.exe.sha256.txt
+            dist/config/
+            dist/maps/
+            dist/docs/
+          if-no-files-found: error
+          retention-days: 14

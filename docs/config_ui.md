@@ -22,7 +22,7 @@ python run_bot.py --config-ui
 python tools\config_ui.py
 ```
 
-稍等片刻会出现「ZDH 配置向导（5 步完成）」窗口。窗口底部始终有：
+稍等片刻会出现「ZDH 配置向导 v1.0.0（5 步完成）」窗口。窗口底部始终有：
 **恢复默认 / 上一步 / 下一步 / 保存配置 / 关闭**。
 
 > 如果双击 exe 启动，配置页会在程序同目录读写 `config/user_config.json`。

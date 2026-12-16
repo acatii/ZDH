@@ -34,6 +34,7 @@ from config.user_config import (
     save_user_config,
 )
 from config.vitals import VitalsProfile, parse_hsv_range, parse_roi
+from core.version import APP_VERSION
 
 try:  # tkinter 是标准库，但部分 Linux 发行版拆成可选包，缺失时必须能降级
     import tkinter as tk
@@ -64,6 +65,8 @@ STEP_HINTS: tuple[str, ...] = (
     "设置喝药阈值、紧急血量与检测间隔；紧急血量必须低于喝药阈值。",
 )
 PERCENT_LABEL_HINT = "按百分数填写，例如 45 表示 45%"
+#: 窗口标题（含版本号，便于用户报障时确认版本）
+WINDOW_TITLE = f"ZDH 配置向导 v{APP_VERSION}（5 步完成）"
 
 
 def tkinter_available() -> tuple[bool, str]:
@@ -483,7 +486,7 @@ class ConfigWizard:
     # ---------- 布局 ----------
 
     def _build_layout(self) -> None:
-        self.root.title("ZDH 配置向导（5 步完成）")
+        self.root.title(WINDOW_TITLE)
         self.root.geometry("820x620")
         self.root.minsize(720, 540)
 
@@ -1166,7 +1169,7 @@ def main(argv: list[str] | None = None) -> int:
     """允许 `python tools/config_ui.py` 直接启动配置页。"""
     import argparse
 
-    parser = argparse.ArgumentParser(description="ZDH 五步配置向导（tkinter）")
+    parser = argparse.ArgumentParser(description=f"{WINDOW_TITLE}（tkinter）")
     parser.add_argument(
         "--config",
         default=str(DEFAULT_USER_CONFIG_PATH),
