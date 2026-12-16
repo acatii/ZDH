@@ -66,7 +66,7 @@ pip install -e ".[yolo]"
 
 | 热键 | 作用 |
 | --- | --- |
-| F9 | 暂停 / 恢复挂机（物理急停锁存时按 F9 解除并恢复） |
+| F9 | 暂停 / 恢复挂机（急停锁存时按 F9 解除并恢复；1.3.0 固件已无物理急停，仅旧固件的 `E:physical_estop` 会进锁存） |
 | F10 | 优雅退出（收尾释放所有按键） |
 | F11 | 手动抓拍黑匣子 |
 | F12 | 瞬时急停：立即全释放并停止主循环 |
@@ -153,6 +153,6 @@ python tools/soak_report.py --log-dir logs --require-hours 8 --out reports/soak_
   首次使用请按 `docs/calibration_guide.md` 实测。
 - **YOLO 权重不随仓库分发**：`models/` 缺失时降级为模板匹配或「不攻击」。
 - **长跑与故障注入尚无实机数据**：流程与判定标准已就绪，记录默认「待实机确认」。
-- 固件刷机、物理急停按钮、串口时序等硬件相关步骤尚未在真实 Leonardo 上逐条验证，
-  详见 [firmware_flashing](docs/firmware_flashing.md) 第 7 节。
+- 固件刷机、串口时序、主机静默 400ms 自动全释放等硬件相关步骤尚未在真实 Leonardo 上逐条验证
+  （1.3.0 固件已移除物理急停，无急停按钮需要验证），详见 [firmware_flashing](docs/firmware_flashing.md) 第 7 节。
 - 本工具仅用于单机环境，请自行确认使用场景的合规性；不提供任何规避检测类能力。

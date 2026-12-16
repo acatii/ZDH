@@ -170,7 +170,7 @@ dist\ZDH.exe.sha256.txt   ← 内容形如：<64 位小写十六进制>  ZDH.exe
 3. `ZDH.exe --dry-run` 跑安全演练，确认 `logs/bot.log` 有中文日志；
 4. `ZDH.exe --config-ui` 完成窗口/串口/血蓝/地图/阈值配置并保存；
 5. 接 Leonardo：`ZDH.exe --serial-port COMx`，日志出现「固件握手成功：控制板 v1.1.0」；
-6. F9 暂停/恢复、F10 优雅退出、F11 抓拍、F12 急停、物理急停逐项验证；
+6. F9 暂停/恢复、F10 优雅退出、F11 抓拍、F12 软急停逐项验证（1.3.0 固件已无物理急停，不再验证急停按钮）；
 7. 删除 `models/`、`maps/`、`config/` 分别验证中文降级提示且不崩溃；
 8. 8h 长跑与故障注入按 [acceptance/README](../acceptance/README.md) 执行；
 9. 把第 6 节要求的四项材料回填到 [release_checklist](../acceptance/release_checklist.md) 与

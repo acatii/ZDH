@@ -66,7 +66,7 @@
 - [移交手册](handover.md)：完整上手顺序（安装 → 首次配置 → 运行 → 换图 → 升级）
 - [配置页](config_ui.md)：不想手改 JSON 时用向导填血蓝/地图/技能
 - [地图 Schema](map_schema.md)：地图字段与 `map_override` 写法
-- [固件刷机](firmware_flashing.md)：串口与物理急停硬件步骤
+- [固件刷机](firmware_flashing.md)：串口刷机步骤（1.3.0 起已无物理急停接线，板子只需插 USB）
 - [已知限制](known_limits.md)：哪些标定项属于「待实机确认」
 - 标定后体检：`python tools/selfcheck.py --offline`（技能/物理/地图三项会给出中文结论）
 - 验收标准：`../acceptance/checklist.md` 的 FN-03/FN-04/FN-05 与 DOC-02
