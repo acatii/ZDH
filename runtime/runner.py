@@ -43,6 +43,10 @@ DEFAULT_STALE_AFTER_SEC = 1.0
 DEFAULT_STEP_INTERVAL_SEC = 0.03
 SLOW_STEP_MS = 35.0
 DEFAULT_LOG_DEDUP_SEC = 5.0
+STATS_INTERVAL_SEC = 1.0
+DEFAULT_SUSTAINED_SLOW_SEC = 2.0
+DEFAULT_MAX_SLOW_INTERVAL_SCALE = 8.0
+STATS_MAX_SAMPLES = 2048
 
 
 class PerceptionAdapter(Protocol):
@@ -52,6 +56,69 @@ class PerceptionAdapter(Protocol):
         self, frame: FramePacket | None, last_holds: frozenset[str], now: float
     ) -> WorldSnapshot:
         """把当前帧融合为只读世界状态；帧缺失时必须给出显式降级快照。"""
+
+
+class _StepStats:
+    """1 秒窗口聚合统计：把逐帧日志压成一行 FPS / P95，控制长跑日志体积。
+
+    只在内存里累加，不落盘、不阻塞；窗口到达 STATS_INTERVAL_SEC 时返回摘要文本，
+    由调用方决定日志级别（默认 INFO，一行/秒）。
+    """
+
+    def __init__(self, interval_sec: float = STATS_INTERVAL_SEC) -> None:
+        if interval_sec <= 0:
+            raise ValueError(f"统计窗口必须为正：{interval_sec}")
+        self._interval_sec = float(interval_sec)
+        self._window_start: float | None = None
+        self._frames = 0
+        self._steps_ms: list[float] = []
+        self._target_sum = 0
+        self._target_max = 0
+        self._intents: dict[str, int] = {}
+
+    def record(
+        self, now: float, step_ms: float, target_count: int, intent_type: str
+    ) -> str | None:
+        """记录一帧；窗口满 1 秒时返回聚合摘要，否则返回 None。"""
+        timestamp = float(now)
+        if self._window_start is None:
+            self._window_start = timestamp
+        self._frames += 1
+        if len(self._steps_ms) < STATS_MAX_SAMPLES:
+            self._steps_ms.append(float(step_ms))
+        self._target_sum += int(target_count)
+        self._target_max = max(self._target_max, int(target_count))
+        self._intents[intent_type] = self._intents.get(intent_type, 0) + 1
+
+        elapsed = timestamp - self._window_start
+        if elapsed < self._interval_sec:
+            return None
+        summary = self._format(elapsed)
+        self._reset(timestamp)
+        return summary
+
+    def _format(self, elapsed: float) -> str:
+        frames = self._frames
+        samples = sorted(self._steps_ms)
+        p95 = samples[min(len(samples) - 1, int(round(0.95 * (len(samples) - 1))))] if samples else 0.0
+        avg = sum(samples) / len(samples) if samples else 0.0
+        peak = samples[-1] if samples else 0.0
+        fps = frames / elapsed if elapsed > 0 else 0.0
+        intents = ",".join(f"{key}={value}" for key, value in sorted(self._intents.items()))
+        target_avg = self._target_sum / frames if frames else 0.0
+        return (
+            f"运行统计 {elapsed:.1f}s frames={frames} fps={fps:.1f} "
+            f"step_ms(avg={avg:.1f} p95={p95:.1f} max={peak:.1f}) "
+            f"targets(avg={target_avg:.1f} max={self._target_max}) intents[{intents}]"
+        )
+
+    def _reset(self, now: float) -> None:
+        self._window_start = now
+        self._frames = 0
+        self._steps_ms.clear()
+        self._target_sum = 0
+        self._target_max = 0
+        self._intents.clear()
 
 
 class DefaultPerceptionAdapter:
@@ -218,7 +285,8 @@ class DefaultPerceptionAdapter:
         configured = False
         if self._hp_roi is not None and self._hp_hsv_range is not None:
             configured = True
-            self._update_hp_state(read_bar_ratio(frame, self._hp_roi, self._hp_hsv_range))
+            hp = read_bar_ratio(frame, self._hp_roi, self._hp_hsv_range)
+            self._update_hp_state(hp, frame=frame)
         if self._mp_roi is not None and self._mp_hsv_range is not None:
             configured = True
             mp = read_bar_ratio(frame, self._mp_roi, self._mp_hsv_range)
@@ -232,22 +300,35 @@ class DefaultPerceptionAdapter:
         reader = getattr(self._bars, "read", None)
         if not callable(reader):
             logger.debug("血蓝检测器缺少 read(frame) 接口，标记血量未知")
-            self._update_hp_state(None)
+            self._update_hp_state(None, frame=frame)
             return
         result = reader(frame)
         if result is None:
             logger.debug("本帧血蓝读取失效，标记血量未知（上一帧 mp=%.2f）", self._last_mp)
-            self._update_hp_state(None)
+            self._update_hp_state(None, frame=frame)
             return
         hp, mp = float(result[0]), float(result[1])
-        self._update_hp_state(hp)
+        self._update_hp_state(hp, frame=frame)
         self._last_mp = min(1.0, max(0.0, mp))
 
-    def _update_hp_state(self, hp: float | None) -> None:
-        """维护血量已知标记，并在已知/未知切换边沿打日志防刷屏。"""
+    def _update_hp_state(
+        self, hp: float | None, frame: FramePacket | None = None
+    ) -> None:
+        """维护血量已知标记，并在已知/未知切换边沿打日志防刷屏。
+
+        未知时给出可直接照抄的校准命令（含当前帧尺寸），避免用户只看到静默急停。
+        """
         if hp is None:
             if not self._hp_unknown_logged:
-                logger.warning("血量未知：无法读取血条，停止输出保护")
+                size = "未知" if frame is None else f"{frame.width}x{frame.height}"
+                logger.warning(
+                    "血量未知：无法从 ROI %s 读取血条，已停止输出保护。"
+                    "请按当前画面尺寸 %s 校准血蓝 ROI/HSV："
+                    "--hp-roi x,y,w,h --hp-hsv h,s,v,h,s,v"
+                    " 或 --config config/default_bot.json",
+                    self._hp_roi,
+                    size,
+                )
                 self._hp_unknown_logged = True
             self._hp_known = False
             self._last_hp = -1.0
@@ -262,7 +343,7 @@ class DefaultPerceptionAdapter:
         if self._target_detector is None:
             return ()
         boxes = tuple(self._target_detector(frame))
-        logger.info("识别到目标数量 targets=%d", len(boxes))
+        logger.debug("识别到目标数量 targets=%d", len(boxes))
         return boxes
 
     def _probe_lie(self, frame: FramePacket | None, now: float) -> bool:
@@ -333,9 +414,19 @@ class BotRunner:
         manual_dump_probe: Callable[[], bool] | None = None,
         periodic_dump_interval_sec: float | None = None,
         dump_cooldown_sec: float = DEFAULT_DUMP_COOLDOWN_SEC,
+        estop_alert: Callable[[str], None] | None = None,
+        slow_step_ms: float = SLOW_STEP_MS,
+        sustained_slow_sec: float = DEFAULT_SUSTAINED_SLOW_SEC,
+        max_slow_interval_scale: float = DEFAULT_MAX_SLOW_INTERVAL_SCALE,
     ) -> None:
         if dump_cooldown_sec < 0:
             raise ValueError(f"黑匣子落盘冷却不得为负：{dump_cooldown_sec}")
+        if slow_step_ms <= 0:
+            raise ValueError(f"慢帧阈值必须为正：{slow_step_ms}")
+        if sustained_slow_sec <= 0:
+            raise ValueError(f"持续慢帧判定时长必须为正：{sustained_slow_sec}")
+        if max_slow_interval_scale < 1.0:
+            raise ValueError(f"降频倍率上限不得小于 1：{max_slow_interval_scale}")
 
         self._frame_source = frame_source
         self._arbiter = arbiter
@@ -354,6 +445,7 @@ class BotRunner:
         self._lie_detect_probe = lie_detect_probe
         self._lie_alert = lie_alert
         self._blind_alert = blind_alert
+        self._estop_alert = estop_alert
         self._manual_pause_probe = manual_pause_probe
         self._manual_dump_probe = manual_dump_probe
         self._periodic_dump_interval_sec = (
@@ -375,9 +467,39 @@ class BotRunner:
         self._last_snapshot: WorldSnapshot | None = None
         self._last_step_ms = 0.0
 
+        # 物理急停锁存：可跨线程调用，主线程负责清理瞬态并让权
+        self._estop_lock = threading.Lock()
+        self._estop_latched = False
+        self._estop_reason = ""
+        self._estop_entered = False
+        self._resume_pending = False
+
+        # 慢帧分级：先降频，持续超时才停手
+        self._stats = _StepStats()
+        self._slow_step_ms = float(slow_step_ms)
+        self._sustained_slow_sec = float(sustained_slow_sec)
+        self._max_slow_interval_scale = float(max_slow_interval_scale)
+        self._slow_interval_scale = 1.0
+        self._slow_since: float | None = None
+
     @property
     def is_running(self) -> bool:
         return not self._stop_event.is_set()
+
+    @property
+    def is_estopped(self) -> bool:
+        with self._estop_lock:
+            return self._estop_latched
+
+    @property
+    def estop_reason(self) -> str:
+        with self._estop_lock:
+            return self._estop_reason
+
+    @property
+    def step_interval_scale(self) -> float:
+        """当前降频倍率（1.0 表示正常步频），供测试与自检。"""
+        return self._slow_interval_scale
 
     # ---------------- 单步闭环 ----------------
 
@@ -401,17 +523,108 @@ class BotRunner:
             # 窗口丢失等待期间：只喂狗，不刷帧日志、不再下发任何指令
             return snapshot, intent, cmd
 
-        logger.info(
+        logger.debug(
             "帧处理完成 step_ms=%.2f targets=%d intent=%s reason=%s",
             step_ms,
             len(snapshot.targets),
             intent.intent_type,
             intent.reason,
         )
-        if step_ms > SLOW_STEP_MS:
-            logger.debug("本帧耗时超过步长周期：step_ms=%.2f (>%.0f)", step_ms, SLOW_STEP_MS)
+        summary = self._stats.record(
+            timestamp, step_ms, len(snapshot.targets), intent.intent_type
+        )
+        if summary is not None:
+            logger.info("%s", summary)
         self._handle_frame_outcome(snapshot, intent, cmd, timestamp, entered_lie, step_ms)
+        self._update_slow_mode(timestamp, step_ms)
         return snapshot, intent, cmd
+
+    def _update_slow_mode(self, now: float, step_ms: float) -> None:
+        """慢帧分级：单帧超阈值只降频并告警；持续超时才停手保护。
+
+        与看门狗软/硬超时配合：软超时只记录不松手，避免每帧松手→下帧重按抖动。
+        """
+        if step_ms <= self._slow_step_ms:
+            if self._slow_since is not None:
+                self._slow_since = None
+                self._slow_interval_scale = 1.0
+                logger.info("慢帧已恢复：step_ms=%.1f，恢复正常步频", step_ms)
+            return
+
+        first_slow = self._slow_since is None
+        if first_slow:
+            self._slow_since = float(now)
+        self._slow_interval_scale = min(
+            self._max_slow_interval_scale,
+            max(2.0, self._slow_interval_scale * 2.0),
+        )
+        if first_slow:
+            self._log_dedup(
+                logging.WARNING,
+                "slow_frame",
+                "检测到慢帧 step_ms=%.1f (>%.0f)：先降频到 %.1fx 并延长看门狗宽限，暂不松手",
+                step_ms,
+                self._slow_step_ms,
+                self._slow_interval_scale,
+            )
+            return
+
+        sustained = float(now) - self._slow_since
+        if sustained < self._sustained_slow_sec:
+            return
+        with self._estop_lock:
+            if self._estop_latched:
+                return
+            self._estop_latched = True
+            self._estop_reason = (
+                f"慢帧持续 {sustained:.1f}s（step_ms={step_ms:.1f}），停手保护"
+            )
+            reason = self._estop_reason
+        logger.error("%s", reason)
+        self._watchdog.trigger_estop(reason)
+        try:
+            self._backend.release_all()
+        except Exception:  # 硬件边界失败必须显式上报，但仍要停止主循环
+            logger.exception("慢帧停手保护全释放失败")
+        self._notify_estop_alert(reason)
+        self.stop()
+
+    # ---------------- 物理急停 ----------------
+
+    def request_estop(self, reason: str) -> bool:
+        """任意线程可调用的急停入口：锁存、全释放、停心跳并告警。
+
+        只做线程安全的最小动作（置位 + 硬件全释放），执行/裁决瞬态的清理交给主线程
+        下一帧完成，避免跨线程改动状态机。返回是否为首次锁存。
+        """
+        message = str(reason) or "未提供急停原因"
+        with self._estop_lock:
+            if self._estop_latched:
+                logger.debug("急停已锁存，忽略重复请求：%s", message)
+                return False
+            self._estop_latched = True
+            self._estop_reason = message
+        logger.error("收到物理急停，立即全释放并停止输出：%s", message)
+        try:
+            self._backend.release_all()
+        except Exception:  # 硬件边界失败必须显式上报，且仍保持急停锁存
+            logger.exception("物理急停全释放失败")
+        self._watchdog.trigger_estop(message)
+        self._notify_estop_alert(message)
+        return True
+
+    def clear_estop(self, reason: str = "人工恢复") -> bool:
+        """解除急停锁存并恢复心跳；返回此前是否处于急停。"""
+        with self._estop_lock:
+            if not self._estop_latched:
+                return False
+            self._estop_latched = False
+            self._estop_reason = ""
+        self._resume_pending = True
+        self._watchdog.clear_estop()
+        self._watchdog.feed_main_loop()
+        logger.warning("急停已解除（%s），下一帧清理瞬态并恢复挂机", reason)
+        return True
 
     def _log_dedup(
         self,
@@ -465,7 +678,20 @@ class BotRunner:
     ) -> tuple[WorldSnapshot, ActionIntent, InputCommand, float, bool, bool]:
         timestamp = time.monotonic() if now is None else float(now)
 
-        if self._manual_pause_active():
+        # 每帧只轮询一次热键：既驱动人工暂停，也保证急停锁存期 F10 退出仍生效。
+        probe = self._manual_pause_probe
+        paused = bool(probe()) if probe is not None else False
+
+        if self._estop_latched:
+            return self._step_estopped(timestamp)
+
+        if self._resume_pending:
+            self._resume_pending = False
+            self._estop_entered = False
+            self._clear_transient_state()
+            logger.warning("急停解除后恢复挂机：已清理瞬态并重锚定位")
+
+        if paused:
             snapshot, intent, cmd = self._step_manual_pause(timestamp)
             return snapshot, intent, cmd, timestamp, False, False
         if self._manual_paused:
@@ -556,10 +782,6 @@ class BotRunner:
         self._watchdog.feed_main_loop()
         return snapshot, intent, cmd, timestamp, False, False
 
-    def _manual_pause_active(self) -> bool:
-        probe = self._manual_pause_probe
-        return probe is not None and bool(probe())
-
     def _step_manual_pause(
         self, now: float
     ) -> tuple[WorldSnapshot, ActionIntent, InputCommand]:
@@ -586,6 +808,42 @@ class BotRunner:
         if self._blackbox is not None:
             self._blackbox.record(snapshot, intent, cmd)
         return snapshot, intent, cmd
+
+    def _step_estopped(
+        self, timestamp: float
+    ) -> tuple[WorldSnapshot, ActionIntent, InputCommand, float, bool, bool]:
+        """急停锁存期间：不读帧、不做视觉、不再下发任何按键，只保持让权与喂狗。"""
+        if not self._estop_entered:
+            self._estop_entered = True
+            self._clear_transient_state()
+            logger.error("急停锁存中：停止一切输出，等待 F9 或人工解除（%s）", self._estop_reason)
+
+        snapshot = self._last_snapshot
+        if snapshot is None:
+            snapshot = self._placeholder_snapshot(timestamp)
+        else:
+            snapshot = replace(snapshot, captured_at=float(timestamp), frame_stale=False)
+        self._last_snapshot = snapshot
+
+        intent = ActionIntent(
+            P3_YIELD,
+            "yield",
+            None,
+            None,
+            None,
+            True,
+            False,
+            (),
+            f"急停锁存：{self._estop_reason}",
+        )
+        # release_all=False：急停入口已全释放，锁存期内不要每帧重发 R 刷串口
+        cmd = InputCommand(frozenset(), (), False, timestamp)
+        self._backend.apply_command(cmd)
+        self._watchdog.feed_main_loop()
+        if self._blackbox is not None:
+            self._blackbox.record(snapshot, intent, cmd)
+        logger.debug("急停锁存中：保持让权，不输出键鼠")
+        return snapshot, intent, cmd, timestamp, False, False
 
     def _placeholder_snapshot(self, now: float) -> WorldSnapshot:
         locator = self._locator
@@ -631,6 +889,15 @@ class BotRunner:
             alert(reason)
         except Exception:  # 提醒属外部边界，失败只上报不得打断主循环
             logger.exception("盲区停手提醒回调异常")
+
+    def _notify_estop_alert(self, reason: str) -> None:
+        alert = self._estop_alert
+        if alert is None:
+            return
+        try:
+            alert(reason)
+        except Exception:  # 提醒属外部边界，失败只上报不得打断主循环
+            logger.exception("急停桌面提醒回调异常")
 
     def _sleep_yield_snapshot(self, now: float) -> WorldSnapshot | None:
         """测谎接管期内省算力：跳过读帧与重型视觉，复用上一帧快照推进让权。
@@ -732,8 +999,12 @@ class BotRunner:
         return True
 
     def _wait_next(self, step_interval_sec: float) -> None:
-        """分段等待到下一帧截止时间，单次阻塞不超过 20ms（铁律 3）。"""
-        deadline = time.monotonic() + step_interval_sec
+        """分段等待到下一帧截止时间，单次阻塞不超过 20ms（铁律 3）。
+
+        慢帧分级降频在这里生效：慢帧期间按倍率拉长步间隔，优先保住主循环节流。
+        """
+        interval = max(0.0, float(step_interval_sec)) * self._slow_interval_scale
+        deadline = time.monotonic() + interval
         while not self._stop_event.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:

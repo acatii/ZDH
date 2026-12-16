@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 
 import cv2
@@ -187,7 +188,7 @@ def test_build_runner_logs_target_count_with_custom_detector(tmp_path, caplog):
         blackbox_dir=tmp_path,
     )
 
-    with caplog.at_level(logging.INFO, logger="runtime.runner"):
+    with caplog.at_level(logging.DEBUG, logger="runtime.runner"):
         runner.run(max_steps=2, step_interval_sec=0.005)
 
     messages = [record.getMessage() for record in caplog.records]
@@ -294,6 +295,7 @@ def test_configure_logging_writes_structured_frame_log(tmp_path):
             blackbox_dir=tmp_path / "blackbox",
         )
         runner.step_once(now=1.0)
+        runner.step_once(now=2.2)
 
         for handler in root.handlers:
             handler.flush()
@@ -305,9 +307,8 @@ def test_configure_logging_writes_structured_frame_log(tmp_path):
             handler.close()
 
     assert (tmp_path / "bot.log").exists()
-    assert "step_ms=" in content
-    assert "targets=" in content
-    assert "reason=" in content
+    assert "运行统计" in content
+    assert "fps=" in content and "p95=" in content
 
 
 # ---------------- F12 瞬时急停与权限自检 ----------------
@@ -371,3 +372,111 @@ def test_check_hotkey_accessibility_warns_without_admin():
     assert ok is False
     assert "管理员" in message
     assert "F9/F10/F12" in message
+
+
+# ---------------- 热键线程安全与恢复回调 ----------------
+
+def test_hotkey_concurrent_polls_toggle_only_once():
+    pressed = {VK_F9: True}
+    hotkeys = HotkeyToggle(key_down_fn=lambda vk: pressed.get(vk, False))
+
+    threads = [
+        threading.Thread(target=lambda: [hotkeys.poll() for _ in range(300)])
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert hotkeys.is_paused is True, "并发轮询不得重复触发暂停/恢复切换"
+
+
+def test_hotkey_force_pause_then_f9_fires_resume_once():
+    pressed = {VK_F9: False}
+    resumed: list[str] = []
+    hotkeys = HotkeyToggle(
+        key_down_fn=lambda vk: pressed.get(vk, False), on_resume=lambda: resumed.append("r")
+    )
+
+    hotkeys.force_pause()
+    assert hotkeys.is_paused is True
+
+    pressed[VK_F9] = True
+    hotkeys.poll()
+    hotkeys.poll()  # 长按只算一次
+    assert hotkeys.is_paused is False
+    assert resumed == ["r"]
+
+    pressed[VK_F9] = False
+    hotkeys.poll()
+    pressed[VK_F9] = True
+    hotkeys.poll()  # 第二次按下是暂停，不应触发恢复
+    assert hotkeys.is_paused is True
+    assert resumed == ["r"]
+
+    pressed[VK_F9] = False
+    hotkeys.poll()
+    pressed[VK_F9] = True
+    hotkeys.poll()  # 第二次恢复
+    assert hotkeys.is_paused is False
+    assert resumed == ["r", "r"]
+
+
+def test_f12_handler_uses_public_request_estop_and_stops():
+    calls: list[str] = []
+
+    class _StubRunner:
+        def request_estop(self, reason: str) -> bool:
+            calls.append(reason)
+            return True
+
+        def stop(self) -> None:
+            calls.append("stop")
+
+    handler = run_bot._make_estop_handler({"runner": _StubRunner()})
+    handler()
+
+    assert calls[0].startswith("F12")
+    assert calls[-1] == "stop"
+
+
+def test_f9_resume_handler_clears_estop():
+    calls: list[str] = []
+
+    class _StubRunner:
+        def clear_estop(self, reason: str = "") -> bool:
+            calls.append(reason)
+            return True
+
+    run_bot._make_resume_handler({"runner": _StubRunner()})()
+    assert calls and "F9" in calls[0]
+
+
+def test_build_runner_wires_physical_estop_relay(tmp_path, monkeypatch):
+    captured: dict[str, object] = {}
+
+    class _FakeSerialBackend(MockInputBackend):
+        def __init__(self, port, on_physical_estop=None) -> None:
+            super().__init__()
+            captured["callback"] = on_physical_estop
+
+    monkeypatch.setattr(run_bot, "LeonardoSerialBackend", _FakeSerialBackend)
+    runner = run_bot.build_runner(
+        dry_run=False,
+        serial_port="COM_TEST",
+        frame_source=_FakeSource(),
+        perceiver=_StubPerceiver(),
+        blackbox_dir=tmp_path,
+    )
+
+    runner.step_once(now=1.0)
+    assert runner._backend.held_keys == frozenset({"right"})
+
+    callback = captured["callback"]
+    assert callable(callback), "build_runner 必须把物理急停回调接到后端"
+    callback("E:physical_estop")
+
+    assert runner.is_estopped is True
+    assert runner._backend.held_keys == frozenset(), "物理急停必须清空持键缓存"
+    assert ("RELEASE_ALL",) in runner._backend.events
