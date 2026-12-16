@@ -139,6 +139,83 @@ def test_heartbeat_and_close_are_raw_events():
     assert backend.held_keys == frozenset()
 
 
+# ---------------- 输入锁分层：muted / stopped ----------------
+
+def test_muted_suppresses_normal_output_but_keeps_safety_release():
+    backend = MockInputBackend()
+    backend.apply_command(_cmd({"right"}))
+
+    backend.mute()
+    assert backend.is_muted is True
+    assert backend.held_keys == frozenset(), "静音时必须先释放当前持键"
+    assert backend.events[-1] == ("RELEASE_ALL",)
+
+    mark = len(backend.events)
+    backend.apply_command(_cmd({"right"}, pulses=(("1", 50),)))
+    assert backend.events[mark:] == [], "静音期不得再发普通按键/脉冲"
+    assert backend.held_keys == frozenset()
+
+    backend.release_all()
+    assert backend.events[-1] == ("RELEASE_ALL",), "静音不得阻断安全全释放"
+
+    backend.unmute()
+    backend.apply_command(_cmd({"right"}))
+    assert backend.events[-1] == ("DOWN", "right")
+
+
+def test_stopped_is_hard_lock_only_explicit_clear_releases_it():
+    backend = MockInputBackend()
+    backend.apply_command(_cmd({"right"}))
+
+    backend.lock("F12 急停")
+    assert backend.is_stopped is True
+    assert backend.stop_reason == "F12 急停"
+    assert backend.events[-1] == ("RELEASE_ALL",)
+    assert backend.held_keys == frozenset()
+
+    mark = len(backend.events)
+    backend.apply_command(_cmd({"left"}, pulses=(("1", 50),)))
+    assert backend.events[mark:] == [], "stopped 硬锁必须拒绝普通输出"
+
+    backend.unmute()  # 普通恢复/测谎退出路径
+    assert backend.is_stopped is True, "unmute 绝不得解除 stopped"
+    backend.apply_command(_cmd({"right"}))
+    assert backend.events[mark:] == [], "普通恢复路径不得自动解除硬锁"
+
+    backend.clear_stop("F9 显式恢复")
+    backend.apply_command(_cmd({"right"}))
+    assert backend.is_stopped is False
+    assert backend.events[-1] == ("DOWN", "right")
+
+
+def test_lock_sets_stopped_before_release_all():
+    observed: list[bool] = []
+
+    class _ProbeBackend(MockInputBackend):
+        def _raw_release_all(self) -> None:
+            observed.append(self.is_stopped)
+            super()._raw_release_all()
+
+    backend = _ProbeBackend()
+    backend.lock("estop")
+
+    assert observed == [True], "lock 必须先置 stopped 再全释放"
+
+
+def test_estop_release_pierces_muted_lock():
+    backend = MockInputBackend()
+    backend.mute()
+    mark = len(backend.events)
+
+    backend.lock("F12 急停")
+    backend.release_all()
+
+    assert backend.is_muted is True, "急停不得误清静音层"
+    assert backend.is_stopped is True
+    after = backend.events[mark:]
+    assert after.count(("RELEASE_ALL",)) == 2, "静音状态下急停仍必须全释放"
+
+
 def test_serial_protocol_lines_are_exact():
     fake = FakeSerial()
     backend = LeonardoSerialBackend(port="COM_TEST", serial_port=fake)
