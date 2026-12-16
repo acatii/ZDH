@@ -998,11 +998,13 @@ class ConfigWizard:
         ).pack(anchor="w", padx=8, pady=(0, 8))
 
     def _photo_from_bgr(self, image: np.ndarray) -> Any:
-        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        height, width = rgb.shape[:2]
-        header = f"P6\n{width} {height}\n255\n".encode("ascii")
-        encoded = base64.b64encode(header + rgb.tobytes()).decode("ascii")
-        return self._tk.PhotoImage(data=encoded, format="PPM")
+        # Tk 的 -data 选项只对 GIF/PNG 支持 base64，PPM 必须传原始二进制，
+        # 因此统一走 PNG 编码，避免 Windows 上出现「couldn't recognize image data」。
+        ok, buffer = cv2.imencode(".png", image)
+        if not ok:
+            raise RuntimeError("图像编码为 PNG 失败，无法生成预览")
+        encoded = base64.b64encode(buffer.tobytes()).decode("ascii")
+        return self._tk.PhotoImage(data=encoded, format="png")
 
     def _preview_start(self, canvas: Any, event: Any) -> None:
         self._preview_anchor = (int(event.x), int(event.y))

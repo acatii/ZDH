@@ -151,8 +151,9 @@ def test_build_runner_loads_default_map_skills_and_physics(tmp_path):
     assert context.pixel_scale_x == pytest.approx(physics.pixel_scale)
     assert context.obs_lag_sec == pytest.approx(physics.obs_lag)
     assert runner._executor._obs_lag_sec == pytest.approx(physics.obs_lag)
-    assert len(context.skills.attacks) == 4, "默认必须加载真实技能档案而非占位单技能"
+    assert len(context.skills.attacks) == 3, "默认必须加载真实技能档案而非占位单技能"
     assert context.skills.attack("slash") is not None
+    assert context.skills.attack("slash").key == "1", "普通攻击必须用实机键位 1"
 
 
 def test_build_runner_degrades_when_default_skill_file_missing(tmp_path, caplog, monkeypatch):

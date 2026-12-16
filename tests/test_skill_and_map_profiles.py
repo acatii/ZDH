@@ -26,16 +26,17 @@ def _skill_document() -> dict:
 
 # ---------------- 技能档案 ----------------
 
-def test_default_skill_profile_has_four_skills_with_full_geometry():
+def test_default_skill_profile_has_three_skills_with_full_geometry():
     profile, statuses = load_job_profile(SKILL_PATH)
 
-    assert len(profile.attacks) == 4
-    assert [skill.skill_id for skill in profile.attacks] == [
-        "slash",
-        "thrust",
-        "spin",
-        "uppercut",
-    ]
+    # 实机只有三个攻击键：普通攻击=1、强力攻击=Ctrl、群体攻击=Shift
+    assert len(profile.attacks) == 3
+    assert [skill.skill_id for skill in profile.attacks] == ["slash", "thrust", "spin"]
+    assert {skill.skill_id: skill.key for skill in profile.attacks} == {
+        "slash": "1",
+        "thrust": "ctrl",
+        "spin": "shift",
+    }
     for skill in profile.attacks:
         assert skill.range_front > 0.0
         assert skill.range_back >= 0.0

@@ -2,12 +2,12 @@
   "schema_version": 1,
   "job_id": "warrior_sword",
   "job_name": "战士（单手剑）",
-  "description": "内置示例职业档案：仅结构完整，所有射程/锁定/恢复/命中框均为估计值，必须实机标定后把 calibration_status 改为「实测」",
+  "description": "按键已按实机键位填写（普通攻击=1、强力攻击=Ctrl、群体攻击=Shift）；射程/锁定/恢复仍为估计值，必须实机标定后把 calibration_status 改为「实测」",
   "calibration_status": "待实机标定",
   "skills": [
     {
       "skill_id": "slash",
-      "key": "a",
+      "key": "1",
       "kind": "front_aoe",
       "reach_front": 120.0,
       "reach_back": 0.0,
@@ -20,11 +20,11 @@
       "hitbox_inset": 10.0,
       "can_hold": true,
       "calibration_status": "待实机标定",
-      "note": "主攻平砍；射程与锁定时间需按实机动画逐帧确认"
+      "note": "普通攻击（实机键位 1，可长按连击）；射程与锁定时间需按实机动画确认"
     },
     {
       "skill_id": "thrust",
-      "key": "s",
+      "key": "ctrl",
       "kind": "front_single",
       "reach_front": 170.0,
       "reach_back": 0.0,
@@ -37,11 +37,11 @@
       "hitbox_inset": 8.0,
       "can_hold": false,
       "calibration_status": "待实机标定",
-      "note": "前方单体高伤；前摇较长，需实测 cast_lock 防止被打断"
+      "note": "强力攻击（实机键位 Ctrl，单发不可长按）；前摇较长，需实测 cast_lock 防止被打断"
     },
     {
       "skill_id": "spin",
-      "key": "d",
+      "key": "shift",
       "kind": "centered_aoe",
       "reach_front": 90.0,
       "reach_back": 90.0,
@@ -54,24 +54,7 @@
       "hitbox_inset": 12.0,
       "can_hold": false,
       "calibration_status": "待实机标定",
-      "note": "自身周围群攻；背后射程仅此类技能允许非 0"
-    },
-    {
-      "skill_id": "uppercut",
-      "key": "f",
-      "kind": "front_aoe",
-      "reach_front": 130.0,
-      "reach_back": 0.0,
-      "reach_up": 110.0,
-      "reach_down": 30.0,
-      "damage_weight": 1.8,
-      "cooldown_sec": 2.4,
-      "cast_lock_sec": 0.38,
-      "recovery_sec": 0.32,
-      "hitbox_inset": 9.0,
-      "can_hold": false,
-      "calibration_status": "待实机标定",
-      "note": "对上层平台的有效上挑；reach_up 需按平台落差实测"
+      "note": "群体攻击（实机键位 Shift，自身周围群攻）；背后射程仅此类技能允许非 0"
     }
   ]
 }
