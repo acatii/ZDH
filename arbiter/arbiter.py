@@ -292,6 +292,19 @@ class Arbiter:
                 (),
                 "血量未知，停止输出保护",
             )
+        emergency_hp = cfg.safety.emergency_hp_threshold
+        if 0.0 < emergency_hp and snapshot.hp_ratio < emergency_hp:
+            return ActionIntent(
+                P0_EMERGENCY,
+                "emergency_stop",
+                None,
+                None,
+                None,
+                True,
+                True,
+                (),
+                f"血量 {snapshot.hp_ratio:.2f} 低于紧急阈值 {emergency_hp:.2f}，立即停手保命",
+            )
         if self._state.failed_potions >= cfg.safety.max_failed_potions:
             return ActionIntent(
                 P0_EMERGENCY,

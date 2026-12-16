@@ -23,6 +23,9 @@ EDGE_BLOCK_TTL_FLOOR_SEC = 5.0
 BLIND_TIMEOUT_FLOOR_SEC = 0.1
 MIN_POTION_THRESHOLD = 0.2
 MAX_POTION_THRESHOLD = 0.95
+# 紧急血量：低于该值直接 P0 停手，必须严格低于喝药阈值；0 表示不启用
+MIN_EMERGENCY_HP_THRESHOLD = 0.0
+EMERGENCY_HP_GAP = 0.01
 IDLE_PAUSE_COOLDOWN_FLOOR_SEC = 2.0
 IDLE_PROBE_INTERVAL_FLOOR_SEC = 0.02
 IDLE_PROBE_INTERVAL_CEIL_SEC = 1.0
@@ -96,6 +99,7 @@ class SafetyTuning:
 
     potion_hp_threshold: float = 0.45
     potion_mp_threshold: float = 0.30
+    emergency_hp_threshold: float = 0.0
     potion_retry_sec: float = 0.5
     max_failed_potions: int = 4
     stuck_timeout_sec: float = 2.5
@@ -129,6 +133,9 @@ class BotConfig:
 
     def _clamp_safety(self) -> None:
         safety = self.safety
+        potion_hp = min(
+            MAX_POTION_THRESHOLD, max(MIN_POTION_THRESHOLD, safety.potion_hp_threshold)
+        )
         object.__setattr__(
             self,
             "safety",
@@ -138,11 +145,13 @@ class BotConfig:
                 max_failed_potions=max(MIN_FAILED_POTIONS_FLOOR, safety.max_failed_potions),
                 stuck_timeout_sec=max(STUCK_TIMEOUT_FLOOR_SEC, safety.stuck_timeout_sec),
                 blind_timeout_sec=max(BLIND_TIMEOUT_FLOOR_SEC, safety.blind_timeout_sec),
-                potion_hp_threshold=min(
-                    MAX_POTION_THRESHOLD, max(MIN_POTION_THRESHOLD, safety.potion_hp_threshold)
-                ),
+                potion_hp_threshold=potion_hp,
                 potion_mp_threshold=min(
                     MAX_POTION_THRESHOLD, max(MIN_POTION_THRESHOLD, safety.potion_mp_threshold)
+                ),
+                emergency_hp_threshold=min(
+                    potion_hp - EMERGENCY_HP_GAP,
+                    max(MIN_EMERGENCY_HP_THRESHOLD, safety.emergency_hp_threshold),
                 ),
             ),
         )

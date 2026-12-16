@@ -3,6 +3,14 @@
 用法示例：
     python run_bot.py --window-title "MapleStory" --serial-port COM3 --mode standard
     python run_bot.py --dry-run            # 安全演练：不发送任何真实键鼠
+    python run_bot.py --config-ui          # 打开五步可视化配置页
+
+配置加载优先级（从高到低）：
+    1. 命令行显式参数（--window-title / --serial-port / --hp-roi 等）；
+    2. --config 指定的配置文件（提供后不再加载 config/user_config.json）；
+    3. config/user_config.json（python run_bot.py --config-ui 生成）；
+    4. 内置默认值 / config/default_bot.json。
+    非技术用户配置步骤见 docs/config_ui.md。
 
 血蓝配置（血量未知会触发 P0 停手，必须先配置）：
     默认自动加载 config/default_bot.json（1920x1080 预设）；
@@ -50,8 +58,10 @@ import signal
 import sys
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
+from typing import Any
 
 import cv2
 
@@ -71,6 +81,13 @@ from config.skill_profile import (
     AttackSkillSpec,
     JobSkillProfile,
     load_job_profile,
+)
+from config.user_config import (
+    DEFAULT_USER_CONFIG_PATH,
+    UserConfig,
+    is_user_config_mapping,
+    load_user_config,
+    read_config_mapping,
 )
 from config.vitals import (
     DEFAULT_VITALS,
@@ -126,6 +143,111 @@ DEFAULT_MAP_OVERRIDE_NAME = "map_override.json"
 VALID_MODES = ("standard", "advanced")
 
 TargetDetectorFn = Callable[[FramePacket], tuple[DetectionBox, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchOptions:
+    """启动参数解析结果：把「命令行 / --config / 配置页文件 / 内置默认」合成一份。"""
+
+    window_title: str
+    serial_port: str | None
+    map_path: str | None
+    skill_path: str | None
+    config_path: str | None
+    vitals: VitalsProfile | None
+    hp_roi: tuple[int, int, int, int] | None
+    hp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None
+    mp_roi: tuple[int, int, int, int] | None
+    mp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None
+    detect_interval: int | None
+    safety_overrides: dict[str, float] | None
+    user_config: UserConfig | None = None
+
+
+def load_effective_user_config(
+    cli_config: str | Path | None = None,
+    *,
+    default_path: str | Path = DEFAULT_USER_CONFIG_PATH,
+) -> UserConfig | None:
+    """读取配置页文件：--config 是配置页格式时优先，否则回落到默认 user_config.json。
+
+    返回 None 表示 --config 是旧版统一配置（只含 vitals/detect_interval），
+    或本机还没有配置页文件；调用方继续沿用既有默认逻辑。
+    """
+    if cli_config is not None:
+        path = Path(cli_config)
+        if not path.is_file():
+            return None  # 不存在时交给 build_runner 统一报错，避免重复中文提示
+        data = read_config_mapping(path, label="配置文件")
+        if not is_user_config_mapping(data):
+            return None
+        return UserConfig.from_mapping(data, label=str(path))
+    return load_user_config(default_path)
+
+
+def resolve_launch_options(
+    *,
+    window_title: str | None = None,
+    serial_port: str | None = None,
+    map_path: str | None = None,
+    skill_path: str | None = None,
+    config_path: str | None = None,
+    hp_roi: tuple[int, int, int, int] | None = None,
+    hp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None,
+    mp_roi: tuple[int, int, int, int] | None = None,
+    mp_hsv_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None,
+    detect_interval: int | None = None,
+    user_config_path: str | Path = DEFAULT_USER_CONFIG_PATH,
+) -> LaunchOptions:
+    """按「命令行 > --config > config/user_config.json > 内置默认」解析启动参数。
+
+    血蓝按字段级合并：命令行给出的 hp/mp 覆盖配置页对应项，未给出的沿用配置页。
+    """
+    user = load_effective_user_config(config_path, default_path=user_config_path)
+    if user is not None:
+        merged_vitals, _source = _resolve_vitals(
+            hp_roi=hp_roi,
+            hp_hsv_range=hp_hsv_range,
+            mp_roi=mp_roi,
+            mp_hsv_range=mp_hsv_range,
+            file_vitals=user.vitals,
+            file_label=str(user_config_path),
+        )
+        effective_vitals = merged_vitals
+        resolved_hp_roi = resolved_hp_hsv = resolved_mp_roi = resolved_mp_hsv = None
+        resolved_config_path = None
+    else:
+        effective_vitals = None
+        resolved_hp_roi, resolved_hp_hsv = hp_roi, hp_hsv_range
+        resolved_mp_roi, resolved_mp_hsv = mp_roi, mp_hsv_range
+        resolved_config_path = config_path
+
+    return LaunchOptions(
+        window_title=(
+            window_title
+            or (user.window_title if user is not None else None)
+            or DEFAULT_WINDOW_TITLE
+        ),
+        serial_port=(
+            serial_port
+            or (user.serial_port if user is not None and user.serial_port else None)
+        ),
+        map_path=(map_path or (user.map_path if user is not None else None)),
+        skill_path=(skill_path or (user.skill_path if user is not None else None)),
+        config_path=resolved_config_path,
+        vitals=effective_vitals,
+        hp_roi=resolved_hp_roi,
+        hp_hsv_range=resolved_hp_hsv,
+        mp_roi=resolved_mp_roi,
+        mp_hsv_range=resolved_mp_hsv,
+        detect_interval=(
+            detect_interval
+            if detect_interval is not None
+            else (user.detect_interval if user is not None else None)
+        ),
+        safety_overrides=user.safety_overrides() if user is not None else None,
+        user_config=user,
+    )
 
 
 def configure_logging(
@@ -271,20 +393,32 @@ class PhysicalEstopRelay:
 
 
 def _load_bot_config(path: str | Path) -> dict:
-    """读取统一配置 JSON；路径缺失或结构非法一律显式报错。"""
+    """读取旧版统一配置 JSON；路径缺失或结构非法一律显式报错。"""
     config_path = Path(path)
-    if not config_path.is_file():
-        raise ValueError(f"配置文件不存在：{config_path}")
-    try:
-        data = json.loads(config_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"配置文件 JSON 解析失败：{config_path}（{exc}）") from exc
-    if not isinstance(data, dict):
-        raise ValueError(f"配置文件顶层必须是对象：{config_path}")
+    data = read_config_mapping(config_path, label="配置文件")
     unknown = sorted(set(data) - {"vitals", "detect_interval"})
     if unknown:
-        raise ValueError(f"配置文件含未知字段：{unknown}（支持 vitals/detect_interval）")
+        raise ValueError(
+            f"配置文件含未知字段：{unknown}（旧版配置只支持 vitals/detect_interval；"
+            "配置页文件请用 --config-ui 生成）"
+        )
     return data
+
+
+def _load_runtime_config(path: str | Path) -> tuple[dict, UserConfig | None]:
+    """读取运行配置：自动识别配置页格式与旧版统一格式。"""
+    config_path = Path(path)
+    data = read_config_mapping(config_path, label="配置文件")
+    if is_user_config_mapping(data):
+        user_config = UserConfig.from_mapping(data, label=str(config_path))
+        return (
+            {
+                "vitals": user_config.vitals.to_mapping(),
+                "detect_interval": user_config.detect_interval,
+            },
+            user_config,
+        )
+    return _load_bot_config(config_path), None
 
 
 def _resolve_vitals(
@@ -537,24 +671,41 @@ def build_runner(
     skill_path: str | Path | None = None,
     physics: PhysicsProfile | None = None,
     firmware_policy: str = FIRMWARE_POLICY_WARN,
+    config_overrides: dict[str, Any] | None = None,
 ) -> BotRunner:
     """按参数装配完整 BotRunner；dry_run 时使用 MockInputBackend 不触碰真实键鼠。
 
     血蓝配置优先级：显式 vitals > 命令行 hp/mp 参数 > --config 文件 > 内置预设；
     未命中血条时感知层会给出可照抄的中文校准提示，而不是静默急停。
+    config_overrides 复用 BotConfig.advanced 的 "分组.字段" 覆盖（配置页安全阈值走这里）。
     """
     if mode not in VALID_MODES:
         raise ValueError(f"未知模式：{mode}，可选 {VALID_MODES}")
 
-    resolved_config_path = (
-        Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
-    )
+    if config_path is not None:
+        resolved_config_path = Path(config_path)
+    elif DEFAULT_USER_CONFIG_PATH.is_file():
+        resolved_config_path = DEFAULT_USER_CONFIG_PATH
+    else:
+        resolved_config_path = DEFAULT_CONFIG_PATH
+
     config_data: dict = {}
-    if resolved_config_path is not None and resolved_config_path.is_file():
-        config_data = _load_bot_config(resolved_config_path)
-        logger.info("已加载统一配置：%s", resolved_config_path)
+    file_user_config: UserConfig | None = None
+    if resolved_config_path.is_file():
+        config_data, file_user_config = _load_runtime_config(resolved_config_path)
+        logger.info(
+            "已加载%s：%s",
+            "配置页文件" if file_user_config is not None else "统一配置",
+            resolved_config_path,
+        )
     elif config_path is not None:
         raise ValueError(f"配置文件不存在：{resolved_config_path}")
+
+    merged_overrides: dict[str, Any] = {}
+    if file_user_config is not None:
+        merged_overrides.update(file_user_config.safety_overrides())
+    if config_overrides:
+        merged_overrides.update(config_overrides)
 
     file_vitals: VitalsProfile | None = None
     raw_vitals = config_data.get("vitals")
@@ -668,8 +819,8 @@ def build_runner(
         _enforce_map_connectivity(topo, "单平台占位地图")
     config = (
         BotConfig.standard(resolved_map_id, profile)
-        if mode == "standard"
-        else BotConfig.advanced(resolved_map_id, profile)
+        if mode == "standard" and not merged_overrides
+        else BotConfig.advanced(resolved_map_id, profile, overrides=merged_overrides or None)
     )
 
     estop_relay = PhysicalEstopRelay(hotkeys=hotkeys)
@@ -847,8 +998,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "否则 Windows 会拦截全局热键读取。"
         ),
     )
-    parser.add_argument("--window-title", default=DEFAULT_WINDOW_TITLE, help="游戏窗口标题关键词")
+    parser.add_argument(
+        "--window-title",
+        default=None,
+        help="游戏窗口标题关键词；不传则取 config/user_config.json，最后回退 MapleStory",
+    )
     parser.add_argument("--serial-port", default=None, help="Leonardo 串口，如 COM3")
+    parser.add_argument(
+        "--config-ui",
+        action="store_true",
+        help="启动五步可视化配置页（tkinter），保存到 config/user_config.json 后退出",
+    )
     parser.add_argument(
         "--model",
         default=None,
@@ -862,7 +1022,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--config",
         default=None,
-        help="统一配置文件 JSON（默认自动加载 config/default_bot.json）",
+        help="统一配置文件 JSON（默认先加载 config/user_config.json，"
+        "不存在时回退 config/default_bot.json）",
     )
     parser.add_argument(
         "--hp-roi",
@@ -987,8 +1148,48 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     # 冻结（exe）运行时把工作目录切到 exe 同目录，保证 logs/config/models/maps 外置生效
     ensure_workdir()
+    if args.config_ui:
+        if args.config:
+            print(
+                "提示：--config-ui 固定编辑 config/user_config.json，已忽略 --config。",
+                file=sys.stderr,
+            )
+        try:
+            from tools.config_ui import launch_config_ui
+        except ImportError as exc:
+            print(
+                f"[配置页无法启动] 找不到配置页模块：{exc}\n"
+                "请确认 tools/config_ui.py 与 run_bot.py 在同一程序目录下。",
+                file=sys.stderr,
+            )
+            return 2
+        return launch_config_ui(DEFAULT_USER_CONFIG_PATH)
     configure_logging(args.log_dir, args.log_retention_days)
-    if not args.dry_run and not args.serial_port:
+    try:
+        options = resolve_launch_options(
+            window_title=args.window_title,
+            serial_port=args.serial_port,
+            map_path=args.map,
+            skill_path=args.skills,
+            config_path=args.config,
+            hp_roi=args.hp_roi,
+            hp_hsv_range=args.hp_hsv,
+            mp_roi=args.mp_roi,
+            mp_hsv_range=args.mp_hsv,
+            detect_interval=args.detect_interval,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    if options.user_config is not None:
+        logger.info(
+            "已加载配置页文件（窗口=%r，地图=%s，技能=%s，喝药阈值=%.2f，紧急血量=%.2f）",
+            options.user_config.window_title,
+            options.user_config.map_path,
+            options.user_config.skill_path,
+            options.user_config.potion_hp_threshold,
+            options.user_config.emergency_hp_threshold,
+        )
+    if not args.dry_run and not options.serial_port:
         parser.error("实机模式必须提供 --serial-port，或改用 --dry-run")
 
     accessible, hint = check_hotkey_accessibility()
@@ -1013,12 +1214,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         runner = build_runner(
-            window_title=args.window_title,
-            serial_port=args.serial_port,
+            window_title=options.window_title,
+            serial_port=options.serial_port,
             model_path=args.model,
             template_dir=args.template_dir,
             lie_template_path=args.lie_template,
-            map_path=args.map,
+            map_path=options.map_path,
             map_override_path=args.map_override,
             blackbox_dir=args.blackbox_dir,
             log_dir=args.log_dir,
@@ -1027,15 +1228,17 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             hotkeys=hotkeys,
             manual_pause_probe=_pause_probe,
-            config_path=args.config,
-            hp_roi=args.hp_roi,
-            hp_hsv_range=args.hp_hsv,
-            mp_roi=args.mp_roi,
-            mp_hsv_range=args.mp_hsv,
-            detect_interval=args.detect_interval,
-            skill_path=args.skills,
+            config_path=options.config_path,
+            hp_roi=options.hp_roi,
+            hp_hsv_range=options.hp_hsv_range,
+            mp_roi=options.mp_roi,
+            mp_hsv_range=options.mp_hsv_range,
+            vitals=options.vitals,
+            detect_interval=options.detect_interval,
+            skill_path=options.skill_path,
             physics_path=args.physics,
             firmware_policy=args.firmware_policy,
+            config_overrides=options.safety_overrides,
         )
     except ValueError as exc:
         parser.error(str(exc))
