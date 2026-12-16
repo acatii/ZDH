@@ -1,0 +1,1285 @@
+From 9116870cd4197ef3c9bec53802853f782b1f7631 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E5=86=B3=E7=AD=96=E7=AE=97=E6=B3=95=E5=B7=A5=E7=A8=8B?=
+ =?UTF-8?q?=E5=B8=88?= <decide@zdh.local>
+Date: Wed, 16 Dec 2026 17:58:57 +0800
+Subject: [PATCH] =?UTF-8?q?fix(arbiter+runtime):=20=E4=BF=AE=E5=A4=8D?=
+ =?UTF-8?q?=E5=AE=9E=E6=9C=BA=20P0=E3=80=8C=E7=9C=8B=E5=88=B0=E6=80=AA?=
+ =?UTF-8?q?=E5=8D=B4=E4=B8=8D=E6=89=93=E3=80=8D=E4=B8=8E=20P1=E3=80=8C?=
+ =?UTF-8?q?=E9=94=9A=E7=82=B9=201s=20=E5=8D=B3=E5=A4=B1=E6=95=88=E3=80=8D?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+P0：锚点降级期间仍能出招
+- arbiter 新增锚点可信度判定（live/hold/degraded），读 debug_meta["player_anchor"]
+  并兼容 player_box.source（camera_center / player_hold）
+- 降级期间按可信度放宽命中框（hold 1.25x / degraded 2.0x），避免坐标偏移 100~200px
+  导致命中数恒为 0、整段 idle；live 时倍率 1.0，精确判定不变
+- 降级跃迁打一次失败码 F009_ANCHOR_DEGRADED（边沿触发，不逐帧刷告警），
+  持续降级期间写 debug_meta（anchor_trust/anchor_reason/range_relax）
+- 世界坐标不在任何平台时显式告警（5s 限频）并写进待机 reason，提示先标定地图
+
+P1：名字标签丢失容忍窗 1.0s → 2.5s 且可配置
+- runtime.runner.PLAYER_ANCHOR_HOLD_SEC=2.5；DefaultPerceptionAdapter 新增
+  anchor_hold_sec 入参 + run_bot --anchor-hold-sec（0.2~10s 校验）
+- 保留「续接 / 失效 / 恢复」三态日志，续接与失效文案标注低置信
+
+P0/P1 技能门限
+- 多怪时单体技能不再被 single_target_max=1 整条跳过，改为降权 0.5 兜底（单体按命中 1 只计分）
+- 严格门限一招生不出时，群攻门限降级到 hits>=1，并打印降级日志与跳过原因
+
+P2 诊断
+- 感知层限频打印目标明细（类别/中心坐标/尺寸/置信度，1s 一行，最多 8 个）
+- 每个技能被跳过的原因（冷却中/射程不足/数量门限）写入 intent.debug_meta["skill_reject"]，
+  并体现在 P5 待机 reason 中；有怪无招时限频打印相对坐标 + 锚点状态 + 跳过原因
+
+P3 提示
+- 小地图 minimap_image 缺失、地图 calibration 缺失时的启动告警改为可直接照抄的
+  三步操作（tools/calibrate_map.py 已能保存 <map_id>_minimap.png）
+
+沙盒百倍速对比（12fps × 137s，warrior 档案，锚点 live/hold/center 循环）
+- 修复前：center 阶段 attack 0 帧、idle 385 帧；整体 attack 202/1644 = 12.3%
+- 修复后：center 阶段 attack 92~99 帧；整体 attack 398/1644 = 24.2%
+
+测试：624 passed / 2 skipped（修复前 612/2），新增锚点降级、门限降级、
+      容忍窗可配置、目标明细限频、节点缺失诊断等回归用例；未改 core/contracts.py，无新依赖
+---
+ arbiter/arbiter.py      | 291 +++++++++++++++++++++++++++++++++++----
+ core/failcodes.py       |   4 +-
+ run_bot.py              |  39 +++++-
+ runtime/runner.py       |  77 +++++++++--
+ tests/test_arbiter.py   | 292 ++++++++++++++++++++++++++++++++++++++++
+ tests/test_failcodes.py |  11 +-
+ tests/test_launcher.py  |  16 +++
+ tests/test_runner.py    |  82 ++++++++++-
+ 8 files changed, 763 insertions(+), 49 deletions(-)
+
+diff --git a/arbiter/arbiter.py b/arbiter/arbiter.py
+index 55f38f1..66380d1 100644
+--- a/arbiter/arbiter.py
++++ b/arbiter/arbiter.py
+@@ -55,6 +55,26 @@ DEFAULT_RNG_SEED = 20240101
+ MONSTER_LABELS = frozenset({"monster", "mob", "target", "enemy"})
+ OTHER_PLAYER_LABELS = frozenset({"other_player", "player_other", "other"})
+ 
++# ---------------- 锚点可信度与降级 ----------------
++#: 本帧实时识别到玩家位置，怪物世界坐标可用于精确命中判定
++ANCHOR_LIVE = "live"
++#: 名字被遮挡，沿用上次真实识别到的位置（镜头跟随角色，位置基本不变），标为低置信
++ANCHOR_HOLD = "hold"
++#: 锚点已失效并回退到画面中心/缺失，换算出的怪物坐标可能整体偏移 100~200px
++ANCHOR_DEGRADED = "degraded"
++HOLD_ANCHOR_SOURCES = frozenset({"player_hold"})
++DEGRADED_ANCHOR_SOURCES = frozenset({"camera_center"})
++#: 不同可信度下的命中框放宽倍率：坐标越不可信，越不能因为差几十像素就整帧待机
++RANGE_RELAX_BY_TRUST = {ANCHOR_LIVE: 1.0, ANCHOR_HOLD: 1.25, ANCHOR_DEGRADED: 2.0}
++#: 多怪时单体技能不再整条跳过，只按该系数降权（群攻仍优先，无群攻可用时单体兜底）
++SINGLE_CROWD_PENALTY = 0.5
++#: 战斗诊断日志限频（秒）：既能把跳过原因讲清楚，又不刷屏
++COMBAT_DIAG_INTERVAL_SEC = 1.0
++#: 缺少锚点告警限频（秒）
++ANCHOR_MISSING_LOG_INTERVAL_SEC = 5.0
++#: 世界坐标不落在任何平台上（定位未标定）时的告警限频（秒）
++NODE_MISSING_LOG_INTERVAL_SEC = 5.0
++
+ 
+ @dataclass(frozen=True, slots=True)
+ class ArbiterContext:
+@@ -104,6 +124,17 @@ class Arbiter:
+         self._latch = latch if latch is not None else PathLatch()
+         self._context: ArbiterContext | None = None
+         self._last_planned_edge: str | None = None
++        # 本帧锚点可信度与降级原因（只影响命中判定，不改变任何跨层契约）
++        self._anchor_trust: str = ANCHOR_LIVE
++        self._anchor_reason: str = ""
++        self._prev_anchor_trust: str = ANCHOR_LIVE
++        self._anchor_missing_logged_at: float | None = None
++        # 本帧每个攻击技能被跳过的原因，供 P5 待机 reason 与黑匣子复盘
++        self._skill_reject: dict[str, str] = {}
++        self._monster_count = 0
++        self._last_combat_diag_at: float | None = None
++        self._node_missing_logged_at: float | None = None
++        self._node_missing = False
+         # 拟人化随机统一走 RandomSource：(seed, stream, tag, tick, index) 可回放；
+         # 仍兼容旧的 rng 入参，但只用来派生一个稳定种子。
+         if random_source is not None:
+@@ -174,6 +205,7 @@ class Arbiter:
+         cfg = ctx.config
+         state = self._state
+         self._random.next_tick()
++        self._skill_reject = {}
+ 
+         # 血量未知（-1.0 或显式标记）时不得喂给受击/喝药统计，避免误判掉血与喝药失败
+         hp_known = snapshot.hp_ratio >= 0.0 and not bool(snapshot.debug_meta.get("hp_unknown"))
+@@ -181,9 +213,18 @@ class Arbiter:
+         # P0 条件先算出来：急停帧要冻结精力，并立即退出休息
+         emergency = self._decide_p0(snapshot, cfg)
+ 
+-        monsters = self._monsters_world(snapshot, ctx)
++        trust, anchor_reason = self._resolve_anchor_trust(snapshot)
++        self._anchor_trust = trust
++        self._anchor_reason = anchor_reason
++        anchor_edge = self._note_anchor_trust(trust, anchor_reason)
++
++        monsters = self._monsters_world(snapshot, ctx, timestamp)
++        self._monster_count = len(monsters)
+         others = self._other_players_world(snapshot, ctx)
+         node = ctx.topology.locate_node(snapshot.world_x, snapshot.world_y)
++        self._node_missing = node is None
++        if node is None and monsters:
++            self._log_node_missing(snapshot, timestamp)
+ 
+         # 在线记忆闭环：把本平台的同层怪物喂给经验记忆，热度/安全分随运行持续更新
+         if ctx.memory is not None and node is not None:
+@@ -217,17 +258,27 @@ class Arbiter:
+             or self._decide_p5(snapshot, ctx, node, timestamp)
+         )
+ 
+-        intent = self._attach_observation(intent)
++        intent = self._attach_observation(intent, anchor_edge=anchor_edge)
+         state.set_activity(_ACTIVITY_BY_INTENT.get(intent.intent_type, "idle"), timestamp)
+         return intent
+ 
+-    def _attach_observation(self, intent: ActionIntent) -> ActionIntent:
+-        """把本帧的 energy gap 与随机抽样五元组挂到 debug_meta，供黑匣子复盘。"""
++    def _attach_observation(self, intent: ActionIntent, *, anchor_edge: bool = False) -> ActionIntent:
++        """把本帧的 energy gap、随机抽样五元组与锚点可信度挂到 debug_meta，供黑匣子复盘。"""
+         meta = dict(intent.debug_meta)
+         gap = self._state.consume_energy_gap()
+         if gap > 0.0:
+             meta["energy_gap"] = round(gap, 6)
+             meta["energy_gap_total"] = round(self._state.energy_gap_total, 6)
++        if self._anchor_trust != ANCHOR_LIVE:
++            meta["anchor_trust"] = self._anchor_trust
++            meta["anchor_reason"] = self._anchor_reason
++            meta["range_relax"] = RANGE_RELAX_BY_TRUST[self._anchor_trust]
++        if anchor_edge:
++            # 降级瞬间打一次失败码（边沿触发），持续降级期间只写 debug_meta，避免逐帧刷告警
++            meta["fail_code"] = FailCode.ANCHOR_DEGRADED.value
++        if self._skill_reject and intent.intent_type in ("attack", "idle", "hold"):
++            # 只挂在战斗/待机/原地等待帧：位移与寻路帧的 debug_meta 由 Executor 消费，保持干净
++            meta["skill_reject"] = dict(self._skill_reject)
+         draws = self._random.drain()
+         # 只把「真正影响拟人动作」的抽样挂到黑匣子：走神/P5 微调帧，或休息相关抽样；
+         # 其余逐帧探针抽样只写 DEBUG 日志，避免污染战斗/走位意图的 debug_meta。
+@@ -451,13 +502,16 @@ class Arbiter:
+         facing = self._choose_facing(monsters, snapshot, skills, cfg)
+         skill = self._select_attack(skills, monsters, snapshot, facing, cfg, now)
+         if skill is not None:
+-            hits = skills.count_hits(
+-                skill, snapshot.world_x, snapshot.world_y, facing, monsters
+-            )
++            hits = self._hits(skills, skill, snapshot, facing, monsters)
+             state.mark_cast(skill.skill_id, now, skill.cooldown_sec)
+             state.last_facing = facing
+             self._track_target(monsters, snapshot, facing)
+             self._advance_combo(skills, skill.skill_id, now)
++            trust_note = (
++                ""
++                if self._anchor_trust == ANCHOR_LIVE
++                else f"，锚点 {self._anchor_trust} 已放宽 {RANGE_RELAX_BY_TRUST[self._anchor_trust]:.2f}x"
++            )
+             return self._attach_side(
+                 ActionIntent(
+                     P4_COMBAT,
+@@ -468,7 +522,7 @@ class Arbiter:
+                     False,
+                     False,
+                     (),
+-                    f"选定技能 {skill.skill_id}（命中 {hits} 只，朝向 {facing}）",
++                    f"选定技能 {skill.skill_id}（命中 {hits} 只，朝向 {facing}{trust_note}）",
+                     debug_meta={
+                         "facing": facing,
+                         "skill_key": skill.key,
+@@ -544,7 +598,6 @@ class Arbiter:
+         now: float,
+     ) -> AttackSkillSpec | None:
+         state = self._state
+-        px, py = snapshot.world_x, snapshot.world_y
+ 
+         # 连招优先：时间窗内的 B 技能无条件优先
+         for rule in skills.combos:
+@@ -556,28 +609,115 @@ class Arbiter:
+             followup = skills.attack(rule.followup_skill_id)
+             if followup is None or not state.skill_ready(followup.skill_id, now):
+                 continue
+-            if skills.count_hits(followup, px, py, facing, monsters) > 0:
++            if self._hits(skills, followup, snapshot, facing, monsters) > 0:
+                 return followup
+ 
++        rejects: dict[str, str] = {}
++        best = self._pick_attack(
++            skills,
++            monsters,
++            snapshot,
++            facing,
++            cfg,
++            now,
++            aoe_min=cfg.combat.aoe_min_monsters,
++            rejects=rejects,
++        )
++        if best is None and monsters:
++            # 降级：严格门限下一招都出不了时，群攻门限放宽到 hits>=1（单体门限同步放宽），
++            # 宁可打出一次可能落空的攻击，也不要全程待机看着怪不打。
++            relaxed: dict[str, str] = {}
++            best = self._pick_attack(
++                skills, monsters, snapshot, facing, cfg, now, aoe_min=1, rejects=relaxed
++            )
++            for skill_id, why in relaxed.items():
++                rejects.setdefault(skill_id, why)
++            if best is not None:
++                logger.info(
++                    "技能门限降级：严格门限（群攻>=%d只、单体<=%d怪）下一招不可用，"
++                    "改为群攻>=1只放出 %s（原有跳过原因 %s）",
++                    cfg.combat.aoe_min_monsters,
++                    cfg.combat.single_target_max,
++                    best.skill_id,
++                    self._format_rejects(rejects),
++                )
++        self._skill_reject = rejects
++        if best is None and monsters:
++            self._log_attack_gap(monsters, snapshot, now, rejects)
++        return best
++
++    def _pick_attack(
++        self,
++        skills: JobSkillProfile,
++        monsters: list[tuple[float, float]],
++        snapshot: WorldSnapshot,
++        facing: int,
++        cfg: BotConfig,
++        now: float,
++        *,
++        aoe_min: int,
++        rejects: dict[str, str],
++    ) -> AttackSkillSpec | None:
++        """按命中数与伤害权重选最优技能；每个被跳过的技能都写入 rejects（禁止静默跳过）。"""
++        state = self._state
++        count = len(monsters)
+         best: AttackSkillSpec | None = None
+         best_score = 0.0
+-        count = len(monsters)
+         for skill in skills.attacks:
+             if not state.skill_ready(skill.skill_id, now):
++                rejects[skill.skill_id] = "冷却中"
+                 continue
+-            hits = skills.count_hits(skill, px, py, facing, monsters)
++            hits = self._hits(skills, skill, snapshot, facing, monsters)
+             if hits <= 0:
++                rejects[skill.skill_id] = "射程不足"
+                 continue
++            penalty = 1.0
++            scoring_hits = hits
+             if skill.kind is AttackKind.FRONT_SINGLE:
++                # 单体技能一次只打一只：命中数按 1 计，避免多怪时评分虚高盖过群攻
++                scoring_hits = 1
+                 if count > cfg.combat.single_target_max:
+-                    continue
+-            elif hits < cfg.combat.aoe_min_monsters:
++                    # 多怪时单体不再整条跳过：只降权，群攻仍优先，群攻不可用时单体兜底
++                    penalty = SINGLE_CROWD_PENALTY
++            elif hits < aoe_min:
++                rejects[skill.skill_id] = f"数量门限(命中 {hits} < {aoe_min})"
+                 continue
+-            score = skill.damage_weight * hits
++            score = skill.damage_weight * scoring_hits * penalty
+             if best is None or score > best_score:
+                 best, best_score = skill, score
+         return best
+ 
++    @staticmethod
++    def _format_rejects(rejects: dict[str, str]) -> str:
++        if not rejects:
++            return "无"
++        return "、".join(f"{skill_id}={why}" for skill_id, why in sorted(rejects.items()))
++
++    def _log_attack_gap(
++        self,
++        monsters: list[tuple[float, float]],
++        snapshot: WorldSnapshot,
++        now: float,
++        rejects: dict[str, str],
++    ) -> None:
++        """有怪却一招都出不了：限频打印技能跳过原因 + 怪物相对坐标 + 锚点可信度。"""
++        last = self._last_combat_diag_at
++        if last is not None and now - last < COMBAT_DIAG_INTERVAL_SEC:
++            return
++        self._last_combat_diag_at = now
++        offsets = [
++            (round(monster_x - snapshot.world_x, 1), round(monster_y - snapshot.world_y, 1))
++            for monster_x, monster_y in monsters[:5]
++        ]
++        logger.info(
++            "有怪但无技能可用：怪数 %d，相对坐标 %s，锚点 %s（放宽 %.2fx），跳过原因 %s",
++            len(monsters),
++            offsets,
++            self._anchor_trust,
++            RANGE_RELAX_BY_TRUST.get(self._anchor_trust, 1.0),
++            self._format_rejects(rejects),
++        )
++
+     def _dash_intent(
+         self,
+         snapshot: WorldSnapshot,
+@@ -932,10 +1072,39 @@ class Arbiter:
+         if nudge is not None:
+             return self._attach_side(nudge, side)
+         return self._attach_side(
+-            ActionIntent(P5_IDLE, "idle", None, None, None, False, False, (), "待机：无战斗目标"),
++            ActionIntent(
++                P5_IDLE, "idle", None, None, None, False, False, (), self._idle_reason()
++            ),
+             side,
+         )
+ 
++    def _idle_reason(self) -> str:
++        """待机原因必须可解释：有怪时把「为什么打不到」直接写进 reason。"""
++        if self._monster_count <= 0:
++            return "待机：无战斗目标"
++        detail = self._format_rejects(self._skill_reject)
++        node_note = "，且当前坐标不在任何平台上（寻路/AOE 站位不可用，请先标定地图）" if self._node_missing else ""
++        if self._anchor_trust == ANCHOR_LIVE:
++            return f"待机：视野内 {self._monster_count} 只怪均未进入命中框（{detail}）{node_note}"
++        return (
++            f"待机：视野内 {self._monster_count} 只怪在锚点 {self._anchor_trust}"
++            f"（{self._anchor_reason}）放宽 {RANGE_RELAX_BY_TRUST[self._anchor_trust]:.2f}x 后仍打不到（{detail}）{node_note}"
++        )
++
++    def _log_node_missing(self, snapshot: WorldSnapshot, now: float) -> None:
++        """世界坐标不在任何平台上：说明寻路与 AOE 站位不可用，提示标定（限频告警）。"""
++        last = self._node_missing_logged_at
++        if last is not None and now - last < NODE_MISSING_LOG_INTERVAL_SEC:
++            return
++        self._node_missing_logged_at = now
++        logger.warning(
++            "当前世界坐标 (%.1f, %.1f) 不落在任何平台上（定位来源 %s）：寻路与 AOE 站位不可用，"
++            "请用 python tools/calibrate_map.py 标定小地图/平台坐标",
++            snapshot.world_x,
++            snapshot.world_y,
++            snapshot.loc_source or "未知",
++        )
++
+     def _maybe_p5_nudge(self, cfg: BotConfig, now: float) -> ActionIntent | None:
+         """P5 微调脉冲：待机时偶尔轻点一下方向，降低机械感。
+ 
+@@ -1148,9 +1317,7 @@ class Arbiter:
+         total = 0
+         for facing in (1, -1):
+             for skill in skills.attacks:
+-                total += skills.count_hits(
+-                    skill, snapshot.world_x, snapshot.world_y, facing, monsters
+-                )
++                total += self._hits(skills, skill, snapshot, facing, monsters)
+         return total
+ 
+     def _choose_facing(
+@@ -1175,8 +1342,8 @@ class Arbiter:
+         for facing in (1, -1):
+             total = 0.0
+             for skill in skills.attacks:
+-                total += skill.damage_weight * skills.count_hits(
+-                    skill, snapshot.world_x, snapshot.world_y, facing, monsters
++                total += skill.damage_weight * self._hits(
++                    skills, skill, snapshot, facing, monsters
+                 )
+             if facing == state.last_facing:
+                 total += cfg.humanize.direction_inertia
+@@ -1220,6 +1387,69 @@ class Arbiter:
+ 
+     # ---------------- 坐标换算 ----------------
+ 
++    @staticmethod
++    def _resolve_anchor_trust(snapshot: WorldSnapshot) -> tuple[str, str]:
++        """判定本帧玩家锚点可信度，返回（可信度, 可读原因）。
++
++        优先读感知层显式写入的 `debug_meta["player_anchor"]`（live/hold/center/missing），
++        缺失时按 player_box.source 兜底推断；两者都没有异常才视为实时可信。
++        """
++        box = snapshot.player_box
++        if box is None:
++            return ANCHOR_DEGRADED, "缺少 player_box 锚点"
++        meta = snapshot.debug_meta if isinstance(snapshot.debug_meta, dict) else {}
++        declared = str(meta.get("player_anchor") or "").strip()
++        source = str(getattr(box, "source", "") or "")
++        if declared in ("center", "missing") or source in DEGRADED_ANCHOR_SOURCES:
++            return ANCHOR_DEGRADED, f"锚点回退画面中心（source={source or '未知'}）"
++        if declared == "hold" or source in HOLD_ANCHOR_SOURCES:
++            return ANCHOR_HOLD, f"锚点惯性续接中（source={source or '未知'}）"
++        return ANCHOR_LIVE, ""
++
++    def _note_anchor_trust(self, trust: str, reason: str) -> bool:
++        """记录锚点可信度跃迁；仅在进入不可信状态的那一帧返回 True（供失败码边沿触发）。"""
++        previous = self._prev_anchor_trust
++        if trust == previous:
++            return False
++        self._prev_anchor_trust = trust
++        if trust == ANCHOR_LIVE:
++            logger.info("玩家锚点恢复实时可信：命中判定回到精确世界坐标")
++            return False
++        logger.warning(
++            "玩家锚点降级为 %s（%s）：坐标不再可信，命中框放宽 %.2f 倍继续输出，"
++            "避免「看到怪却全程待机」",
++            trust,
++            reason,
++            RANGE_RELAX_BY_TRUST[trust],
++        )
++        return True
++
++    def _relaxed_skill(self, skill: AttackSkillSpec) -> AttackSkillSpec:
++        """按锚点可信度放宽命中框；live 时原样返回，不影响精确判定。"""
++        factor = RANGE_RELAX_BY_TRUST.get(self._anchor_trust, 1.0)
++        if factor == 1.0:
++            return skill
++        return replace(
++            skill,
++            range_front=skill.range_front * factor,
++            range_back=skill.range_back * factor,
++            range_up=skill.range_up * factor,
++            range_down=skill.range_down * factor,
++        )
++
++    def _hits(
++        self,
++        skills: JobSkillProfile,
++        skill: AttackSkillSpec,
++        snapshot: WorldSnapshot,
++        facing: int,
++        monsters: list[tuple[float, float]],
++    ) -> int:
++        """统计命中数；锚点降级期间用放宽后的命中框，避免几十像素偏差就整帧不出招。"""
++        return skills.count_hits(
++            self._relaxed_skill(skill), snapshot.world_x, snapshot.world_y, facing, monsters
++        )
++
+     def _world_point(
+         self, box: DetectionBox, snapshot: WorldSnapshot, ctx: ArbiterContext
+     ) -> tuple[float, float] | None:
+@@ -1236,10 +1466,11 @@ class Arbiter:
+         )
+ 
+     def _monsters_world(
+-        self, snapshot: WorldSnapshot, ctx: ArbiterContext
++        self, snapshot: WorldSnapshot, ctx: ArbiterContext, now: float | None = None
+     ) -> list[tuple[float, float]]:
+-        if snapshot.player_box is None and snapshot.targets:
+-            logger.warning("缺少 player_box 锚点，无法把检测框换算到世界坐标")
++        if snapshot.player_box is None:
++            if snapshot.targets:
++                self._log_anchor_missing(len(snapshot.targets), now)
+             return []
+         points: list[tuple[float, float]] = []
+         for box in snapshot.targets:
+@@ -1250,6 +1481,18 @@ class Arbiter:
+                 points.append(point)
+         return points
+ 
++    def _log_anchor_missing(self, target_count: int, now: float | None) -> None:
++        """缺锚点告警限频：既显式说明换算被放弃，又不逐帧刷屏。"""
++        timestamp = time.monotonic() if now is None else float(now)
++        last = self._anchor_missing_logged_at
++        if last is not None and timestamp - last < ANCHOR_MISSING_LOG_INTERVAL_SEC:
++            return
++        self._anchor_missing_logged_at = timestamp
++        logger.warning(
++            "缺少 player_box 锚点：本帧放弃把 %d 个检测框换算成世界坐标（显式失效，不猜坐标）",
++            target_count,
++        )
++
+     def _other_players_world(
+         self, snapshot: WorldSnapshot, ctx: ArbiterContext
+     ) -> list[tuple[float, float]]:
+diff --git a/core/failcodes.py b/core/failcodes.py
+index cfbc505..4c85cbf 100644
+--- a/core/failcodes.py
++++ b/core/failcodes.py
+@@ -12,7 +12,7 @@ from enum import Enum
+ 
+ 
+ class FailCode(str, Enum):
+-    """八个真实失败触发点 + 未知异常兜底码；值一旦发布不得更改。"""
++    """九个真实失败触发点 + 未知异常兜底码；已发布的值不得更改。"""
+ 
+     STUCK = "F001_STUCK"
+     WHIFF = "F002_WHIFF"
+@@ -22,6 +22,7 @@ class FailCode(str, Enum):
+     PORT_COOLDOWN = "F006_PORT_COOLDOWN"
+     CLIMB_RETRY_EXHAUSTED = "F007_CLIMB_RETRY_EXHAUSTED"
+     POST_CAST_CONFLICT = "F008_POST_CAST_CONFLICT"
++    ANCHOR_DEGRADED = "F009_ANCHOR_DEGRADED"
+     UNKNOWN = "F999_UNKNOWN"
+ 
+ 
+@@ -34,6 +35,7 @@ FAIL_CODE_LABELS: dict[FailCode, str] = {
+     FailCode.PORT_COOLDOWN: "端口冷却",
+     FailCode.CLIMB_RETRY_EXHAUSTED: "爬绳重试耗尽",
+     FailCode.POST_CAST_CONFLICT: "后摇冲突",
++    FailCode.ANCHOR_DEGRADED: "玩家锚点降级",
+     FailCode.UNKNOWN: "未知异常兜底",
+ }
+ 
+diff --git a/run_bot.py b/run_bot.py
+index 7cf1d9d..c3b3677 100644
+--- a/run_bot.py
++++ b/run_bot.py
+@@ -127,7 +127,12 @@ from runtime.alerts import DesktopAlertNotifier
+ from runtime.blackbox import BlackboxRecorder
+ from runtime.hotkeys import HotkeyToggle, check_hotkey_accessibility
+ from runtime.paths import ensure_workdir, resolve_resource
+-from runtime.runner import BotRunner, DefaultPerceptionAdapter, PerceptionAdapter
++from runtime.runner import (
++    PLAYER_ANCHOR_HOLD_SEC,
++    BotRunner,
++    DefaultPerceptionAdapter,
++    PerceptionAdapter,
++)
+ from runtime.watchdog import SafetyWatchdog
+ from spatial.calibration import CalibrationProfile, MinimapCalibrator
+ from spatial.topology import ConnectivityReport, MapTopology, apply_override
+@@ -657,8 +662,13 @@ def _load_scroll_tracker(
+     if not isinstance(raw, str) or not raw:
+         logger.warning(
+             "地图未附带完整小地图美术资源（minimap_image 缺失）：滚动小地图配准已关闭，"
+-            "滚动/切图后会丢失定位；请用 python tools/calibrate_map.py 生成小地图 PNG，"
+-            "并在地图 JSON 中填写 minimap_image"
++            "滚动/切图后会丢失定位。补救步骤：\n"
++            "  1) 截一张当前地图的小地图区域（或在游戏里滚到地图边缘各截一张）；\n"
++            "  2) python tools/calibrate_map.py --images 截图.png --map-id %s --output %s\n"
++            "     （该工具会同时写出 maps/<map_id>_minimap.png 并写回 minimap_image 字段）；\n"
++            "  3) 确认输出目录下有 PNG 后重新启动本程序",
++            map_data.get("map_id", "my_map"),
++            map_path,
+         )
+         return None
+     candidates = [Path(map_path).resolve().parent / raw, Path(raw)]
+@@ -710,6 +720,7 @@ def build_runner(
+     physics: PhysicsProfile | None = None,
+     firmware_policy: str = FIRMWARE_POLICY_WARN,
+     config_overrides: dict[str, Any] | None = None,
++    anchor_hold_sec: float = PLAYER_ANCHOR_HOLD_SEC,
+ ) -> BotRunner:
+     """按参数装配完整 BotRunner；dry_run 时使用 MockInputBackend 不触碰真实键鼠。
+ 
+@@ -941,8 +952,15 @@ def build_runner(
+         if calibrator is None:
+             logger.warning(
+                 "⚠️ 地图 %s 未提供可用标定（calibration 缺失或非法）：小地图像素→世界坐标换算已关闭，"
+-                "只靠运动学推算；请用 python tools/calibrate_map.py 重新标定并写回地图 JSON",
++                "只靠运动学推算，长时间运行会漂移到平台外（表现为「有怪却待机」）。可操作步骤：\n"
++                "  1) 站到地图里按 F11（或用截图工具）抓一张含小地图的游戏画面；\n"
++                "  2) python tools/calibrate_map.py --images 截图.png --map-id %s --output %s\n"
++                "     （标完点 s 保存，工具会写出坐标标定与小地图 PNG）；\n"
++                "  3) 重新用 --map %s 启动，日志出现「标定已加载」即生效",
++                resolved_map_id,
+                 resolved_map_id,
++                resolved_map_path,
++                resolved_map_path,
+             )
+         elif calibration_source and calibration_source != "实测":
+             logger.warning(
+@@ -980,6 +998,7 @@ def build_runner(
+             mp_hsv_range=effective_vitals.mp_hsv_range,
+             target_detector=detector,
+             lie_detect_probe=lie_probe,
++            anchor_hold_sec=anchor_hold_sec,
+         )
+     else:
+         logger.info("使用外部注入感知适配器，跳过血蓝 ROI 注入")
+@@ -1160,6 +1179,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
+         help="物理参数档案 JSON；不传则自动加载 config/physics_profile.json",
+     )
+     parser.add_argument("--lie-template", default=None, help="可选测谎弹窗模板图路径")
++    parser.add_argument(
++        "--anchor-hold-sec",
++        type=float,
++        default=PLAYER_ANCHOR_HOLD_SEC,
++        help=(
++            "玩家名字标签被遮挡时，沿用上次锚点位置的容忍秒数（默认 2.5，建议 2~3）。"
++            "超过该时长锚点显式失效并标记低置信，命中判定改用放宽射程"
++        ),
++    )
+     parser.add_argument(
+         "--blackbox-dir",
+         default=None,
+@@ -1285,6 +1313,8 @@ def main(argv: list[str] | None = None) -> int:
+         )
+     if not args.dry_run and not options.serial_port:
+         parser.error("实机模式必须提供 --serial-port，或改用 --dry-run")
++    if not 0.2 <= args.anchor_hold_sec <= 10.0:
++        parser.error(f"--anchor-hold-sec 必须落在 0.2~10.0 秒：{args.anchor_hold_sec}")
+ 
+     accessible, hint = check_hotkey_accessibility()
+     if not accessible:
+@@ -1333,6 +1363,7 @@ def main(argv: list[str] | None = None) -> int:
+             physics_path=args.physics,
+             firmware_policy=args.firmware_policy,
+             config_overrides=options.safety_overrides,
++            anchor_hold_sec=args.anchor_hold_sec,
+         )
+     except ValueError as exc:
+         parser.error(str(exc))
+diff --git a/runtime/runner.py b/runtime/runner.py
+index 4c2761b..a93c4a0 100644
+--- a/runtime/runner.py
++++ b/runtime/runner.py
+@@ -54,7 +54,17 @@ PLAYER_NAME_TAG_OFFSET_X = -13
+ PLAYER_NAME_TAG_OFFSET_Y = -42
+ #: 玩家名字标签被遮挡时，最多沿用「上一次识别到的位置」多久（秒）。
+ #: 超时必须显式失效并回退降级锚点，绝不无限期拿旧位置假装角色还在那里。
+-PLAYER_ANCHOR_HOLD_SEC = 1.0
++#: 实机 2 分 17 秒数据显示名字被技能特效遮挡常在 1s 以上，1.0s 会频繁掉回画面中心，
++#: 导致怪物世界坐标整体偏移 100~200px；这里放宽到 2.5s（可配置）。
++PLAYER_ANCHOR_HOLD_SEC = 2.5
++#: 锚点状态（写入 WorldSnapshot.debug_meta["player_anchor"]，供裁决层判定坐标可信度）
++ANCHOR_STATE_LIVE = "live"
++ANCHOR_STATE_HOLD = "hold"
++ANCHOR_STATE_CENTER = "center"
++ANCHOR_STATE_MISSING = "missing"
++#: 目标明细日志限频（秒）与单行最多打印多少个框
++TARGET_LOG_INTERVAL_SEC = 1.0
++TARGET_LOG_MAX_ITEMS = 8
+ DEFAULT_MAX_SLOW_INTERVAL_SCALE = 8.0
+ STATS_MAX_SAMPLES = 2048
+ LIE_EXIT_CONFIRM_SEC = 0.30
+@@ -195,9 +205,12 @@ class DefaultPerceptionAdapter:
+         target_detector: Callable[[FramePacket], tuple[DetectionBox, ...]] | None = None,
+         lie_detect_probe: Callable[[FramePacket | None, float], bool] | None = None,
+         scroll_tracker: MinimapScrollTracker | None = None,
++        anchor_hold_sec: float = PLAYER_ANCHOR_HOLD_SEC,
+     ) -> None:
+         if stale_after_sec <= 0:
+             raise ValueError(f"帧陈旧阈值必须为正：{stale_after_sec}")
++        if anchor_hold_sec <= 0:
++            raise ValueError(f"玩家锚点容忍窗必须为正：{anchor_hold_sec}")
+         if (hp_roi is None) != (hp_hsv_range is None):
+             raise ValueError("hp_roi 与 hp_hsv_range 必须同时配置")
+         if (mp_roi is None) != (mp_hsv_range is None):
+@@ -222,6 +235,9 @@ class DefaultPerceptionAdapter:
+         self._last_hp = -1.0
+         self._last_mp = 1.0
+         self._center_anchor_logged = False
++        self._anchor_hold_sec = float(anchor_hold_sec)
++        self._anchor_state = ANCHOR_STATE_MISSING
++        self._last_target_log_at: float | None = None
+         # 玩家锚点「识别一次后惯性续接」：名字被遮挡时不立刻掉回画面中心，先沿用上次位置
+         self._anchor_box: DetectionBox | None = None
+         self._anchor_seen_at: float | None = None
+@@ -296,7 +312,7 @@ class DefaultPerceptionAdapter:
+             frame.captured_at > 0.0
+             and (float(now) - float(frame.captured_at)) > self._stale_after_sec
+         )
+-        targets = self._detect_targets(frame)
++        targets = self._detect_targets(frame, float(now))
+         return self._build_snapshot(
+             frame.frame_seq,
+             float(frame.captured_at),
+@@ -394,13 +410,40 @@ class DefaultPerceptionAdapter:
+             logger.info("血条读取已恢复：hp=%.2f", self._last_hp)
+             self._hp_unknown_logged = False
+ 
+-    def _detect_targets(self, frame: FramePacket) -> tuple[DetectionBox, ...]:
++    def _detect_targets(
++        self, frame: FramePacket, now: float | None = None
++    ) -> tuple[DetectionBox, ...]:
+         if self._target_detector is None:
+             return ()
+         boxes = tuple(self._target_detector(frame))
+         logger.debug("识别到目标数量 targets=%d", len(boxes))
++        self._log_target_details(boxes, now)
+         return boxes
+ 
++    def _log_target_details(
++        self, boxes: tuple[DetectionBox, ...], now: float | None
++    ) -> None:
++        """限频打印目标明细（类别/中心坐标/尺寸/置信度），便于用户确认是否误检。
++
++        逐帧打印会刷屏，因此每 TARGET_LOG_INTERVAL_SEC 最多一行，且只列前 N 个框；
++        没有目标时不打印（避免与「无目标」日志重复）。
++        """
++        if not boxes:
++            return
++        timestamp = time.monotonic() if now is None else float(now)
++        last = self._last_target_log_at
++        if last is not None and timestamp - last < TARGET_LOG_INTERVAL_SEC:
++            return
++        self._last_target_log_at = timestamp
++        shown = boxes[:TARGET_LOG_MAX_ITEMS]
++        detail = "; ".join(
++            f"{box.label}@({(box.x1 + box.x2) // 2},{(box.y1 + box.y2) // 2})"
++            f"[{box.x2 - box.x1}x{box.y2 - box.y1}]conf={box.confidence:.2f}"
++            for box in shown
++        )
++        more = "" if len(boxes) <= len(shown) else f" …另 {len(boxes) - len(shown)} 个"
++        logger.info("目标明细 targets=%d：%s%s", len(boxes), detail, more)
++
+     def _player_anchor(
+         self, targets: tuple[DetectionBox, ...], frame: FramePacket, now: float
+     ) -> DetectionBox | None:
+@@ -411,7 +454,7 @@ class DefaultPerceptionAdapter:
+ 
+         名字可能被技能特效/怪物/NPC 遮挡：识别到一次就缓存身体框，之后每帧先用缓存续接
+         （镜头跟随角色，屏幕位置基本不动，所以按「零速度惯性」保持原位置），
+-        连续超过 PLAYER_ANCHOR_HOLD_SEC 都找不回才显式失效、告警并回退到降级锚点。
++        连续超过 anchor_hold_sec（默认 2.5s）都找不回才显式失效、告警并回退到降级锚点。
+         一个怪框都没有且没有缓存时返回 None，让上层放弃换算而不是猜坐标。
+         """
+         players = [box for box in targets if box.label in PLAYER_LABELS]
+@@ -429,6 +472,7 @@ class DefaultPerceptionAdapter:
+                 )
+             self._anchor_box = anchor
+             self._anchor_seen_at = float(now)
++            self._anchor_state = ANCHOR_STATE_LIVE
+             if self._anchor_hold_logged or self._anchor_lost_logged:
+                 logger.info("玩家锚点已恢复实时识别")
+             self._anchor_hold_logged = False
+@@ -437,19 +481,23 @@ class DefaultPerceptionAdapter:
+ 
+         held = self._hold_anchor(float(now))
+         if held is not None:
++            self._anchor_state = ANCHOR_STATE_HOLD
+             return held
+ 
+         if not targets:
++            self._anchor_state = ANCHOR_STATE_MISSING
+             return None
+         height, width = frame.image.shape[:2]
+         if not self._center_anchor_logged:
+             logger.warning(
+-                "未识别到玩家框，按「镜头居中」用画面中心 (%d,%d) 当玩家锚点换算怪物坐标；"
+-                "若角色不在画面中心，请提供能识别玩家位置的模型",
++                "未识别到玩家框，按「镜头居中」用画面中心 (%d,%d) 当玩家锚点换算怪物坐标（低置信）；"
++                "若角色不在画面中心，请提供能识别玩家位置的模型，"
++                "或把角色截图放进 models/templates/player/ 用模板识别名字标签",
+                 width // 2,
+                 height // 2,
+             )
+             self._center_anchor_logged = True
++        self._anchor_state = ANCHOR_STATE_CENTER
+         return DetectionBox(
+             "player",
+             width // 2 - 1,
+@@ -467,12 +515,13 @@ class DefaultPerceptionAdapter:
+         if box is None or seen_at is None:
+             return None
+         elapsed = max(0.0, float(now) - seen_at)
+-        if elapsed > PLAYER_ANCHOR_HOLD_SEC:
++        if elapsed > self._anchor_hold_sec:
+             if not self._anchor_lost_logged:
+                 logger.warning(
+-                    "玩家锚点已丢失 %.2fs（上限 %.1fs），显式失效并回退降级锚点",
++                    "玩家锚点已丢失 %.2fs（容忍窗 %.1fs），显式失效并回退降级锚点；"
++                    "本帧起坐标标为不可信，命中判定改用放宽射程",
+                     elapsed,
+-                    PLAYER_ANCHOR_HOLD_SEC,
++                    self._anchor_hold_sec,
+                 )
+                 self._anchor_lost_logged = True
+             self._anchor_box = None
+@@ -480,9 +529,9 @@ class DefaultPerceptionAdapter:
+             return None
+         if not self._anchor_hold_logged:
+             logger.warning(
+-                "玩家名字被遮挡/未识别，暂用 %.2fs 前的位置惯性续接（最长 %.1fs）",
++                "玩家名字被遮挡/未识别，暂用 %.2fs 前的位置惯性续接（最长 %.1fs，低置信）",
+                 elapsed,
+-                PLAYER_ANCHOR_HOLD_SEC,
++                self._anchor_hold_sec,
+             )
+             self._anchor_hold_logged = True
+         return replace(box, source="player_hold")
+@@ -515,6 +564,12 @@ class DefaultPerceptionAdapter:
+             meta["hp_unknown"] = True
+         if stale:
+             meta["fail_code"] = FailCode.FRAME_STALE.value
++        # 锚点可信度显式下传：裁决层据此决定命中判定是否放宽（不新增契约字段）
++        meta["player_anchor"] = (
++            self._anchor_state if player_box is not None else ANCHOR_STATE_MISSING
++        )
++        if player_box is not None:
++            meta["player_anchor_source"] = str(player_box.source)
+         return WorldSnapshot(
+             frame_seq=int(frame_seq),
+             captured_at=float(captured_at),
+diff --git a/tests/test_arbiter.py b/tests/test_arbiter.py
+index c1a712f..f633d45 100644
+--- a/tests/test_arbiter.py
++++ b/tests/test_arbiter.py
+@@ -922,3 +922,295 @@ def test_world_point_uses_profile_pixel_scale():
+     point = arbiter._world_point(box, _snapshot(world=(50.0, 0.0)), ctx)
+ 
+     assert point == pytest.approx((70.0, 0.0)), "10px 偏移按档案比例放大为 20 世界单位"
++
++
++# ---------------- 锚点降级（P0：看到怪却不打）与技能门限降级 ----------------
++
++def _world_skills() -> JobSkillProfile:
++    """按实机 warrior.json 的射程构造技能：slash 前 120 / thrust 前 170 / spin 四周 90。"""
++    return JobSkillProfile(
++        attacks=(
++            AttackSkillSpec(
++                skill_id="slash",
++                key="1",
++                kind=AttackKind.FRONT_AOE,
++                range_front=120.0,
++                range_back=0.0,
++                range_up=60.0,
++                range_down=70.0,
++                damage_weight=1.0,
++                cooldown_sec=0.9,
++                cast_lock_sec=0.3,
++            ),
++            AttackSkillSpec(
++                skill_id="thrust",
++                key="ctrl",
++                kind=AttackKind.FRONT_SINGLE,
++                range_front=170.0,
++                range_back=0.0,
++                range_up=60.0,
++                range_down=60.0,
++                damage_weight=2.2,
++                cooldown_sec=0.75,
++                cast_lock_sec=0.35,
++                can_hold=False,
++            ),
++            AttackSkillSpec(
++                skill_id="spin",
++                key="shift",
++                kind=AttackKind.CENTERED_AOE,
++                range_front=90.0,
++                range_back=90.0,
++                range_up=50.0,
++                range_down=50.0,
++                damage_weight=1.4,
++                cooldown_sec=1.6,
++                cast_lock_sec=0.45,
++                can_hold=False,
++            ),
++        )
++    )
++
++
++def _anchored_snapshot(
++    offsets: tuple[tuple[float, float], ...],
++    *,
++    truth: tuple[float, float] = (760.0, 420.0),
++    anchor: tuple[float, float] = (760.0, 420.0),
++    source: str = "test",
++    anchor_state: str | None = None,
++    world: tuple[float, float] = (50.0, 0.0),
++) -> WorldSnapshot:
++    """按「真实角色位置 truth / 锚点框中心 anchor」构造快照，模拟锚点偏移。"""
++    player = DetectionBox(
++        "player",
++        int(anchor[0]) - 10,
++        int(anchor[1]) - 20,
++        int(anchor[0]) + 10,
++        int(anchor[1]) + 20,
++        1.0,
++        source,
++    )
++    targets: list[DetectionBox] = [player]
++    for dx, dy in offsets:
++        cx, cy = truth[0] + dx, truth[1] - dy
++        targets.append(
++            DetectionBox("monster", int(cx) - 8, int(cy) - 10, int(cx) + 8, int(cy) + 10, 0.85, "template")
++        )
++    meta: dict[str, object] = {}
++    if anchor_state is not None:
++        meta["player_anchor"] = anchor_state
++    return WorldSnapshot(
++        frame_seq=0,
++        captured_at=0.0,
++        map_id=MAP_ID,
++        world_x=world[0],
++        world_y=world[1],
++        vx=0.0,
++        vy=0.0,
++        loc_source="test",
++        is_blind=False,
++        blind_duration=0.0,
++        hp_ratio=1.0,
++        mp_ratio=1.0,
++        targets=tuple(targets),
++        player_box=player,
++        lie_detect_triggered=False,
++        frame_stale=False,
++        debug_meta=meta,
++    )
++
++
++def test_degraded_camera_center_anchor_still_attacks_visible_monsters():
++    """P0 回归：锚点回退画面中心时坐标整体偏移 180~240px，放宽命中框后必须照样出招。"""
++    skills = _world_skills()
++    ctx = _context(skills, config=_steady_config(skills))
++    # 真实角色 (760,420)，回退锚点 (640,360)：屏幕偏移被算成 +180/+240，实为 +60/+60
++    degraded = _anchored_snapshot(
++        ((60.0, 0.0), (60.0, 20.0)),
++        anchor=(640.0, 360.0),
++        source="camera_center",
++        anchor_state="center",
++    )
++
++    intent = Arbiter().decide(degraded, now=0.0, context=ctx)
++
++    assert intent.intent_type == "attack", "坐标不可信也必须能打，不能全程待机"
++    assert intent.priority == 4
++    assert intent.debug_meta["anchor_trust"] == "degraded"
++    assert intent.debug_meta["range_relax"] == pytest.approx(2.0)
++    assert intent.debug_meta["fail_code"] == "F009_ANCHOR_DEGRADED"
++
++
++def test_degraded_anchor_fail_code_is_edge_triggered_only():
++    """持续降级期间只写 debug_meta，不再逐帧抛失败码，避免日志刷屏。"""
++    skills = _world_skills()
++    ctx = _context(skills, config=_steady_config(skills))
++    snapshot = _anchored_snapshot(
++        ((60.0, 0.0),), anchor=(640.0, 360.0), source="camera_center", anchor_state="center"
++    )
++    arbiter = Arbiter()
++
++    first = arbiter.decide(snapshot, now=0.0, context=ctx)
++    second = arbiter.decide(snapshot, now=2.0, context=ctx)
++
++    assert first.debug_meta["fail_code"] == "F009_ANCHOR_DEGRADED"
++    assert "fail_code" not in second.debug_meta
++    assert second.debug_meta["anchor_trust"] == "degraded"
++
++
++def test_hold_anchor_relaxes_range_and_live_anchor_does_not():
++    """名字遮挡续接（低置信）时轻微放宽；实时可信时绝不放宽，射程不足就该待机。"""
++    skills = _world_skills()
++    ctx = _context(skills, config=_steady_config(skills))
++    far = ((200.0, 0.0),)  # 超出 thrust 170，但在 1.25 倍放宽内（212.5）
++
++    live = Arbiter().decide(
++        _anchored_snapshot(far, world=(9999.0, 9999.0)), now=0.0, context=ctx
++    )
++    held = Arbiter().decide(
++        _anchored_snapshot(far, source="player_hold", anchor_state="hold"),
++        now=0.0,
++        context=ctx,
++    )
++
++    assert live.intent_type == "idle"
++    assert "射程不足" in live.reason
++    assert live.debug_meta["skill_reject"]["slash"] == "射程不足"
++    assert held.intent_type == "attack"
++    assert held.target_id == "thrust"
++    assert held.debug_meta["anchor_trust"] == "hold"
++
++
++def test_missing_anchor_box_is_explicit_and_rate_limited(caplog):
++    """没有锚点时显式失效：不猜坐标、不出招，并且告警限频而不是逐帧刷屏。"""
++    import logging
++
++    skills = _world_skills()
++    ctx = _context(skills, config=_steady_config(skills))
++    snapshot = replace(
++        _anchored_snapshot(((60.0, 0.0),), world=(9999.0, 9999.0)), player_box=None
++    )
++    arbiter = Arbiter()
++    caplog.set_level(logging.WARNING, logger="arbiter.arbiter")
++
++    first = arbiter.decide(snapshot, now=0.0, context=ctx)
++    arbiter.decide(snapshot, now=0.5, context=ctx)
++    arbiter.decide(snapshot, now=6.0, context=ctx)
++
++    assert first.intent_type == "idle"
++    warnings = [record for record in caplog.records if "放弃把" in record.getMessage()]
++    assert len(warnings) == 2, "5 秒内只允许告警一次"
++
++
++def test_single_target_skill_is_not_skipped_when_multiple_monsters():
++    """多怪时单体技能不再被 single_target_max=1 整条跳过（最近目标兜底）。"""
++    single_only = JobSkillProfile(
++        attacks=(
++            AttackSkillSpec(
++                skill_id="thrust",
++                key="ctrl",
++                kind=AttackKind.FRONT_SINGLE,
++                range_front=170.0,
++                range_back=0.0,
++                range_up=60.0,
++                range_down=60.0,
++                damage_weight=2.2,
++                cooldown_sec=0.75,
++                cast_lock_sec=0.35,
++                can_hold=False,
++            ),
++        )
++    )
++    ctx = _context(single_only, config=_steady_config(single_only))
++    snapshot = _anchored_snapshot(((60.0, 0.0), (100.0, 0.0), (140.0, 0.0)))
++
++    intent = Arbiter().decide(snapshot, now=0.0, context=ctx)
++
++    assert intent.intent_type == "attack"
++    assert intent.target_id == "thrust"
++
++
++def test_aoe_still_preferred_over_penalised_single_target():
++    """单体只是降权兜底：群攻能打到更多怪时依然优先群攻。"""
++    skills = _world_skills()
++    ctx = _context(skills, config=_steady_config(skills))
++    snapshot = _anchored_snapshot(((60.0, 0.0), (100.0, 0.0), (140.0, 0.0)))
++
++    intent = Arbiter().decide(snapshot, now=0.0, context=ctx)
++
++    assert intent.target_id == "slash", "三只怪都在 slash 射程内，应优先群攻"
++
++
++def test_aoe_threshold_downgrade_allows_single_hit():
++    """没有别的技能可用时，群攻门限从 hits>=2 降级到 hits>=1，并记录降级原因。"""
++    aoe_only = JobSkillProfile(
++        attacks=(
++            AttackSkillSpec(
++                skill_id="slash",
++                key="1",
++                kind=AttackKind.FRONT_AOE,
++                range_front=120.0,
++                range_back=0.0,
++                range_up=60.0,
++                range_down=70.0,
++                damage_weight=1.0,
++                cooldown_sec=0.9,
++                cast_lock_sec=0.3,
++            ),
++        )
++    )
++    ctx = _context(aoe_only, config=_steady_config(aoe_only))
++    snapshot = _anchored_snapshot(((50.0, 0.0),))
++
++    intent = Arbiter().decide(snapshot, now=0.0, context=ctx)
++
++    assert intent.intent_type == "attack"
++    assert intent.target_id == "slash"
++    assert intent.debug_meta["skill_reject"]["slash"] == "数量门限(命中 1 < 2)"
++
++
++def test_idle_reason_explains_why_monsters_are_not_attacked():
++    """待机不再只写「无战斗目标」：有怪时把射程/门限/冷却与锚点状态写进 reason。"""
++    skills = _world_skills()
++    ctx = _context(skills, config=_steady_config(skills))
++    snapshot = _anchored_snapshot(((600.0, 0.0),), world=(9999.0, 9999.0))
++
++    intent = Arbiter().decide(snapshot, now=0.0, context=ctx)
++
++    assert intent.intent_type == "idle"
++    assert "视野内 1 只怪" in intent.reason
++    assert "射程不足" in intent.reason
++    assert "不在任何平台" in intent.reason, "定位未标定导致的不可导航也必须写进 reason"
++    assert set(intent.debug_meta["skill_reject"]) == {"slash", "thrust", "spin"}
++
++
++def test_anchor_degrade_cycle_never_goes_fully_idle_while_monsters_visible():
++    """复刻实机 2 分 17 秒的「识别→惯性续接→回退画面中心」循环：每个阶段都必须能出招。
++
++    修复前：回退画面中心阶段怪物坐标整体偏 100~200px，命中数恒为 0，整段 idle；
++    修复后：锚点降级期间按放宽射程判定，三个阶段的攻击帧数都必须 > 0。
++    """
++    skills = _world_skills()
++    ctx = _context(skills, config=_steady_config(skills))
++    arbiter = Arbiter()
++    dt = 1.0 / 12.0
++    counts: dict[str, dict[str, int]] = {"live": {}, "hold": {}, "center": {}}
++
++    for index in range(144):
++        phase = index % 48
++        mode = "live" if phase < 24 else ("hold" if phase < 36 else "center")
++        source = {"live": "test", "hold": "player_hold", "center": "camera_center"}[mode]
++        anchor = (760.0, 420.0) if mode != "center" else (640.0, 360.0)
++        snapshot = _anchored_snapshot(
++            ((60.0, 0.0), (120.0, 0.0)),
++            anchor=anchor,
++            source=source,
++            anchor_state=None if mode == "live" else mode,
++            world=(9999.0, 9999.0),
++        )
++        intent = arbiter.decide(snapshot, now=index * dt, context=ctx)
++        counts[mode][intent.intent_type] = counts[mode].get(intent.intent_type, 0) + 1
++
++    for mode in ("live", "hold", "center"):
++        assert counts[mode].get("attack", 0) > 0, f"{mode} 阶段出现「看到怪却全程待机」：{counts[mode]}"
+diff --git a/tests/test_failcodes.py b/tests/test_failcodes.py
+index e45f806..c6eb31a 100644
+--- a/tests/test_failcodes.py
++++ b/tests/test_failcodes.py
+@@ -11,7 +11,8 @@ from core.failcodes import (
+ 
+ 
+ def test_eight_real_fail_codes_and_unknown_are_stable():
+-    expected = {
++    # 已发布的值永久冻结：只允许追加新码，绝不允许改动/删除既有取值
++    published = {
+         "F001_STUCK",
+         "F002_WHIFF",
+         "F003_LIE_DETECT",
+@@ -20,11 +21,15 @@ def test_eight_real_fail_codes_and_unknown_are_stable():
+         "F006_PORT_COOLDOWN",
+         "F007_CLIMB_RETRY_EXHAUSTED",
+         "F008_POST_CAST_CONFLICT",
+-        "F999_UNKNOWN",
+     }
+-    assert {code.value for code in FailCode} == expected
++    added = {"F009_ANCHOR_DEGRADED"}
++    assert published <= {code.value for code in FailCode}
++    assert {code.value for code in FailCode} == published | added | {"F999_UNKNOWN"}
++    assert FailCode.ANCHOR_DEGRADED.value == "F009_ANCHOR_DEGRADED"
+     assert set(FAIL_CODE_LABELS) == set(FailCode)
++    assert FAIL_CODE_LABELS[FailCode.ANCHOR_DEGRADED] == "玩家锚点降级"
+     assert as_fail_code("F001_STUCK") is FailCode.STUCK
++    assert as_fail_code("F009_ANCHOR_DEGRADED") is FailCode.ANCHOR_DEGRADED
+     assert as_fail_code("NOPE") is FailCode.UNKNOWN
+ 
+ 
+diff --git a/tests/test_launcher.py b/tests/test_launcher.py
+index f8217b6..ebc5e7a 100644
+--- a/tests/test_launcher.py
++++ b/tests/test_launcher.py
+@@ -553,3 +553,19 @@ def test_build_runner_wires_physical_estop_relay(tmp_path, monkeypatch):
+     assert runner.is_estopped is True
+     assert runner._backend.held_keys == frozenset(), "物理急停必须清空持键缓存"
+     assert ("RELEASE_ALL",) in runner._backend.events
++
++
++def test_build_runner_passes_anchor_hold_window_to_perceiver(tmp_path):
++    """P1 修复：名字丢失容忍窗可配置，并透传到默认感知适配器（默认 2.5s）。"""
++    runner = run_bot.build_runner(
++        dry_run=True,
++        frame_source=_FakeSource(),
++        blackbox_dir=tmp_path,
++        anchor_hold_sec=3.0,
++    )
++    assert isinstance(runner._perceiver, DefaultPerceptionAdapter)
++    assert runner._perceiver._anchor_hold_sec == pytest.approx(3.0)
++
++    default_parser = run_bot._build_arg_parser()
++    parsed = default_parser.parse_args(["--dry-run"])
++    assert parsed.anchor_hold_sec == pytest.approx(2.5), "默认容忍窗必须是 2~3s 区间内的 2.5s"
+diff --git a/tests/test_runner.py b/tests/test_runner.py
+index 6878f7f..2ed1335 100644
+--- a/tests/test_runner.py
++++ b/tests/test_runner.py
+@@ -484,7 +484,7 @@ def test_default_perception_adapter_reads_hp_bar_from_roi():
+ 
+ 
+ def test_player_anchor_holds_last_position_when_name_tag_occluded_and_expires():
+-    """名字被遮挡时先用上次位置续接，超过 1s 才显式失效回退，恢复后立即切回真实位置。"""
++    """名字被遮挡时先用上次位置续接，超过默认 2.5s 才显式失效回退，恢复后立即切回真实位置。"""
+     name_tag = DetectionBox("player", 160, 376, 230, 402, 0.99, "template")
+     monster = DetectionBox("monster", 150, 20, 170, 60, 0.9, "test")
+     state = {"visible": True}
+@@ -504,9 +504,9 @@ def test_player_anchor_holds_last_position_when_name_tag_occluded_and_expires():
+     def observe(seq: int, now: float):
+         return adapter.observe(
+             FramePacket(seq, now, image, 200, 100, False), frozenset(), now
+-        ).player_box
++        )
+ 
+-    first = observe(1, 100.0)
++    first = observe(1, 100.0).player_box
+     assert first is not None
+     assert (first.x1, first.y1) == (
+         160 + PLAYER_NAME_TAG_OFFSET_X,
+@@ -514,26 +514,96 @@ def test_player_anchor_holds_last_position_when_name_tag_occluded_and_expires():
+     )
+ 
+     state["visible"] = False
+-    held = observe(2, 100.5)
++    held = observe(2, 100.5).player_box
+     assert held is not None
+     assert (held.x1, held.y1) == (first.x1, first.y1), (
+         "名字被遮挡的瞬间必须沿用上次识别到的位置，不能立刻掉回画面中心"
+     )
+     assert held.source == "player_hold", "续接状态必须显式标出来，不能伪装成实时识别"
+ 
+-    expired = observe(3, 101.5)
++    # 1.5s / 2.4s 都还在新的 2.5s 容忍窗内：实机 1s 就失效会让怪物坐标整体偏移
++    still_held = observe(3, 102.4).player_box
++    assert still_held is not None and still_held.source == "player_hold"
++    assert observe(3, 102.4).debug_meta["player_anchor"] == "hold"
++
++    expired_snapshot = observe(4, 102.6)
++    expired = expired_snapshot.player_box
+     assert expired is not None
+     assert (
+         (expired.x1 + expired.x2) / 2.0,
+         (expired.y1 + expired.y2) / 2.0,
+     ) == (100.0, 50.0), "丢失超过容忍上限必须显式失效并回退到画面中心降级锚点"
++    assert expired_snapshot.debug_meta["player_anchor"] == "center", (
++        "回退到画面中心必须在快照里显式标记，裁决层据此放宽命中判定"
++    )
+ 
+     state["visible"] = True
+-    recovered = observe(4, 101.6)
++    recovered = observe(5, 102.7).player_box
+     assert recovered is not None
+     assert (recovered.x1, recovered.y1) == (first.x1, first.y1), "名字恢复后要立刻切回真实识别位置"
+ 
+ 
++def test_player_anchor_hold_window_is_configurable():
++    """容忍窗可配置：自定义 0.8s 时，0.9s 就必须判定失效（不再依赖写死的 1.0s）。"""
++    name_tag = DetectionBox("player", 160, 376, 230, 402, 0.99, "template")
++    monster = DetectionBox("monster", 150, 20, 170, 60, 0.9, "test")
++    state = {"visible": True}
++
++    adapter = DefaultPerceptionAdapter(
++        tracker=object(),
++        bars=None,
++        locator=KinematicsFusionLocator(),
++        map_id=MAP_ID,
++        target_detector=lambda _frame: (monster, name_tag) if state["visible"] else (monster,),
++        anchor_hold_sec=0.8,
++    )
++    image = np.zeros((100, 200, 3), dtype=np.uint8)
++
++    def observe(seq: int, now: float):
++        return adapter.observe(FramePacket(seq, now, image, 200, 100, False), frozenset(), now).player_box
++
++    assert observe(1, 100.0) is not None
++    state["visible"] = False
++    held = observe(2, 100.7)
++    assert held is not None and held.source == "player_hold"
++    expired = observe(3, 100.9)
++    assert expired is not None and expired.source == "camera_center"
++
++    with pytest.raises(ValueError, match="玩家锚点容忍窗必须为正"):
++        DefaultPerceptionAdapter(
++            tracker=object(),
++            bars=None,
++            locator=KinematicsFusionLocator(),
++            anchor_hold_sec=0.0,
++        )
++
++
++def test_target_details_log_is_rate_limited(caplog):
++    """P2 诊断：目标明细带类别/坐标/置信度，且每秒最多一行，不刷屏。"""
++    monster = DetectionBox("monster", 150, 20, 170, 60, 0.87, "template")
++    player = DetectionBox("player", 100, 100, 120, 140, 0.95, "test")
++    adapter = DefaultPerceptionAdapter(
++        tracker=object(),
++        bars=None,
++        locator=KinematicsFusionLocator(),
++        map_id=MAP_ID,
++        target_detector=lambda _frame: (monster, player),
++    )
++    image = np.zeros((100, 200, 3), dtype=np.uint8)
++    caplog.set_level(logging.INFO, logger="runtime.runner")
++
++    for seq, now in ((1, 100.0), (2, 100.2), (3, 100.9)):
++        adapter.observe(FramePacket(seq, now, image, 200, 100, False), frozenset(), now)
++    adapter.observe(FramePacket(4, 101.1, image, 200, 100, False), frozenset(), 101.1)
++
++    details = [record for record in caplog.records if "目标明细" in record.getMessage()]
++    assert len(details) == 2, "同一秒内的多帧只允许打印一行目标明细"
++    message = details[0].getMessage()
++    assert "monster@(160,40)" in message
++    assert "conf=0.87" in message
++    assert "player@(110,120)" in message
++
++
+ def test_player_anchor_prefers_player_detection_and_falls_back_to_camera_center():
+     """裁决层要靠 player_box 把怪框换算成世界坐标：优先玩家框，缺失时用画面中心。"""
+     player = DetectionBox("player", 50, 20, 70, 60, 0.9, "test")
+-- 
+2.47.3
+
