@@ -583,6 +583,31 @@ def test_player_anchor_warns_when_name_tag_and_map_bounds_disagree(caplog):
     assert any("玩家锚点与地图边界预测偏差" in rec.message for rec in caplog.records)
 
 
+def test_player_anchor_ignores_name_text_in_bottom_left_hud():
+    """左下角 HUD 角色信息栏也显示角色名，不能把那里的文字当成脚下名字标签。"""
+    image = np.zeros((720, 1280, 3), dtype=np.uint8)
+    frame = FramePacket(1, 100.0, image, 1280, 720, False)
+    monster = DetectionBox("monster", 500, 300, 540, 340, 0.9, "test")
+    hud_name = DetectionBox("player", 85, 702, 126, 718, 0.98, "template")
+    real_name = DetectionBox("player", 180, 421, 221, 437, 0.97, "template")
+
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        target_detector=lambda _frame: (hud_name, real_name, monster),
+    )
+
+    anchor = adapter.observe(frame, frozenset(), 100.0).player_box
+
+    assert anchor is not None
+    assert (anchor.x1, anchor.y1) == (
+        180 + PLAYER_NAME_TAG_OFFSET_X,
+        421 + PLAYER_NAME_TAG_OFFSET_Y,
+    )
+
+
 def test_player_anchor_prefers_player_detection_and_falls_back_to_camera_center():
     """裁决层要靠 player_box 把怪框换算成世界坐标：优先玩家框，缺失时用画面中心。"""
     player = DetectionBox("player", 50, 20, 70, 60, 0.9, "test")

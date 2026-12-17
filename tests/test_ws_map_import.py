@@ -83,12 +83,19 @@ def _make_ws_root(tmp_path: Path, *, png_size: tuple[int, int] = (20, 10)) -> Pa
         _node("centerY", 100),
         _node("mag", 4),
     )
+    info = _sub(
+        "info",
+        _node("VRLeft", -20),
+        _node("VRTop", -30),
+        _node("VRRight", 250),
+        _node("VRBottom", 150),
+    )
     raw = {
         "name": "100000001.img",
         "type": "sub",
         "properties": [
             _node("version", 10),
-            _sub("info"),
+            info,
             foothold,
             ladder,
             portal,
@@ -156,6 +163,8 @@ def test_convert_builds_calibration_from_minimap_fields(tmp_path):
     # 边界在标定矩形基础上外扩到覆盖所有平台（上层平台 y=-100 外扩 24）
     assert calib["bounds"] == [-100.0, -124.0, 300.0, 100.0]
     assert data["minimap_image"] == "minimap/100000001.png"
+    # 镜头夹取边界来自 info 的 VR 字段，与 miniMap 世界范围是两套数据
+    assert data["camera_bounds"] == [-20.0, -30.0, 250.0, 150.0]
 
 
 def test_convert_skips_calibration_when_minimap_size_mismatches(tmp_path):

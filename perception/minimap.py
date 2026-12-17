@@ -46,7 +46,8 @@ DOT_HSV_UPPER = (38, 255, 255)
 DOT_MIN_AREA = 4
 DOT_MAX_AREA = 400
 DOT_MIN_SOLIDITY = 0.5
-DOT_MAX_ASPECT = 2.0
+#: 玩家黄点近似方形（6x6）；地图里的黄色树叶等装饰常呈 5x3 细长条，收紧长宽比先排除
+DOT_MAX_ASPECT = 1.5
 DOT_SEARCH_RADIUS = 20
 DOT_MATCH_SCORE = 0.92
 DOT_TEMPLATE_PAD = 2
@@ -496,15 +497,21 @@ class WhiteFrameDetector:
         if width <= 2 or height <= 2:
             return None
 
-        # 首选：按小地图比例内缩
+        # WingsMS 等带标题栏的小地图面板：画布只占面板下部的一条深色横带，
+        # 按整体比例内缩会把标题栏算进内容区，必须先定位深色画布带。
+        band_rect = self._dark_band_rect(gray, peeled)
+        if band_rect is not None:
+            band_height = band_rect[3] - band_rect[1]
+            if band_height <= height * 0.75:
+                return band_rect
+
+        # 次选：按小地图比例内缩（无标题栏的经典小地图）
         inset_x = int(round(width * CONTENT_INSET_X_RATIO))
         inset_y = int(round(height * CONTENT_INSET_Y_RATIO))
         inset = (px1 + inset_x, py1 + inset_y, px2 - inset_x, py2 - inset_y)
         if self._dark_enough(gray, inset):
             return inset
 
-        # 次选：深色画布带
-        band_rect = self._dark_band_rect(gray, peeled)
         if band_rect is not None:
             return band_rect
 
@@ -559,13 +566,26 @@ class WhiteFrameDetector:
         inner = gray[y1 + 1:y2 - 1, x1 + 1:x2 - 1]
         if inner.size == 0:
             return None
-        band = self._largest_band((inner <= WHITE_DARK_GRAY_MAX).mean(axis=1))
+        dark = inner <= WHITE_DARK_GRAY_MAX
+        band = self._largest_band(dark.mean(axis=1))
         if band is None:
             return None
         band_height = band[1] - band[0] + 1
         if band_height / float(y2 - y1) < MIN_BAND_RATIO:
             return None
-        rect = (x1 + 1, y1 + 1 + band[0], x2 - 1, y1 + 2 + band[1])
+        # 再按列裁到画布真实左右边界，排除面板白边/标题栏左右留白
+        cols = self._largest_band(dark[band[0]:band[1] + 1].mean(axis=0))
+        if cols is None:
+            return None
+        col_width = cols[1] - cols[0] + 1
+        if col_width / float(x2 - x1) < MIN_BAND_RATIO:
+            return None
+        rect = (
+            x1 + 1 + cols[0],
+            y1 + 1 + band[0],
+            x1 + 1 + cols[1] + 1,
+            y1 + 1 + band[1] + 1,
+        )
         return rect if self._dark_enough(gray, rect) else None
 
     def _largest_dark_component(

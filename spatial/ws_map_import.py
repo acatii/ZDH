@@ -374,6 +374,10 @@ def convert_ws_map(
     if minimap_image:
         data["minimap_image"] = minimap_image
 
+    camera_bounds = _extract_camera_bounds(props)
+    if camera_bounds is not None:
+        data["camera_bounds"] = camera_bounds
+
     minimap_source = find_minimap_source(ws_root, mid)
     if minimap_source is not None:
         calibration = _build_calibration(props, minimap_source, mid)
@@ -396,6 +400,28 @@ def _expand_bounds(
         min_y = min(min_y, node["y"] - margin)
         max_y = max(max_y, node["y"] + margin)
     return [round(min_x, 4), round(min_y, 4), round(max_x, 4), round(max_y, 4)]
+
+
+def _extract_camera_bounds(props: dict[str, Any]) -> list[float] | None:
+    """从 info 的 VRLeft/VRTop/VRRight/VRBottom 提取镜头夹取边界（世界坐标）。
+
+    这是客户端真正用于限制镜头移动的地图边界，和 miniMap.width/height 算出的
+    小地图世界范围不一定一致；缺失或非法时返回 None，由调用方回退旧逻辑。
+    """
+    info = props.get("info")
+    if not isinstance(info, dict):
+        return None
+    values = _sub_values(info)
+    try:
+        left = float(values["VRLeft"])
+        top = float(values["VRTop"])
+        right = float(values["VRRight"])
+        bottom = float(values["VRBottom"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if right <= left or bottom <= top:
+        return None
+    return [round(left, 4), round(top, 4), round(right, 4), round(bottom, 4)]
 
 
 def _build_calibration(

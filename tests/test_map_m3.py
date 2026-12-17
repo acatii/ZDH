@@ -517,6 +517,29 @@ def test_map_check_cli_returns_two_for_missing_or_invalid_file(tmp_path):
     assert map_check_main(["--map", str(invalid)]) == 2
 
 
+def test_camera_bounds_prefers_vr_then_calibration():
+    """镜头夹取边界必须优先用解包 VR 边界，缺失/非法时才回退标定 bounds。"""
+
+    class _Profile:
+        bounds = (-746.0, -237.0, 2687.0, 1034.0)
+
+    class _Calibrator:
+        profile = _Profile()
+
+    assert run_bot._resolve_camera_bounds(
+        {"camera_bounds": [-661, -151, 2618, 883]}, _Calibrator(), None
+    ) == (-661.0, -151.0, 2618.0, 883.0)
+    assert run_bot._resolve_camera_bounds({}, _Calibrator(), None) == (
+        -746.0,
+        -237.0,
+        2687.0,
+        1034.0,
+    )
+    assert run_bot._resolve_camera_bounds(
+        {"camera_bounds": [1, 2, 3]}, _Calibrator(), None
+    ) == (-746.0, -237.0, 2687.0, 1034.0)
+
+
 # ---------------- run_bot 启动闸门与 override 生效 ----------------
 
 class _FakeSource(FrameSource):

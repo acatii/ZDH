@@ -603,6 +603,43 @@ def _apply_default_override_if_present(
     return apply_override(map_data, _load_map_override(sibling), label=str(sibling)), sibling
 
 
+def _parse_bounds(raw: object) -> tuple[float, float, float, float] | None:
+    """解析 [min_x, min_y, max_x, max_y]；长度/类型/大小关系非法返回 None。"""
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    try:
+        min_x, min_y, max_x, max_y = (float(value) for value in raw)
+    except (TypeError, ValueError):
+        return None
+    if max_x <= min_x or max_y <= min_y:
+        return None
+    return (min_x, min_y, max_x, max_y)
+
+
+def _resolve_camera_bounds(
+    map_data: object,
+    calibrator: MinimapCalibrator | None,
+    topology: MapTopology | None,
+) -> tuple[float, float, float, float] | None:
+    """镜头夹取边界优先级：解包 VR 边界 > 标定 bounds > 拓扑节点包围盒。
+
+    客户端限制镜头移动用的是地图 info 的 VRLeft/VRTop/VRRight/VRBottom，
+    与 miniMap.width/height 换算出的小地图世界范围并不相同；必须优先用 VR。
+    """
+    if isinstance(map_data, dict):
+        raw = map_data.get("camera_bounds")
+        parsed = _parse_bounds(raw)
+        if parsed is not None:
+            return parsed
+        if raw is not None:
+            logger.warning("地图 camera_bounds 非法，已忽略并回退标定边界：%r", raw)
+    if calibrator is not None and calibrator.profile.bounds is not None:
+        return calibrator.profile.bounds
+    if topology is not None:
+        return _topology_bounds(topology)
+    return None
+
+
 def _topology_bounds(topology: MapTopology) -> tuple[float, float, float, float] | None:
     """从拓扑节点推算地图边界，供没有标定档案时兜底镜头夹取换算。"""
     nodes = list(topology.nodes)
@@ -967,19 +1004,15 @@ def build_runner(
                 calibration_source,
             )
 
-    map_bounds: tuple[float, float, float, float] | None = None
-    if calibrator is not None and calibrator.profile.bounds is not None:
-        map_bounds = calibrator.profile.bounds
-    elif topo is not None:
-        map_bounds = _topology_bounds(topo)
+    map_bounds = _resolve_camera_bounds(map_data, calibrator, topo)
     if map_bounds is None:
         logger.warning(
-            "地图缺少边界信息（calibration.bounds 与拓扑节点均不可用）："
+            "地图缺少边界信息（camera_bounds、calibration.bounds 与拓扑节点均不可用）："
             "玩家锚点兜底仍只能回退画面中心"
         )
     else:
         logger.info(
-            "玩家锚点兜底已启用：地图边界 %s（名字被遮挡时按镜头夹取推算屏幕位置）",
+            "玩家锚点兜底已启用：镜头边界 %s（名字被遮挡时按镜头夹取推算屏幕位置）",
             map_bounds,
         )
 

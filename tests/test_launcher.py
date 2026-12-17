@@ -531,12 +531,24 @@ def test_build_runner_wires_physical_estop_relay(tmp_path, monkeypatch):
             captured["callback"] = on_physical_estop
             captured["firmware_policy"] = firmware_policy
 
+    class _StubNotifier:
+        """测试必须拦截桌面弹窗，否则会真的在屏幕上弹出「MapleBot 急停」。"""
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def notify(self, title: str, message: str) -> bool:
+            self.calls.append((title, message))
+            return True
+
+    notifier = _StubNotifier()
     monkeypatch.setattr(run_bot, "LeonardoSerialBackend", _FakeSerialBackend)
     runner = run_bot.build_runner(
         dry_run=False,
         serial_port="COM_TEST",
         frame_source=_FakeSource(),
         perceiver=_StubPerceiver(),
+        alert_notifier=notifier,
         blackbox_dir=tmp_path,
         firmware_policy="block",
     )
@@ -553,3 +565,4 @@ def test_build_runner_wires_physical_estop_relay(tmp_path, monkeypatch):
     assert runner.is_estopped is True
     assert runner._backend.held_keys == frozenset(), "物理急停必须清空持键缓存"
     assert ("RELEASE_ALL",) in runner._backend.events
+    assert ("MapleBot 急停", "物理急停：E:physical_estop") in notifier.calls

@@ -53,6 +53,10 @@ DEFAULT_SUSTAINED_SLOW_SEC = 2.0
 #: 名字框中心 → 角色身体中心的偏移（像素，实测 1280x720：右移 -13、上移 -42）。
 PLAYER_NAME_TAG_OFFSET_X = -13
 PLAYER_NAME_TAG_OFFSET_Y = -42
+#: 左下角 HUD 角色信息栏同样显示角色名，模板会把它误当成脚下名字标签；
+#: 按画面比例排除该角落（1280x720 时约为 x<205、y>677 的底部左侧区域）。
+PLAYER_HUD_EXCLUDE_X_RATIO = 0.16
+PLAYER_HUD_EXCLUDE_Y_RATIO = 0.94
 #: 名字模板锚点与「地图边界 + 世界坐标」预测位置的最大允许偏差；超过即告警提示检查标定
 CAMERA_ANCHOR_DEVIATION_WARN_PX = 80.0
 #: 玩家名字标签被遮挡时，最多沿用「上一次识别到的位置」多久（秒）。
@@ -467,7 +471,12 @@ class DefaultPerceptionAdapter:
         一个怪框都没有且没有缓存时返回 None，让上层放弃换算而不是猜坐标。
         """
         height, width = frame.image.shape[:2]
-        players = [box for box in targets if box.label in PLAYER_LABELS]
+        players = [
+            box
+            for box in targets
+            if box.label in PLAYER_LABELS
+            and not self._is_hud_name_candidate(box, width, height)
+        ]
         if players:
             box = max(players, key=lambda item: (item.x2 - item.x1) * (item.y2 - item.y1))
             anchor = box
@@ -557,6 +566,16 @@ class DefaultPerceptionAdapter:
             height // 2 + 1,
             1.0,
             "camera_center",
+        )
+
+    @staticmethod
+    def _is_hud_name_candidate(box: DetectionBox, width: int, height: int) -> bool:
+        """判断玩家名字框是否落在左下角 HUD 角色信息栏（那里也会显示角色名）。"""
+        cx = (box.x1 + box.x2) / 2.0
+        cy = (box.y1 + box.y2) / 2.0
+        return (
+            cx < width * PLAYER_HUD_EXCLUDE_X_RATIO
+            and cy > height * PLAYER_HUD_EXCLUDE_Y_RATIO
         )
 
     def _hold_anchor(self, now: float) -> DetectionBox | None:

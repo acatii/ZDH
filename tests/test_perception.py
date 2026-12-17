@@ -80,6 +80,23 @@ def test_light_stroke_is_peeled_before_content():
     assert box.x1 >= FRAME_BOX[0] + 5
 
 
+def test_white_frame_with_header_extracts_canvas_band():
+    # 模拟 WingsMS 带标题栏的小地图面板：标题栏浅色，地图画布只是面板下部的深色横带
+    image = np.full((600, 800, 3), BACKGROUND, np.uint8)
+    image[15:178, 10:234] = 180
+    image[15, 10:234] = WHITE
+    image[177, 10:234] = WHITE
+    image[15:178, 10] = WHITE
+    image[15:178, 233] = WHITE
+    image[86:165, 15:229] = CANVAS
+
+    box = WhiteFrameDetector().detect(_frame(image))
+
+    assert box is not None
+    assert (box.x1, box.y1, box.x2, box.y2) == (15, 86, 229, 165)
+    assert (box.x2 - box.x1, box.y2 - box.y1) == (214, 79)
+
+
 def test_transient_occlusion_reuses_previous_box():
     detector = WhiteFrameDetector()
     clean = detector.detect(_frame(_minimap_scene()))
@@ -162,6 +179,18 @@ def test_yellow_dot_tracker_follows_moving_dot_not_decoys():
         assert math.hypot(center[0] - truth[0], center[1] - truth[1]) <= 3.0
         for decoy in DECOYS:
             assert math.hypot(center[0] - decoy[0], center[1] - decoy[1]) > 10.0
+
+
+def test_yellow_dot_tracker_ignores_elongated_yellow_decoy():
+    image = np.full((60, 120, 3), 30, np.uint8)
+    cv2.circle(image, (20, 30), 3, YELLOW_BGR, -1)
+    cv2.rectangle(image, (90, 20), (94, 22), YELLOW_BGR, -1)  # 5x3 细长黄色装饰
+
+    box = YellowDotTracker().update(_frame(image))
+
+    assert box is not None
+    assert (box.x1 + box.x2) / 2.0 == pytest.approx(20, abs=3.0)
+    assert (box.y1 + box.y2) / 2.0 == pytest.approx(30, abs=3.0)
 
 
 def test_yellow_dot_tracker_reset_requires_reconfirmation():
