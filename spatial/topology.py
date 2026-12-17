@@ -107,10 +107,27 @@ class PlatformNode:
     spawn: bool = False
     terminal: bool = False
     decoration: bool = False
+    #: 斜坡/起伏平台的真实高度区间（可选）；y 仍为平台代表高度，locate_node 用区间吸附
+    y_min: float | None = None
+    y_max: float | None = None
 
     def __post_init__(self) -> None:
         if self.x_max <= self.x_min:
             raise ValueError(f"平台 x 区间非法：{self.node_id} [{self.x_min}, {self.x_max}]")
+        if (self.y_min is None) != (self.y_max is None):
+            raise ValueError(f"平台高度区间必须成对给出：{self.node_id}")
+        if self.y_min is not None and self.y_max is not None and self.y_max < self.y_min:
+            raise ValueError(f"平台高度区间非法（y_max < y_min）：{self.node_id}")
+
+    def y_distance(self, y: float) -> float:
+        """目标高度到平台高度区间的距离；无区间时退化为到代表高度 y 的距离。"""
+        if self.y_min is None or self.y_max is None:
+            return abs(self.y - y)
+        if y < self.y_min:
+            return self.y_min - y
+        if y > self.y_max:
+            return y - self.y_max
+        return 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -550,6 +567,8 @@ class MapTopology:
                     spawn=bool(item.get("spawn", False)),
                     terminal=bool(item.get("terminal", False)),
                     decoration=bool(item.get("decoration", False)),
+                    y_min=_optional_float(item, "y_min"),
+                    y_max=_optional_float(item, "y_max"),
                 )
                 for item in data.get("nodes", [])
             ]
@@ -853,7 +872,8 @@ class MapTopology:
         """把世界坐标吸附到最近的可站立平台；找不到返回 None。"""
         best: tuple[tuple[float, float, str], PlatformNode] | None = None
         for node in self._nodes.values():
-            if abs(node.y - y) > y_tolerance:
+            y_distance = node.y_distance(y)
+            if y_distance > y_tolerance:
                 continue
             if x < node.x_min - x_tolerance or x > node.x_max + x_tolerance:
                 continue
@@ -861,7 +881,7 @@ class MapTopology:
                 interval_distance = 0.0
             else:
                 interval_distance = min(abs(x - node.x_min), abs(x - node.x_max))
-            key = (abs(node.y - y), interval_distance, node.node_id)
+            key = (y_distance, interval_distance, node.node_id)
             if best is None or key < best[0]:
                 best = (key, node)
         return best[1] if best is not None else None

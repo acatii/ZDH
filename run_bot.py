@@ -131,6 +131,7 @@ from runtime.runner import BotRunner, DefaultPerceptionAdapter, PerceptionAdapte
 from runtime.watchdog import SafetyWatchdog
 from spatial.calibration import CalibrationProfile, MinimapCalibrator
 from spatial.topology import ConnectivityReport, MapTopology, apply_override
+from spatial.ws_map_import import DEFAULT_WS_ROOT
 
 logger = logging.getLogger("run_bot")
 
@@ -602,6 +603,20 @@ def _apply_default_override_if_present(
     return apply_override(map_data, _load_map_override(sibling), label=str(sibling)), sibling
 
 
+def _topology_bounds(topology: MapTopology) -> tuple[float, float, float, float] | None:
+    """从拓扑节点推算地图边界，供没有标定档案时兜底镜头夹取换算。"""
+    nodes = list(topology.nodes)
+    if not nodes:
+        return None
+    min_x = min(node.x_min for node in nodes)
+    max_x = max(node.x_max for node in nodes)
+    min_y = min(node.y_min if node.y_min is not None else node.y for node in nodes)
+    max_y = max(node.y_max if node.y_max is not None else node.y for node in nodes)
+    if max_x <= min_x or max_y <= min_y:
+        return None
+    return (min_x, min_y, max_x, max_y)
+
+
 def _enforce_map_connectivity(topology: MapTopology, map_label: str) -> ConnectivityReport:
     """启动时连通性自检：ERROR 阻断启动并给中文修复提示，WARNING 全部落日志。"""
     report = topology.validate_connectivity()
@@ -952,6 +967,22 @@ def build_runner(
                 calibration_source,
             )
 
+    map_bounds: tuple[float, float, float, float] | None = None
+    if calibrator is not None and calibrator.profile.bounds is not None:
+        map_bounds = calibrator.profile.bounds
+    elif topo is not None:
+        map_bounds = _topology_bounds(topo)
+    if map_bounds is None:
+        logger.warning(
+            "地图缺少边界信息（calibration.bounds 与拓扑节点均不可用）："
+            "玩家锚点兜底仍只能回退画面中心"
+        )
+    else:
+        logger.info(
+            "玩家锚点兜底已启用：地图边界 %s（名字被遮挡时按镜头夹取推算屏幕位置）",
+            map_bounds,
+        )
+
     if perceiver is None:
         logger.info(
             "血蓝配置来源：%s；hp_roi=%s hp_hsv=%s mp_roi=%s mp_hsv=%s",
@@ -980,6 +1011,9 @@ def build_runner(
             mp_hsv_range=effective_vitals.mp_hsv_range,
             target_detector=detector,
             lie_detect_probe=lie_probe,
+            map_bounds=map_bounds,
+            pixel_scale_x=resolved_physics.pixel_scale,
+            pixel_scale_y=resolved_physics.pixel_scale,
         )
     else:
         logger.info("使用外部注入感知适配器，跳过血蓝 ROI 注入")
@@ -1144,6 +1178,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "不传则自动加载 maps/default_map.json）",
     )
     parser.add_argument(
+        "--map-id",
+        default=None,
+        help="按解包地图 ID 加载（如 104040000）：自动从 --ws-root 解包数据生成 "
+        "maps/ws/<ID>.json 后使用；与 --map 互斥",
+    )
+    parser.add_argument(
+        "--ws-root",
+        default=str(DEFAULT_WS_ROOT),
+        help=f"WingsMS 解包根目录（默认 {DEFAULT_WS_ROOT}），仅 --map-id 时使用",
+    )
+    parser.add_argument(
         "--map-override",
         default=None,
         help="地图覆写 JSON 路径（禁用/覆写/微调/补边；不传则尝试加载地图同目录的 "
@@ -1259,6 +1304,23 @@ def main(argv: list[str] | None = None) -> int:
         return launch_config_ui(DEFAULT_USER_CONFIG_PATH)
     configure_logging(args.log_dir, args.log_retention_days)
     logger.info("ZDH v%s 启动（Python %s）", APP_VERSION, sys.version.split()[0])
+    if args.map_id is not None:
+        if args.map is not None:
+            parser.error("--map 与 --map-id 只能指定一个")
+        try:
+            from spatial.ws_map_import import (
+                DEFAULT_IMPORT_DIR as WS_IMPORT_DIR,
+                import_ws_map,
+                normalize_map_id,
+            )
+
+            map_path = WS_IMPORT_DIR / f"{normalize_map_id(args.map_id)}.json"
+            if not map_path.is_file():
+                logger.info("按地图 ID %s 从解包数据生成地图：%s", args.map_id, map_path)
+                map_path = import_ws_map(args.ws_root, args.map_id, WS_IMPORT_DIR)
+            args.map = str(map_path)
+        except (FileNotFoundError, ValueError) as exc:
+            parser.error(f"地图 ID 加载失败：{exc}")
     try:
         options = resolve_launch_options(
             window_title=args.window_title,

@@ -922,3 +922,20 @@ def test_world_point_uses_profile_pixel_scale():
     point = arbiter._world_point(box, _snapshot(world=(50.0, 0.0)), ctx)
 
     assert point == pytest.approx((70.0, 0.0)), "10px 偏移按档案比例放大为 20 世界单位"
+
+
+def test_world_point_y_increases_downward_with_screen():
+    """地图/小地图世界 y 向下为正：屏幕下方的怪世界 y 更大，符号不能反。"""
+    skills = _basic_skills()
+    ctx = ArbiterContext(
+        topology=_topology(),
+        skills=skills,
+        config=BotConfig.standard(MAP_ID, skills),
+        physics=_physics_profile(pixel_scale=2.0),
+    )
+    arbiter = Arbiter()
+    box = DetectionBox("monster", 112, 132, 128, 148, 0.8, "test")
+
+    point = arbiter._world_point(box, _snapshot(world=(50.0, 0.0)), ctx)
+
+    assert point == pytest.approx((70.0, 40.0)), "屏幕下方 20px 放大为世界 y +40"

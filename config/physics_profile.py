@@ -7,8 +7,8 @@
     {
       "schema_version": 1,
       "fields": {
-        "max_speed": {"value": 240.0, "unit": "世界单位/秒",
-                      "range": [0.0, 2000.0], "source": "内置估计"},
+        "max_speed": {"value": 125.0, "unit": "世界单位/秒",
+                      "range": [0.0, 2000.0], "source": "实测"},
         ...
       }
     }
@@ -65,40 +65,48 @@ PHYSICS_SCHEMA: tuple[PhysicsFieldSpec, ...] = (
         "世界单位/秒",
         0.0,
         2000.0,
-        240.0,
-        "平地全速位移；由「已知距离 ÷ 用时」实测",
+        125.0,
+        "平地全速位移；MAC 交接 v83 实测 v_x=125 px/s（100% 移速，T16_15）",
     ),
     PhysicsFieldSpec(
         "push_accel",
         "世界单位/秒²",
         0.0,
         5000.0,
-        900.0,
-        "起步加速度；由「全速 ÷ 起速用时」实测",
+        1400.0,
+        "起步加速度；MAC 交接 v83 实测 a_push≈1400 px/s²（T17_2）",
     ),
     PhysicsFieldSpec(
         "drag_accel",
         "世界单位/秒²",
         0.0,
         5000.0,
-        1600.0,
-        "松键刹车减速度；由「全速 ÷ 刹停用时」实测",
+        800.0,
+        "松键刹车减速度；MAC 交接 v83 实测 a_drag≈800 px/s²（T17_2）",
     ),
     PhysicsFieldSpec(
         "jump_speed",
         "世界单位/秒",
         0.0,
         2000.0,
-        520.0,
-        "起跳垂直初速；由「跳跃高度与到顶用时」实测",
+        555.0,
+        "起跳垂直初速；MAC 交接 v83 实测 |v_y0|=555 px/s（T16_15）",
+    ),
+    PhysicsFieldSpec(
+        "gravity",
+        "世界单位/秒²",
+        0.0,
+        10000.0,
+        2000.0,
+        "跳跃重力加速度；MAC 交接 v83 实测 g=2000 px/s²（T16_15）",
     ),
     PhysicsFieldSpec(
         "climb_speed",
         "世界单位/秒",
         0.0,
         1000.0,
-        160.0,
-        "爬绳速度；由「绳长 ÷ 爬完用时」实测",
+        110.0,
+        "爬绳速度；MAC 交接 v83 实测 v_climb 100~120 px/s，取中值 110（T16_15）",
     ),
     PhysicsFieldSpec(
         "teleport_dist",
@@ -241,6 +249,10 @@ class PhysicsProfile:
     @property
     def jump_speed(self) -> float:
         return self.values["jump_speed"]
+
+    @property
+    def gravity(self) -> float:
+        return self.values["gravity"]
 
     @property
     def climb_speed(self) -> float:

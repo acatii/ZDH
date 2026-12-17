@@ -46,6 +46,26 @@ def test_shipped_profile_has_all_fields_with_unit_range_and_source():
         assert spec.minimum <= profile.values[spec.name] <= spec.maximum
 
 
+def test_shipped_profile_uses_mac_v83_motion_values():
+    profile = load_physics_profile(SHIPPED_PROFILE)
+
+    assert profile.max_speed == pytest.approx(125.0)
+    assert profile.push_accel == pytest.approx(1400.0)
+    assert profile.drag_accel == pytest.approx(800.0)
+    assert profile.jump_speed == pytest.approx(555.0)
+    assert profile.gravity == pytest.approx(2000.0)
+    assert profile.climb_speed == pytest.approx(110.0)
+    for name in (
+        "max_speed",
+        "push_accel",
+        "drag_accel",
+        "jump_speed",
+        "gravity",
+        "climb_speed",
+    ):
+        assert profile.source(name) == SOURCE_MEASURED
+
+
 def test_default_profile_matches_schema_estimates():
     profile = default_physics_profile()
 

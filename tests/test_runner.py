@@ -534,6 +534,55 @@ def test_player_anchor_holds_last_position_when_name_tag_occluded_and_expires():
     assert (recovered.x1, recovered.y1) == (first.x1, first.y1), "名字恢复后要立刻切回真实识别位置"
 
 
+def test_player_anchor_falls_back_to_map_bounds_camera_offset_when_name_missing():
+    """名字缺失时用地图边界 + 世界坐标推算角色屏幕位置，而不是掉回画面中心。"""
+    monster = DetectionBox("monster", 120, 40, 140, 60, 0.9, "test")
+    locator = KinematicsFusionLocator()
+    locator.reanchor(50.0, 30.0)
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=locator,
+        map_id=MAP_ID,
+        target_detector=lambda _frame: (monster,),
+        map_bounds=(0.0, 0.0, 2000.0, 1000.0),
+    )
+    image = np.zeros((100, 200, 3), dtype=np.uint8)
+    frame = FramePacket(1, 100.0, image, 200, 100, False)
+
+    anchor = adapter.observe(frame, frozenset(), 100.0).player_box
+
+    assert anchor is not None
+    assert anchor.source == "camera_bounds"
+    assert (anchor.x1 + anchor.x2) / 2.0 == pytest.approx(50.0, abs=1.0)
+    assert (anchor.y1 + anchor.y2) / 2.0 == pytest.approx(30.0, abs=1.0)
+
+
+def test_player_anchor_warns_when_name_tag_and_map_bounds_disagree(caplog):
+    """名字模板与地图边界预测偏差过大时必须显式告警，不能静默用错坐标。"""
+    name_tag = DetectionBox("player", 160, 376, 230, 402, 0.99, "template")
+    monster = DetectionBox("monster", 150, 20, 170, 60, 0.9, "test")
+    locator = KinematicsFusionLocator()
+    locator.reanchor(50.0, 30.0)
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=locator,
+        map_id=MAP_ID,
+        target_detector=lambda _frame: (monster, name_tag),
+        map_bounds=(0.0, 0.0, 2000.0, 1000.0),
+    )
+    image = np.zeros((720, 1280, 3), dtype=np.uint8)
+    frame = FramePacket(1, 100.0, image, 1280, 720, False)
+
+    with caplog.at_level(logging.WARNING, logger="runtime.runner"):
+        anchor = adapter.observe(frame, frozenset(), 100.0).player_box
+
+    assert anchor is not None
+    assert anchor.source == "template"
+    assert any("玩家锚点与地图边界预测偏差" in rec.message for rec in caplog.records)
+
+
 def test_player_anchor_prefers_player_detection_and_falls_back_to_camera_center():
     """裁决层要靠 player_box 把怪框换算成世界坐标：优先玩家框，缺失时用画面中心。"""
     player = DetectionBox("player", 50, 20, 70, 60, 0.9, "test")

@@ -320,6 +320,214 @@ def test_sandbox_reroutes_when_midway_edge_blocked():
     assert abs(world_y + 50.0) <= 12.0
 
 
+# ---------------- 跳跃动作离线模拟 ----------------
+
+def _jump_topology(nodes: list[dict], edges: list[dict]) -> MapTopology:
+    return MapTopology.from_dict({"map_id": "jump_test", "nodes": nodes, "edges": edges})
+
+
+def _jump_edge(
+    edge_id: str,
+    from_node: str,
+    to_node: str,
+    action: str,
+    trigger: tuple[float, float],
+    target_x: float,
+    **extra,
+) -> dict:
+    data = {
+        "edge_id": edge_id,
+        "from_node": from_node,
+        "to_node": to_node,
+        "action": action,
+        "edge_type": action,
+        "trigger_x_min": trigger[0],
+        "trigger_x_max": trigger[1],
+        "target_x": target_x,
+    }
+    data.update(extra)
+    return data
+
+
+def test_sandbox_jump_up_simulates_ballistic_landing():
+    topology = _jump_topology(
+        nodes=[
+            {"node_id": "p_ground", "x_min": 0, "x_max": 200, "y": 0, "spawn": True},
+            {"node_id": "p_upper", "x_min": 0, "x_max": 200, "y": -60},
+        ],
+        edges=[
+            _jump_edge(
+                "e_jump_up",
+                "p_ground",
+                "p_upper",
+                "jump_up",
+                (90, 110),
+                100,
+                takeoff_x=100.0,
+                exit_y=0.0,
+            )
+        ],
+    )
+    result = run_navigation_sandbox(
+        topology,
+        start=(50.0, 0.0),
+        goal=(100.0, -60.0),
+    )
+    assert result.success is True, result.reason
+    assert result.used_edges == ["e_jump_up"]
+    world_x, world_y = result.position
+    assert world_x == pytest.approx(100.0, abs=8.0)
+    assert world_y == pytest.approx(-60.0, abs=12.0)
+
+
+def test_sandbox_jump_across_crosses_gap():
+    topology = _jump_topology(
+        nodes=[
+            {"node_id": "p_left", "x_min": 0, "x_max": 150, "y": 0, "spawn": True},
+            {"node_id": "p_right", "x_min": 180, "x_max": 300, "y": 0},
+        ],
+        edges=[
+            _jump_edge(
+                "e_jump_across",
+                "p_left",
+                "p_right",
+                "jump_across",
+                (130, 150),
+                190,
+                takeoff_x=140.0,
+                land_x=190.0,
+            )
+        ],
+    )
+    result = run_navigation_sandbox(
+        topology,
+        start=(50.0, 0.0),
+        goal=(220.0, 0.0),
+    )
+    assert result.success is True, result.reason
+    assert result.used_edges == ["e_jump_across"]
+    assert result.position[0] == pytest.approx(190.0, abs=8.0)
+
+
+def test_sandbox_jump_across_rejects_gap_beyond_air_distance():
+    topology = _jump_topology(
+        nodes=[
+            {"node_id": "p_left", "x_min": 0, "x_max": 100, "y": 0, "spawn": True},
+            {"node_id": "p_right", "x_min": 500, "x_max": 600, "y": 0},
+        ],
+        edges=[
+            _jump_edge(
+                "e_jump_across",
+                "p_left",
+                "p_right",
+                "jump_across",
+                (40, 60),
+                520,
+                takeoff_x=50.0,
+                land_x=520.0,
+            )
+        ],
+    )
+    result = run_navigation_sandbox(
+        topology,
+        start=(20.0, 0.0),
+        goal=(550.0, 0.0),
+    )
+    assert result.success is False
+    assert "跳跃水平距离不足" in result.reason
+    assert result.used_edges == []
+
+
+def test_sandbox_jump_up_rejects_height_beyond_apex():
+    topology = _jump_topology(
+        nodes=[
+            {"node_id": "p_ground", "x_min": 0, "x_max": 200, "y": 0, "spawn": True},
+            {"node_id": "p_upper", "x_min": 0, "x_max": 200, "y": -80},
+        ],
+        edges=[
+            _jump_edge(
+                "e_jump_up",
+                "p_ground",
+                "p_upper",
+                "jump_up",
+                (90, 110),
+                100,
+                takeoff_x=100.0,
+                exit_y=0.0,
+            )
+        ],
+    )
+    result = run_navigation_sandbox(
+        topology,
+        start=(50.0, 0.0),
+        goal=(100.0, -80.0),
+    )
+    assert result.success is False
+    assert "跳跃高度不足" in result.reason
+    assert "最大 77.0" in result.reason
+
+
+def test_sandbox_walk_off_falls_to_lower_platform():
+    topology = _jump_topology(
+        nodes=[
+            {"node_id": "p_upper", "x_min": 0, "x_max": 200, "y": -200, "spawn": True},
+            {"node_id": "p_lower", "x_min": 215, "x_max": 350, "y": 0},
+        ],
+        edges=[
+            _jump_edge(
+                "e_walk_off",
+                "p_upper",
+                "p_lower",
+                "walk_off",
+                (170, 190),
+                220,
+                takeoff_x=180.0,
+                land_x=220.0,
+                exit_y=-200.0,
+            )
+        ],
+    )
+    result = run_navigation_sandbox(
+        topology,
+        start=(100.0, -200.0),
+        goal=(280.0, 0.0),
+    )
+    assert result.success is True, result.reason
+    assert result.used_edges == ["e_walk_off"]
+    assert result.position[0] == pytest.approx(220.0, abs=8.0)
+    assert result.position[1] == pytest.approx(0.0, abs=12.0)
+
+
+def test_sandbox_jump_speed_parameter_affects_reachability():
+    topology = _jump_topology(
+        nodes=[
+            {"node_id": "p_ground", "x_min": 0, "x_max": 200, "y": 0, "spawn": True},
+            {"node_id": "p_upper", "x_min": 0, "x_max": 200, "y": -60},
+        ],
+        edges=[
+            _jump_edge(
+                "e_jump_up",
+                "p_ground",
+                "p_upper",
+                "jump_up",
+                (90, 110),
+                100,
+                takeoff_x=100.0,
+                exit_y=0.0,
+            )
+        ],
+    )
+    result = run_navigation_sandbox(
+        topology,
+        start=(50.0, 0.0),
+        goal=(100.0, -60.0),
+        jump_speed=300.0,
+        gravity=2000.0,
+    )
+    assert result.success is False
+    assert "跳跃高度不足" in result.reason
+
+
 # ---------------- 地图经验记忆 ----------------
 
 def test_memory_separates_hotspot_and_safe_rest():

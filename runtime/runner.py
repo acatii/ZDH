@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -52,6 +53,8 @@ DEFAULT_SUSTAINED_SLOW_SEC = 2.0
 #: 名字框中心 → 角色身体中心的偏移（像素，实测 1280x720：右移 -13、上移 -42）。
 PLAYER_NAME_TAG_OFFSET_X = -13
 PLAYER_NAME_TAG_OFFSET_Y = -42
+#: 名字模板锚点与「地图边界 + 世界坐标」预测位置的最大允许偏差；超过即告警提示检查标定
+CAMERA_ANCHOR_DEVIATION_WARN_PX = 80.0
 #: 玩家名字标签被遮挡时，最多沿用「上一次识别到的位置」多久（秒）。
 #: 超时必须显式失效并回退降级锚点，绝不无限期拿旧位置假装角色还在那里。
 PLAYER_ANCHOR_HOLD_SEC = 1.0
@@ -195,6 +198,9 @@ class DefaultPerceptionAdapter:
         target_detector: Callable[[FramePacket], tuple[DetectionBox, ...]] | None = None,
         lie_detect_probe: Callable[[FramePacket | None, float], bool] | None = None,
         scroll_tracker: MinimapScrollTracker | None = None,
+        map_bounds: tuple[float, float, float, float] | None = None,
+        pixel_scale_x: float = 1.0,
+        pixel_scale_y: float = 1.0,
     ) -> None:
         if stale_after_sec <= 0:
             raise ValueError(f"帧陈旧阈值必须为正：{stale_after_sec}")
@@ -202,6 +208,12 @@ class DefaultPerceptionAdapter:
             raise ValueError("hp_roi 与 hp_hsv_range 必须同时配置")
         if (mp_roi is None) != (mp_hsv_range is None):
             raise ValueError("mp_roi 与 mp_hsv_range 必须同时配置")
+        if pixel_scale_x <= 0.0 or pixel_scale_y <= 0.0:
+            raise ValueError(f"像素比例必须为正：pixel_scale=({pixel_scale_x}, {pixel_scale_y})")
+        if map_bounds is not None:
+            min_x, min_y, max_x, max_y = map_bounds
+            if max_x <= min_x or max_y <= min_y:
+                raise ValueError(f"地图边界必须满足 min < max：{map_bounds}")
 
         self._tracker = tracker
         self._bars = bars
@@ -216,6 +228,11 @@ class DefaultPerceptionAdapter:
         self._target_detector = target_detector
         self._lie_detect_probe = lie_detect_probe
         self._scroll_tracker = scroll_tracker
+        if map_bounds is None and calibrator is not None:
+            map_bounds = calibrator.profile.bounds
+        self._map_bounds = map_bounds
+        self._pixel_scale_x = float(pixel_scale_x)
+        self._pixel_scale_y = float(pixel_scale_y)
         self._last_captured_at: float | None = None
         self._hp_known = False
         self._hp_unknown_logged = False
@@ -227,6 +244,8 @@ class DefaultPerceptionAdapter:
         self._anchor_seen_at: float | None = None
         self._anchor_hold_logged = False
         self._anchor_lost_logged = False
+        self._bounds_anchor_logged = False
+        self._anchor_deviation_logged = False
 
     def observe(
         self, frame: FramePacket | None, last_holds: frozenset[str], now: float
@@ -401,19 +420,53 @@ class DefaultPerceptionAdapter:
         logger.debug("识别到目标数量 targets=%d", len(boxes))
         return boxes
 
+    def _predicted_player_center(self, frame: FramePacket) -> tuple[float, float] | None:
+        """用地图边界 + 当前世界坐标推算角色在画面里的像素位置（镜头夹取模型）。
+
+        镜头跟随角色，但到地图边缘会被夹住：镜头左/上边界 = clamp(角色世界坐标 - 半屏, 边界)。
+        世界坐标来自小地图黄点 + 标定（或运动学融合），不依赖主画面角色识别。
+        没有地图边界或帧尺寸非法时返回 None，由上层退回旧的降级路径。
+        """
+        bounds = self._map_bounds
+        if bounds is None:
+            return None
+        height, width = frame.image.shape[:2]
+        if width <= 0 or height <= 0:
+            return None
+        min_x, min_y, max_x, max_y = bounds
+        screen_w = width * self._pixel_scale_x
+        screen_h = height * self._pixel_scale_y
+        if max_x - min_x <= screen_w:
+            camera_left = (min_x + max_x - screen_w) / 2.0
+        else:
+            camera_left = min(
+                max(self._locator.world_x - screen_w / 2.0, min_x),
+                max_x - screen_w,
+            )
+        if max_y - min_y <= screen_h:
+            camera_top = (min_y + max_y - screen_h) / 2.0
+        else:
+            camera_top = min(
+                max(self._locator.world_y - screen_h / 2.0, min_y),
+                max_y - screen_h,
+            )
+        screen_x = (self._locator.world_x - camera_left) / self._pixel_scale_x
+        screen_y = (self._locator.world_y - camera_top) / self._pixel_scale_y
+        return screen_x, screen_y
+
     def _player_anchor(
         self, targets: tuple[DetectionBox, ...], frame: FramePacket, now: float
     ) -> DetectionBox | None:
         """给出玩家在画面里的身体框，供裁决层把怪框换算成世界坐标。
 
-        模板模式识别的是「角色名字标签」（在脚下、不随朝向翻转、不随动作变形），
-        名字框中心要按固定偏移上移/微调回到身体中心；YOLO 的 player 框本身就是身体框。
-
-        名字可能被技能特效/怪物/NPC 遮挡：识别到一次就缓存身体框，之后每帧先用缓存续接
-        （镜头跟随角色，屏幕位置基本不动，所以按「零速度惯性」保持原位置），
-        连续超过 PLAYER_ANCHOR_HOLD_SEC 都找不回才显式失效、告警并回退到降级锚点。
+        首选：名字模板识别（名字在脚下、不随朝向翻转，最准）。
+        兜底：名字被遮挡/颜色变化时，用「地图边界 + 世界坐标」推算镜头位置，得到角色屏幕位置，
+              不再掉回画面中心；同时与模板结果做偏差自检，偏差过大显式告警。
+        更次：没有地图边界时才沿用上次位置惯性续接（最长 PLAYER_ANCHOR_HOLD_SEC），
+              再不行才回退画面中心并告警。
         一个怪框都没有且没有缓存时返回 None，让上层放弃换算而不是猜坐标。
         """
+        height, width = frame.image.shape[:2]
         players = [box for box in targets if box.label in PLAYER_LABELS]
         if players:
             box = max(players, key=lambda item: (item.x2 - item.x1) * (item.y2 - item.y1))
@@ -427,13 +480,60 @@ class DefaultPerceptionAdapter:
                     y1=box.y1 + PLAYER_NAME_TAG_OFFSET_Y,
                     y2=box.y2 + PLAYER_NAME_TAG_OFFSET_Y,
                 )
+            predicted = self._predicted_player_center(frame)
+            if predicted is not None:
+                anchor_cx = (anchor.x1 + anchor.x2) / 2.0
+                anchor_cy = (anchor.y1 + anchor.y2) / 2.0
+                deviation = math.hypot(anchor_cx - predicted[0], anchor_cy - predicted[1])
+                if deviation > CAMERA_ANCHOR_DEVIATION_WARN_PX:
+                    if not self._anchor_deviation_logged:
+                        logger.warning(
+                            "玩家锚点与地图边界预测偏差 %.0fpx（模板=(%.0f,%.0f) 预测=(%.0f,%.0f)）："
+                            "请检查小地图标定、地图边界或 pixel_scale 是否与游戏一致",
+                            deviation,
+                            anchor_cx,
+                            anchor_cy,
+                            predicted[0],
+                            predicted[1],
+                        )
+                        self._anchor_deviation_logged = True
+                elif self._anchor_deviation_logged:
+                    logger.info("玩家锚点与地图边界预测已重新对齐（偏差 %.0fpx）", deviation)
+                    self._anchor_deviation_logged = False
             self._anchor_box = anchor
             self._anchor_seen_at = float(now)
-            if self._anchor_hold_logged or self._anchor_lost_logged:
+            if self._anchor_hold_logged or self._anchor_lost_logged or self._bounds_anchor_logged:
                 logger.info("玩家锚点已恢复实时识别")
             self._anchor_hold_logged = False
             self._anchor_lost_logged = False
+            self._bounds_anchor_logged = False
             return anchor
+
+        predicted = self._predicted_player_center(frame)
+        if predicted is not None:
+            if not targets:
+                return None
+            self._anchor_box = None
+            self._anchor_seen_at = None
+            cx = min(max(predicted[0], 0.0), max(width - 1.0, 0.0))
+            cy = min(max(predicted[1], 0.0), max(height - 1.0, 0.0))
+            if not self._bounds_anchor_logged:
+                logger.warning(
+                    "玩家名字未识别，改用地图边界+世界坐标推算玩家屏幕位置 (%.0f,%.0f)"
+                    "（source=camera_bounds）",
+                    cx,
+                    cy,
+                )
+                self._bounds_anchor_logged = True
+            return DetectionBox(
+                "player",
+                cx - 1.0,
+                cy - 1.0,
+                cx + 1.0,
+                cy + 1.0,
+                1.0,
+                "camera_bounds",
+            )
 
         held = self._hold_anchor(float(now))
         if held is not None:
@@ -441,11 +541,10 @@ class DefaultPerceptionAdapter:
 
         if not targets:
             return None
-        height, width = frame.image.shape[:2]
         if not self._center_anchor_logged:
             logger.warning(
                 "未识别到玩家框，按「镜头居中」用画面中心 (%d,%d) 当玩家锚点换算怪物坐标；"
-                "若角色不在画面中心，请提供能识别玩家位置的模型",
+                "若角色不在画面中心，请提供地图标定或能识别玩家位置的模型",
                 width // 2,
                 height // 2,
             )

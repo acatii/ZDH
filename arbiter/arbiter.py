@@ -1232,7 +1232,7 @@ class Arbiter:
         box_y = (box.y1 + box.y2) / 2.0
         return (
             snapshot.world_x + (box_x - anchor_x) * ctx.pixel_scale_x,
-            snapshot.world_y - (box_y - anchor_y) * ctx.pixel_scale_y,
+            snapshot.world_y + (box_y - anchor_y) * ctx.pixel_scale_y,
         )
 
     def _monsters_world(
