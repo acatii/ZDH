@@ -259,7 +259,7 @@ class UserConfig:
 
 
 def default_user_config() -> UserConfig:
-    """恢复默认：与内置 1920x1080 预设、默认地图/技能/物理档案保持一致。"""
+    """恢复默认：与内置 1280x720 预设、默认地图/技能/物理档案保持一致。"""
     return UserConfig()
 
 

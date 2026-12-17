@@ -8,8 +8,8 @@ ValueError，绝不静默退回猜测值（铁律 4：零静默失败）。
     hp_hsv / mp_hsv: [[h_min, s_min, v_min], [h_max, s_max, v_max]]（OpenCV 口径）
 
 命令行文本格式：
-    --hp-roi 700,1010,520,16
-    --hp-hsv 0,150,120,10,255,255
+    --hp-roi 220,700,108,16
+    --hp-hsv 0,0,72,2,255,255
 """
 
 from __future__ import annotations
@@ -153,11 +153,11 @@ class VitalsProfile:
         }
 
 
-# 出厂预设：按 1920×1080 窗口底部中央的血蓝条估计。
+# 出厂预设：按 1280×720 游戏画面底部血蓝条标定。
 # 不同分辨率/UI 缩放必须用 --hp-roi/--hp-hsv 或配置文件校准，否则会显式提示血量未知。
 DEFAULT_VITALS = VitalsProfile(
-    hp_roi=(700, 1010, 520, 16),
-    hp_hsv_range=((0, 150, 120), (10, 255, 255)),
-    mp_roi=(700, 1032, 520, 16),
-    mp_hsv_range=((100, 120, 120), (130, 255, 255)),
+    hp_roi=(220, 700, 108, 16),
+    hp_hsv_range=((0, 0, 72), (2, 255, 255)),
+    mp_roi=(328, 702, 106, 14),
+    mp_hsv_range=((98, 116, 72), (109, 255, 255)),
 )

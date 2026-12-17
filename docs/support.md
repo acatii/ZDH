@@ -56,7 +56,7 @@ Compress-Archive -Path $out -DestinationPath "$out.zip"
 
 【严重级别】安全阻断 / 功能缺陷 / 体验问题 / 文档问题
 【版本】1.0.0，commit ____________
-【环境】Windows 11 23H2 / Python 3.13.5 / 1920x1080@100% / 管理员 / Leonardo COM3
+【环境】Windows 11 23H2 / Python 3.13.5 / 1280x720@100% / 管理员 / Leonardo COM3
 【复现步骤】
 1.
 2.

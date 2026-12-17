@@ -15,7 +15,7 @@
     非技术用户配置步骤见 docs/config_ui.md。
 
 血蓝配置（血量未知会触发 P0 停手，必须先配置）：
-    默认自动加载 config/default_bot.json（1920x1080 预设）；
+    默认自动加载 config/default_bot.json（1280x720 预设）；
     也可用 --hp-roi x,y,w,h --hp-hsv h,s,v,h,s,v 与 --mp-roi/--mp-hsv 覆盖，
     或 --config 指定自己的统一配置文件（含 vitals 与 detect_interval）。
     若血条读不到，日志会给出可照抄的校准命令，而不是静默急停。
@@ -454,7 +454,7 @@ def _resolve_vitals(
     elif file_vitals is not None:
         source = f"配置文件 {file_label}"
     else:
-        source = "内置 1920x1080 预设"
+        source = "内置 1280x720 预设"
     return (
         VitalsProfile(
             hp_roi=hp_roi if hp_roi is not None else base.hp_roi,
@@ -994,7 +994,7 @@ def build_runner(
         )
         if vitals_source.startswith("内置"):
             logger.warning(
-                "⚠️ 正在使用内置 1920x1080 血蓝预设。若游戏分辨率/UI 缩放不同，"
+                "⚠️ 正在使用内置 1280x720 血蓝预设。若游戏分辨率/UI 缩放不同，"
                 "血条会读取失败并停手；请用 --hp-roi x,y,w,h --hp-hsv h,s,v,h,s,v "
                 "或 --config config/default_bot.json 校准"
             )

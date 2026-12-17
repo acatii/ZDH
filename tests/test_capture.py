@@ -63,9 +63,9 @@ def test_black_frame_detection():
     assert is_black_image(mostly_dark) is False
 
 
-def test_black_detection_sampled_1080p_is_fast():
-    black = np.zeros((1080, 1920, 3), np.uint8)
-    textured = np.full((1080, 1920, 3), 90, np.uint8)
+def test_black_detection_sampled_720p_is_fast():
+    black = np.zeros((720, 1280, 3), np.uint8)
+    textured = np.full((720, 1280, 3), 90, np.uint8)
     textured[::7, ::7] = 30
 
     started = time.perf_counter()

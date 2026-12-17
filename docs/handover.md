@@ -62,7 +62,7 @@ python tools/selfcheck.py --full --serial-port COM3   # Windows 实机：窗口/
 
 按顺序做四件事（详细步骤见括号内文档）：
 
-1. **血蓝 ROI/HSV**（必须）：默认是 1920×1080 预设，分辨率不同会读不到血量并停手。
+1. **血蓝 ROI/HSV**（必须）：默认是 1280×720 预设，分辨率不同会读不到血量并停手。
    用配置页或 `--hp-roi/--hp-hsv/--mp-roi/--mp-hsv` 设置，见 [config_ui](config_ui.md) 第 4 步。
 2. **地图**：`maps/default_map.json` 只是骨架，必须用
    `python tools/calibrate_map.py` 实测标定，见 [calibration_guide](calibration_guide.md) 第 3 步；
