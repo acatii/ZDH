@@ -90,6 +90,12 @@ def _make_ws_root(tmp_path: Path, *, png_size: tuple[int, int] = (20, 10)) -> Pa
         _node("VRRight", 250),
         _node("VRBottom", 150),
     )
+    life = _sub(
+        "life",
+        _sub("0", _node("type", "m"), _node("id", "0100101")),
+        _sub("1", _node("type", "m"), _node("id", "130101")),
+        _sub("2", _node("type", "n"), _node("id", "2000")),
+    )
     raw = {
         "name": "100000001.img",
         "type": "sub",
@@ -100,6 +106,7 @@ def _make_ws_root(tmp_path: Path, *, png_size: tuple[int, int] = (20, 10)) -> Pa
             ladder,
             portal,
             mini_map,
+            life,
         ],
     }
     (map_dir / "100000001.img.json").write_text(
@@ -136,15 +143,25 @@ def test_convert_merges_foothold_chain_and_builds_rope_edge(tmp_path):
     assert upper["y"] == -100.0
     assert upper.get("spawn") is None
 
-    # 绳子从地面(下)连到上层平台(上)
-    assert len(data["edges"]) == 1
-    edge = data["edges"][0]
+    # 绳子从地面(下)连到上层平台(上)，同时自动补出可穿透下跳边
+    climb_edges = [edge for edge in data["edges"] if edge["action"] == "climb_up"]
+    assert len(climb_edges) == 1
+    edge = climb_edges[0]
     assert edge["action"] == "climb_up"
     assert edge["from_node"] == "p0"
     assert edge["to_node"] == "p1"
     assert edge["target_x"] == 100.0
     assert edge["trigger_x_min"] == 92.0
     assert edge["trigger_x_max"] == 108.0
+    assert edge["exit_y"] == 0.0
+    assert edge["land_y"] == -100.0
+    drop_edges = [edge for edge in data["edges"] if edge["action"] == "drop_down"]
+    assert len(drop_edges) == 1
+    assert drop_edges[0]["from_node"] == "p1"
+    assert drop_edges[0]["to_node"] == "p0"
+    assert drop_edges[0]["land_y"] == 0.0
+    # 高度差 100 > 跳跃上限 70，不应生成跳跃边
+    assert not any(edge["action"] == "jump_up" for edge in data["edges"])
 
 
 def test_convert_builds_calibration_from_minimap_fields(tmp_path):
@@ -165,6 +182,8 @@ def test_convert_builds_calibration_from_minimap_fields(tmp_path):
     assert data["minimap_image"] == "minimap/100000001.png"
     # 镜头夹取边界来自 info 的 VR 字段，与 miniMap 世界范围是两套数据
     assert data["camera_bounds"] == [-20.0, -30.0, 250.0, 150.0]
+    # life 只收集怪物（type=m），NPC 不进入 mobs
+    assert data["mobs"] == ["100101", "130101"]
 
 
 def test_convert_skips_calibration_when_minimap_size_mismatches(tmp_path):
@@ -271,3 +290,54 @@ def test_rope_endpoint_matches_with_relaxed_margin_and_tolerance(tmp_path):
     edges = [edge for edge in data["edges"] if edge["action"] == "climb_up"]
     assert len(edges) == 1
     assert edges[0]["from_node"] != edges[0]["to_node"]
+
+
+def test_rope_endpoint_uses_local_height_when_platform_ranges_overlap(tmp_path):
+    """两条坡的 y 区间互相包含时，绳索端点必须按 x 处真实高度匹配而不是按区间猜。"""
+    root = tmp_path / "ws"
+    _write_custom_map(
+        root,
+        segments=[
+            # 平台 A：y 区间 0..150，x=250 处真实高度 150
+            _segment(1, 0, 0, 100, 0, 0, 2),
+            _segment(2, 100, 0, 200, 150, 1, 3),
+            _segment(3, 200, 150, 300, 150, 2, 0),
+            # 平台 B：y 区间 50..250，x=250 处真实高度 50
+            _segment(4, 0, 250, 100, 250, 0, 5),
+            _segment(5, 100, 250, 200, 50, 4, 6),
+            _segment(6, 200, 50, 300, 50, 5, 0),
+        ],
+        ropes=[(250, 50, 150)],
+    )
+    data = convert_ws_map(root, "100000002")
+    climb = [edge for edge in data["edges"] if edge["action"] == "climb_up"]
+    assert len(climb) == 1
+    nodes = {node["node_id"]: node for node in data["nodes"]}
+    bottom = nodes[climb[0]["from_node"]]
+    top = nodes[climb[0]["to_node"]]
+    assert bottom["y_max"] == 150.0
+    assert top["y_min"] == 50.0
+    assert climb[0]["exit_y"] == 150.0
+    assert climb[0]["land_y"] == 50.0
+
+
+def test_jump_up_and_drop_edges_use_local_geometry(tmp_path):
+    root = tmp_path / "ws"
+    _write_custom_map(
+        root,
+        segments=[
+            _segment(1, 0, 100, 200, 100, 0, 0),  # 下层平台 y=100
+            _segment(2, 60, 50, 140, 50, 0, 0),  # 上层平台 y=50（高度差 50）
+        ],
+    )
+    data = convert_ws_map(root, "100000002")
+    jumps = [edge for edge in data["edges"] if edge["action"] == "jump_up"]
+    drops = [edge for edge in data["edges"] if edge["action"] == "drop_down"]
+    assert len(jumps) == 1
+    assert jumps[0]["from_node"] == "p0" and jumps[0]["to_node"] == "p1"
+    assert jumps[0]["land_y"] == 50.0
+    assert jumps[0]["trigger_x_min"] == 60.0
+    assert jumps[0]["trigger_x_max"] == 140.0
+    assert len(drops) == 1
+    assert drops[0]["from_node"] == "p1" and drops[0]["to_node"] == "p0"
+    assert drops[0]["land_y"] == 100.0

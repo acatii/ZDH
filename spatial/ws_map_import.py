@@ -35,6 +35,15 @@ ROPE_MATCH_ATTEMPTS: tuple[tuple[float, float], ...] = (
     (64.0, 260.0),
 )
 CALIBRATION_SOURCE = "解包数据自动换算"
+#: 跳跃/下跳边自动推导参数（世界单位；角色最大跳跃高度约 77）
+MAX_JUMP_RISE = 70.0
+MIN_JUMP_WIDTH = 16.0
+MAX_DROP_RISE = 400.0
+MIN_DROP_WIDTH = 20.0
+EDGE_SAMPLE_STEP = 8.0
+CLIMB_EDGE_COST = 1.0
+DROP_EDGE_COST = 1.2
+JUMP_EDGE_COST = 1.25
 
 
 def normalize_map_id(map_id: str | int) -> str:
@@ -152,6 +161,7 @@ def _chain_span(chain: list[dict[str, Any]]) -> dict[str, float] | None:
     xs: list[float] = []
     weighted_y: list[tuple[float, float]] = []
     y_values: list[float] = []
+    segments: list[tuple[float, float, float, float]] = []
     for values in chain:
         x1 = float(values["x1"])
         y1 = float(values["y1"])
@@ -162,6 +172,7 @@ def _chain_span(chain: list[dict[str, Any]]) -> dict[str, float] | None:
         if dx >= 2.0:
             weighted_y.append(((y1 + y2) / 2.0, dx))
             y_values.extend((y1, y2))
+            segments.append((x1, y1, x2, y2))
     if not xs or not weighted_y:
         return None
     x_min, x_max = min(xs), max(xs)
@@ -175,6 +186,7 @@ def _chain_span(chain: list[dict[str, Any]]) -> dict[str, float] | None:
         "y": y,
         "y_min": min(y_values),
         "y_max": max(y_values),
+        "segments": segments,
     }
 
 
@@ -191,7 +203,7 @@ def _merge_platforms(platforms: list[dict[str, float]]) -> list[dict[str, float]
                 target = existing
                 break
         if target is None:
-            merged.append(dict(item))
+            merged.append(dict(item, segments=list(item.get("segments") or [])))
             continue
         width_a = max(target["x_max"] - target["x_min"], 1e-6)
         width_b = max(item["x_max"] - item["x_min"], 1e-6)
@@ -200,6 +212,7 @@ def _merge_platforms(platforms: list[dict[str, float]]) -> list[dict[str, float]
         target["x_max"] = max(target["x_max"], item["x_max"])
         target["y_min"] = min(target["y_min"], item["y_min"])
         target["y_max"] = max(target["y_max"], item["y_max"])
+        target["segments"] = list(target.get("segments") or []) + list(item.get("segments") or [])
     return sorted(merged, key=lambda p: (-p["y"], p["x_min"]))
 
 
@@ -219,38 +232,63 @@ def _extract_ropes(props: dict[str, Any]) -> list[tuple[float, float, float]]:
     return ropes
 
 
-def _node_y_distance(node: dict[str, Any], target_y: float) -> float:
-    y_min = float(node.get("y_min", node["y"]))
-    y_max = float(node.get("y_max", node["y"]))
-    if y_min > y_max:
-        y_min, y_max = y_max, y_min
-    if target_y < y_min:
-        return y_min - target_y
-    if target_y > y_max:
-        return target_y - y_max
-    return 0.0
+def _platform_y_at(node: dict[str, Any], x: float) -> float:
+    """平台在指定 x 处的真实高度（用原始水平段插值，不拿整条链的 y 区间猜）。"""
+    segments = node.get("segments") or []
+    if not segments:
+        return float(node.get("y", 0.0))
+    clamped = min(max(float(x), float(node["x_min"])), float(node["x_max"]))
+    interior: list[float] = []
+    boundary: list[float] = []
+    for x1, y1, x2, y2 in segments:
+        lo, hi = (x1, x2) if x1 <= x2 else (x2, x1)
+        if lo - 1e-6 <= clamped <= hi + 1e-6:
+            if hi - lo <= 1e-6:
+                continue
+            ratio = (clamped - lo) / (hi - lo)
+            ya, yb = (y1, y2) if x1 <= x2 else (y2, y1)
+            y = ya + ratio * (yb - ya)
+            if lo + 1e-6 < clamped < hi - 1e-6:
+                interior.append(y)
+            else:
+                boundary.append(y)
+    if interior:
+        return sum(interior) / len(interior)
+    if boundary:
+        return min(boundary)
+    best: tuple[float, float] | None = None
+    for x1, y1, x2, y2 in segments:
+        lo, hi = (x1, x2) if x1 <= x2 else (x2, x1)
+        if clamped < lo:
+            distance = lo - clamped
+            y = y1 if x1 <= x2 else y2
+        elif clamped > hi:
+            distance = clamped - hi
+            y = y2 if x1 <= x2 else y1
+        else:
+            continue
+        if best is None or (distance, y) < best:
+            best = (distance, y)
+    return best[1] if best is not None else float(node.get("y", 0.0))
 
 
 def _nearest_node(
     nodes: list[dict[str, Any]], x: float, target_y: float
 ) -> dict[str, Any] | None:
-    """按 x 外扩 + y 容差由严到宽匹配绳索端点平台，优先高度最接近者。"""
+    """按 x 外扩 + 端点处真实高度匹配绳索端点平台，避免被整条坡的 y 区间误导。"""
     for margin, y_tolerance in ROPE_MATCH_ATTEMPTS:
-        candidates = [
-            node
-            for node in nodes
-            if node["x_min"] - margin <= x <= node["x_max"] + margin
-            and _node_y_distance(node, target_y) <= y_tolerance
-        ]
+        candidates: list[tuple[float, float, str, dict[str, Any]]] = []
+        for node in nodes:
+            if not (node["x_min"] - margin <= x <= node["x_max"] + margin):
+                continue
+            local_y = _platform_y_at(node, x)
+            distance = abs(local_y - target_y)
+            if distance <= y_tolerance:
+                horizontal = max(node["x_min"] - x, x - node["x_max"], 0.0)
+                candidates.append((distance, horizontal, str(node["node_id"]), node))
         if candidates:
-            return min(
-                candidates,
-                key=lambda node: (
-                    _node_y_distance(node, target_y),
-                    max(node["x_min"] - x, x - node["x_max"], 0.0),
-                    node["node_id"],
-                ),
-            )
+            candidates.sort(key=lambda item: item[:3])
+            return candidates[0][3]
     return None
 
 
@@ -268,6 +306,8 @@ def _build_edges(
         if pair in used_pairs:
             continue
         used_pairs.add(pair)
+        bottom_y = _platform_y_at(bottom, x)
+        top_y = _platform_y_at(top, x)
         edges.append(
             {
                 "edge_id": f"climb_{bottom['node_id']}_{top['node_id']}_{index}",
@@ -275,14 +315,189 @@ def _build_edges(
                 "to_node": top["node_id"],
                 "action": "climb_up",
                 "edge_type": "climb_up",
-                "trigger_x_min": x - 8.0,
-                "trigger_x_max": x + 8.0,
-                "target_x": x,
-                "base_cost": 1.0,
-                "takeoff_x": x,
-                "land_x": x,
+                "trigger_x_min": round(x - 8.0, 2),
+                "trigger_x_max": round(x + 8.0, 2),
+                "target_x": round(x, 2),
+                "base_cost": CLIMB_EDGE_COST,
+                "takeoff_x": round(x, 2),
+                "land_x": round(x, 2),
+                "exit_y": round(bottom_y, 2),
+                "land_y": round(top_y, 2),
             }
         )
+    return edges
+
+
+def _sample_xs(a: dict[str, Any], b: dict[str, Any]) -> list[float]:
+    """在两平台 x 交集内取采样点：端点 + 段端点 + 等距加密。"""
+    lo = max(float(a["x_min"]), float(b["x_min"]))
+    hi = min(float(a["x_max"]), float(b["x_max"]))
+    if hi - lo < 1.0:
+        return []
+    points: set[float] = {lo, hi}
+    for node in (a, b):
+        for x1, _y1, x2, _y2 in node.get("segments") or []:
+            for x in (float(x1), float(x2)):
+                if lo < x < hi:
+                    points.add(x)
+    ordered = sorted(points)
+    dense = set(ordered)
+    for i in range(len(ordered) - 1):
+        x0, x1 = ordered[i], ordered[i + 1]
+        if x1 - x0 > EDGE_SAMPLE_STEP:
+            count = int((x1 - x0) // EDGE_SAMPLE_STEP)
+            for k in range(1, count + 1):
+                dense.add(x0 + (x1 - x0) * k / (count + 1))
+    return sorted(dense)
+
+
+def _valid_runs(xs: list[float], flags: list[bool]) -> list[tuple[float, float]]:
+    runs: list[tuple[float, float]] = []
+    start: float | None = None
+    end: float | None = None
+    for x, ok in zip(xs, flags):
+        if ok:
+            if start is None:
+                start = x
+            end = x
+        elif start is not None:
+            runs.append((start, float(end)))
+            start = None
+            end = None
+    if start is not None:
+        runs.append((start, float(end)))
+    return runs
+
+
+def _build_jump_edges(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """自动推导向上跳跃边（jump_up）：低平台跳到高平台，高度差在跳跃能力内。"""
+    edges: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    for lower in nodes:
+        for upper in nodes:
+            if lower is upper or not upper.get("pass_through", True):
+                continue
+            xs = _sample_xs(lower, upper)
+            if not xs:
+                continue
+            flags: list[bool] = []
+            for x in xs:
+                rise = _platform_y_at(lower, x) - _platform_y_at(upper, x)
+                flags.append(0.0 < rise <= MAX_JUMP_RISE)
+            for run_lo, run_hi in _valid_runs(xs, flags):
+                if run_hi - run_lo < MIN_JUMP_WIDTH:
+                    continue
+                target_x = (run_lo + run_hi) / 2.0
+                lower_y = _platform_y_at(lower, target_x)
+                upper_y = _platform_y_at(upper, target_x)
+                base_id = f"jump_{lower['node_id']}_{upper['node_id']}"
+                counts[base_id] = counts.get(base_id, 0) + 1
+                edge_id = base_id if counts[base_id] == 1 else f"{base_id}_{counts[base_id]}"
+                edges.append(
+                    {
+                        "edge_id": edge_id,
+                        "from_node": lower["node_id"],
+                        "to_node": upper["node_id"],
+                        "action": "jump_up",
+                        "edge_type": "jump_up",
+                        "trigger_x_min": round(run_lo, 2),
+                        "trigger_x_max": round(run_hi, 2),
+                        "target_x": round(target_x, 2),
+                        "base_cost": JUMP_EDGE_COST,
+                        "takeoff_x": round(target_x, 2),
+                        "land_x": round(target_x, 2),
+                        "exit_y": round(lower_y, 2),
+                        "land_y": round(upper_y, 2),
+                    }
+                )
+    edges.sort(key=lambda item: item["edge_id"])
+    return edges
+
+
+def _build_drop_edges(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """自动推导穿透下跳边（drop_down）：只连到当前 x 正下方最近的平台。"""
+    edges: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    for upper in nodes:
+        if not upper.get("pass_through", True):
+            continue
+        lo = float(upper["x_min"])
+        hi = float(upper["x_max"])
+        points: set[float] = {lo, hi}
+        for node in nodes:
+            for x1, _y1, x2, _y2 in node.get("segments") or []:
+                for x in (float(x1), float(x2)):
+                    if lo < x < hi:
+                        points.add(x)
+        ordered = sorted(points)
+        dense = set(ordered)
+        for i in range(len(ordered) - 1):
+            x0, x1 = ordered[i], ordered[i + 1]
+            if x1 - x0 > EDGE_SAMPLE_STEP:
+                count = int((x1 - x0) // EDGE_SAMPLE_STEP)
+                for k in range(1, count + 1):
+                    dense.add(x0 + (x1 - x0) * k / (count + 1))
+        xs = sorted(dense)
+        chosen: list[tuple[dict[str, Any], float, float] | None] = []
+        for x in xs:
+            upper_y = _platform_y_at(upper, x)
+            best: tuple[tuple[float, str], dict[str, Any], float, float] | None = None
+            for lower in nodes:
+                if lower is upper:
+                    continue
+                if x < lower["x_min"] or x > lower["x_max"]:
+                    continue
+                lower_y = _platform_y_at(lower, x)
+                drop = lower_y - upper_y
+                if drop <= 0.0 or drop > MAX_DROP_RISE:
+                    continue
+                key = (drop, str(lower["node_id"]))
+                if best is None or key < best[0]:
+                    best = (key, lower, lower_y, drop)
+            chosen.append(None if best is None else (best[1], best[2], best[3]))
+        index = 0
+        while index < len(xs):
+            current = chosen[index]
+            if current is None:
+                index += 1
+                continue
+            lower = current[0]
+            start_index = index
+            end_index = index
+            while index + 1 < len(xs):
+                nxt = chosen[index + 1]
+                if nxt is None or nxt[0] is not lower:
+                    break
+                index += 1
+                end_index = index
+            run_lo = xs[start_index]
+            run_hi = xs[end_index]
+            if run_hi - run_lo >= MIN_DROP_WIDTH:
+                target_x = (run_lo + run_hi) / 2.0
+                upper_y = _platform_y_at(upper, target_x)
+                lower_y = _platform_y_at(lower, target_x)
+                base_id = f"drop_{upper['node_id']}_{lower['node_id']}"
+                counts[base_id] = counts.get(base_id, 0) + 1
+                edge_id = base_id if counts[base_id] == 1 else f"{base_id}_{counts[base_id]}"
+                edges.append(
+                    {
+                        "edge_id": edge_id,
+                        "from_node": upper["node_id"],
+                        "to_node": lower["node_id"],
+                        "action": "drop_down",
+                        "edge_type": "drop_down",
+                        "trigger_x_min": round(run_lo, 2),
+                        "trigger_x_max": round(run_hi, 2),
+                        "target_x": round(target_x, 2),
+                        "base_cost": DROP_EDGE_COST,
+                        "takeoff_x": round(target_x, 2),
+                        "land_x": round(target_x, 2),
+                        "exit_y": round(upper_y, 2),
+                        "land_y": round(lower_y, 2),
+                    }
+                )
+            index += 1
+    edges.sort(key=lambda item: item["edge_id"])
     return edges
 
 
@@ -354,13 +569,19 @@ def convert_ws_map(
         if item["y_max"] - item["y_min"] > 1.0:
             node["y_min"] = round(item["y_min"], 2)
             node["y_max"] = round(item["y_max"], 2)
+        # 原始水平段几何：供离线推导边和运行时 locate_node 按 x 精确吸附高度
+        node["segments"] = [
+            [round(float(x1), 2), round(float(y1), 2), round(float(x2), 2), round(float(y2), 2)]
+            for x1, y1, x2, y2 in (item.get("segments") or [])
+        ]
         nodes.append(node)
     # 最低平台（y 最大）作为出生/连通性锚点，与 tools/calibrate_map.py 一致
     spawn_index = max(range(len(nodes)), key=lambda idx: (nodes[idx]["y"], -idx))
     nodes[spawn_index]["spawn"] = True
 
     ropes = _extract_ropes(props)
-    edges = _build_edges(nodes, ropes)
+    edges = _build_edges(nodes, ropes) + _build_jump_edges(nodes) + _build_drop_edges(nodes)
+    edges.sort(key=lambda item: item["edge_id"])
 
     data: dict[str, Any] = {
         "schema_version": 1,
@@ -377,6 +598,10 @@ def convert_ws_map(
     camera_bounds = _extract_camera_bounds(props)
     if camera_bounds is not None:
         data["camera_bounds"] = camera_bounds
+
+    mob_ids = _extract_mob_ids(props)
+    if mob_ids:
+        data["mobs"] = mob_ids
 
     minimap_source = find_minimap_source(ws_root, mid)
     if minimap_source is not None:
@@ -400,6 +625,26 @@ def _expand_bounds(
         min_y = min(min_y, node["y"] - margin)
         max_y = max(max_y, node["y"] + margin)
     return [round(min_x, 4), round(min_y, 4), round(max_x, 4), round(max_y, 4)]
+
+
+def _extract_mob_ids(props: dict[str, Any]) -> list[str]:
+    """从 life 节点提取本地图会出现的怪物 ID（去前导零，去重排序）。"""
+    life = props.get("life")
+    if not isinstance(life, dict):
+        return []
+    ids: set[str] = set()
+    for entry in _children(life).values():
+        values = _sub_values(entry)
+        if str(values.get("type") or "").strip() != "m":
+            continue
+        raw_id = str(values.get("id") or "").strip()
+        if not raw_id:
+            continue
+        try:
+            ids.add(str(int(raw_id)))
+        except ValueError:
+            ids.add(raw_id)
+    return sorted(ids)
 
 
 def _extract_camera_bounds(props: dict[str, Any]) -> list[float] | None:

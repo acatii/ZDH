@@ -6,6 +6,14 @@ venv/
 *.egg-info/
 .screenshots/
 *.log
+logs/
+config/user_config.json
+# 批量导入的地图数据不入库，仅保留当前使用地图
+maps/ws/*
+!maps/ws/104000100.json
+!maps/ws/minimap/
+maps/ws/minimap/*
+!maps/ws/minimap/104000100.png
 # 打包产物（exe 留到最后构建，不入库）
 build/
 dist/

@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RNG_SEED = 20240101
 PREEMPT_INTENT_TYPES = frozenset({"emergency_stop", "yield"})
-EDGE_ACTIONS = frozenset({"drop_down", "climb_up", "portal"})
+EDGE_ACTIONS = frozenset({"drop_down", "climb_up", "portal", "jump_up", "jump_step"})
 
 ARRIVE_DEADBAND = 3.0
 BRAKE_GAIN_SEC = 0.12
@@ -43,6 +43,15 @@ CLIMB_TRIGGER_DEADBAND = 6.0
 CLIMB_STALL_SEC = 0.80
 CLIMB_RISE_EPS = 2.0
 MAX_CLIMB_RETRIES = 2
+JUMP_TRIGGER_DEADBAND = 10.0
+JUMP_PULSE_MS = 60
+JUMP_LAUNCH_GUARD_SEC = 0.10
+JUMP_LAUNCH_SETTLE_SPEED = 30.0
+JUMP_MAX_AIR_SEC = 0.95
+JUMP_LAND_RISE_EPS = 8.0
+JUMP_LAND_VY_EPS = 30.0
+JUMP_STEP_HOLD_SEC = 0.45
+MAX_JUMP_RETRIES = 2
 PORTAL_COOLDOWN_SEC = 0.60
 BREATH_RELEASE_SEC = 0.08
 BREATH_HOLD_MIN_SEC = 2.5
@@ -170,8 +179,16 @@ class Executor:
             pulses.append((direction, self._pulse_ms()))
             self._edge_action = None
         else:
-            # hold / idle / potion / buff / buff 类：只保留旁路脉冲
-            self._edge_action = None
+            # hold / idle / potion / buff 类：只保留旁路脉冲；
+            # 已起手的下跳动作要继续走完按键时序，不能被 hold 中途掐断
+            if self._edge_action == "drop_down":
+                edge_holds, edge_pulses = self._handle_edge(
+                    "drop_down", intent, snapshot, timestamp
+                )
+                holds |= edge_holds
+                pulses.extend(edge_pulses)
+            else:
+                self._edge_action = None
 
         if intent.intent_type != "attack":
             self._attack_holds.clear()
@@ -368,6 +385,12 @@ class Executor:
         if action == "portal":
             return self._edge_portal(intent, snapshot, now)
 
+        if action == "jump_up":
+            return self._edge_jump_up(intent, snapshot, now)
+
+        if action == "jump_step":
+            return self._edge_jump_step(intent, snapshot, now)
+
         return holds, pulses
 
     def _edge_drop_down(self, now: float) -> tuple[set[str], list[tuple[str, int]]]:
@@ -441,6 +464,80 @@ class Executor:
                 self._mark_fail(FailCode.CLIMB_RETRY_EXHAUSTED)
                 self._edge_action = None
                 self._edge_phase = 0
+        return holds, pulses
+
+    def _edge_jump_up(
+        self, intent: ActionIntent, snapshot: WorldSnapshot, now: float
+    ) -> tuple[set[str], list[tuple[str, int]]]:
+        """原地/矮台向上跳：先走到触发点刹停，再按跳；空中等待落定。"""
+        holds: set[str] = set()
+        pulses: list[tuple[str, int]] = []
+        predicted_x = snapshot.world_x + snapshot.vx * self._obs_lag_sec
+        target_x = intent.target_x
+
+        if self._edge_phase == 0:
+            if target_x is not None and abs(target_x - predicted_x) > JUMP_TRIGGER_DEADBAND:
+                holds |= self._steer(intent, snapshot, now)
+                return holds, pulses
+            self._edge_phase = 1
+            self._edge_phase_at = now
+            self._edge_anchor_y = snapshot.world_y
+            self._edge_retries = 0
+            return holds, pulses
+
+        if self._edge_phase == 1:
+            elapsed = now - self._edge_phase_at
+            if elapsed < JUMP_LAUNCH_GUARD_SEC or (
+                abs(snapshot.vx) > JUMP_LAUNCH_SETTLE_SPEED and elapsed < 0.35
+            ):
+                return holds, pulses
+            pulses.append(("jump", JUMP_PULSE_MS))
+            self._edge_phase = 2
+            self._edge_phase_at = now
+            self._edge_anchor_y = snapshot.world_y
+            return holds, pulses
+
+        anchor_y = self._edge_anchor_y if self._edge_anchor_y is not None else snapshot.world_y
+        if snapshot.world_y <= anchor_y - JUMP_LAND_RISE_EPS and abs(snapshot.vy) <= JUMP_LAND_VY_EPS:
+            self._edge_phase = 0
+            self._edge_action = None
+            return holds, pulses
+        if now - self._edge_phase_at >= JUMP_MAX_AIR_SEC:
+            if self._edge_retries < MAX_JUMP_RETRIES:
+                self._edge_retries += 1
+                self._edge_phase = 1
+                self._edge_phase_at = now
+            else:
+                logger.warning("跳跃上台阶重试已达上限，交回上层重新规划")
+                self._edge_action = None
+                self._edge_phase = 0
+        return holds, pulses
+
+    def _edge_jump_step(
+        self, intent: ActionIntent, snapshot: WorldSnapshot, now: float
+    ) -> tuple[set[str], list[tuple[str, int]]]:
+        """遇台阶/矮墙时跳起并持续按住方向，越过台阶后由上层恢复普通走位。"""
+        holds: set[str] = set()
+        pulses: list[tuple[str, int]] = []
+        direction = intent.debug_meta.get("jump_dir")
+        if direction not in ("left", "right"):
+            target_x = intent.target_x
+            direction = "right" if (target_x is None or target_x >= snapshot.world_x) else "left"
+
+        if self._edge_phase == 0:
+            pulses.append(("jump", JUMP_PULSE_MS))
+            self._edge_phase = 1
+            self._edge_phase_at = now
+            self._edge_anchor_y = snapshot.world_y
+            holds.add(direction)
+            return holds, pulses
+
+        if now - self._edge_phase_at < JUMP_STEP_HOLD_SEC:
+            holds.add(direction)
+            return holds, pulses
+
+        self._edge_action = None
+        self._edge_phase = 0
         return holds, pulses
 
     def _edge_portal(

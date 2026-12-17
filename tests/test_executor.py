@@ -351,6 +351,69 @@ def test_potion_waits_during_post_cast_and_fires_after_recovery():
     assert recovered.release_all is False
 
 
+def test_jump_up_steers_then_jumps_and_clears_after_landing_higher():
+    executor = _executor()
+    intent = _intent(target_x=200.0, debug={"edge_action": "jump_up", "edge_target_x": 200.0})
+
+    steering = executor.step(intent, _snapshot(world=(100.0, 100.0)), now=0.0)
+    assert steering.desired_holds == frozenset({"right"})
+    assert not any(key == "jump" for key, _ms in steering.pulses)
+
+    settled = executor.step(intent, _snapshot(world=(200.0, 100.0)), now=0.20)
+    assert settled.desired_holds == frozenset()
+    assert not any(key == "jump" for key, _ms in settled.pulses)
+
+    jumping = executor.step(intent, _snapshot(world=(200.0, 100.0)), now=0.35)
+    assert any(key == "jump" for key, _ms in jumping.pulses)
+    assert executor._edge_action == "jump_up"
+
+    rising = executor.step(intent, _snapshot(world=(200.0, 80.0), vy=-50.0), now=0.50)
+    assert not any(key == "jump" for key, _ms in rising.pulses)
+    assert executor._edge_action == "jump_up", "还在空中时不得提前清掉跳跃状态"
+
+    landed = executor.step(intent, _snapshot(world=(200.0, 60.0), vy=0.0), now=0.75)
+    assert not any(key == "jump" for key, _ms in landed.pulses)
+    assert executor._edge_action is None
+
+
+def test_jump_step_holds_direction_while_jumping_over_step():
+    executor = _executor()
+    intent = _intent(
+        target_x=300.0,
+        debug={"edge_action": "jump_step", "jump_dir": "right"},
+    )
+
+    jumping = executor.step(intent, _snapshot(world=(100.0, 0.0)), now=0.0)
+    assert jumping.desired_holds == frozenset({"right"})
+    assert any(key == "jump" for key, _ms in jumping.pulses)
+
+    airborne = executor.step(intent, _snapshot(world=(130.0, 0.0)), now=0.20)
+    assert airborne.desired_holds == frozenset({"right"})
+    assert not any(key == "jump" for key, _ms in airborne.pulses), "同一跳不得重复触发"
+
+    finished = executor.step(intent, _snapshot(world=(160.0, 0.0)), now=0.50)
+    assert finished.desired_holds == frozenset()
+    assert executor._edge_action is None
+
+
+def test_hold_keeps_drop_down_sequence_running():
+    executor = _executor()
+    drop = _intent(target_x=150.0, debug={"edge_action": "drop_down"})
+    executor.step(drop, _snapshot(), now=0.0)
+
+    hold = ActionIntent(0, "hold", None, None, None, False, False, (), "巡游下落中")
+    pressing = executor.step(hold, _snapshot(), now=0.05)
+    assert pressing.desired_holds == frozenset({"down"}), "hold 不得掐断已起手的下跳"
+
+    jumping = executor.step(hold, _snapshot(), now=0.15)
+    assert any(key == "jump" for key, _ms in jumping.pulses)
+    assert executor._edge_action == "drop_down"
+
+    finished = executor.step(hold, _snapshot(), now=0.30)
+    assert finished.desired_holds == frozenset()
+    assert executor._edge_action is None
+
+
 def test_emergency_still_preempts_pending_potion_and_atomic_action():
     executor = _executor()
     climb = _intent(target_x=100.0, debug={"edge_action": "climb_up"})

@@ -141,7 +141,7 @@ def select_aoe_station(
     local = [
         (float(x), float(y))
         for x, y in monsters
-        if abs(float(y) - node.y) <= y_tolerance
+        if node.y_distance(float(y)) <= y_tolerance
         and node.x_min - window <= float(x) <= node.x_max + window
     ]
     clusters = cluster_monsters(local, gap=cluster_gap, y_tolerance=y_tolerance)
@@ -164,7 +164,8 @@ def select_aoe_station(
                 candidates.add(min(max(raw_x, lo), hi))
             for goal_x in sorted(candidates):
                 for facing in (1, -1):
-                    hits = skills.count_hits(skill, goal_x, node.y, facing, local)
+                    # 斜坡平台的怪高度随 x 变化，用怪堆自身高度评估命中比用平台标称高度更准
+                    hits = skills.count_hits(skill, goal_x, cluster.y, facing, local)
                     if hits < min_hits:
                         continue
                     travel = abs(goal_x - current_x)

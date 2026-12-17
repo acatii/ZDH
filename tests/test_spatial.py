@@ -201,6 +201,35 @@ def test_locate_node_snaps_and_returns_none():
     assert topology.locate_node(30.0, 200.0) is None  # y 超容差
 
 
+def test_locate_node_prefers_closest_platform_height_when_slope_ranges_overlap():
+    data = {
+        "map_id": "overlap",
+        "nodes": [
+            {
+                "node_id": "p_big",
+                "x_min": 0,
+                "x_max": 2000,
+                "y": 579.0,
+                "y_min": 395.0,
+                "y_max": 755.0,
+            },
+            {
+                "node_id": "p_slope",
+                "x_min": 0,
+                "x_max": 800,
+                "y": 532.5,
+                "y_min": 437.0,
+                "y_max": 677.0,
+            },
+        ],
+        "edges": [],
+    }
+    topology = MapTopology.from_dict(data)
+
+    assert topology.locate_node(300.0, 536.0).node_id == "p_slope"
+    assert topology.locate_node(1500.0, 536.0).node_id == "p_big"
+
+
 def test_plan_path_chooses_cheapest_route():
     topology = _topology()
 

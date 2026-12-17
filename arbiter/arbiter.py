@@ -31,7 +31,7 @@ from core.failcodes import FailCode
 from core.random_source import RandomSource
 from spatial.memory import MapExperienceMemory
 from spatial.positioning import select_aoe_station
-from spatial.topology import MapTopology, PathLatch, PlatformNode
+from spatial.topology import MapTopology, PathLatch, PlatformNode, TourWaypoint
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,20 @@ SAME_FLOOR_TOLERANCE = 40.0
 WHIFF_MIN_SEC = 4.0
 WHIFF_BLOCK_TTL_SEC = 15.0
 SWEEP_INTERVAL_SEC = 60.0
+# 全图巡游（--tour）参数
+TOUR_ARRIVE_X_TOL = 24.0
+TOUR_EDGE_TRIGGER_TOL = 16.0
+TOUR_STALL_DIST_EPS = 3.0
+TOUR_STALL_PROGRESS_EPS = 48.0
+TOUR_STALL_JUMP_SEC = 0.90
+TOUR_JUMP_HOLD_SEC = 0.42
+TOUR_ACTIVE_TIMEOUT_SEC = 5.0
+TOUR_CLIMB_TOP_TOL = 6.0
+TOUR_DROP_LAND_TOL = 4.0
+TOUR_JUMP_LAND_TOL = 12.0
+# 小地图黄点纵向存在约 30px 的锚点偏差（点精灵底边对齐脚底），吸附平台时放宽容差并用上一帧平台做滞回
+LOCATE_FALLBACK_Y_TOL = 60.0
+LOCATE_HYSTERESIS_Y_TOL = 55.0
 DEFAULT_RNG_SEED = 20240101
 MONSTER_LABELS = frozenset({"monster", "mob", "target", "enemy"})
 OTHER_PLAYER_LABELS = frozenset({"other_player", "player_other", "other"})
@@ -75,6 +89,8 @@ class ArbiterContext:
     obs_lag_sec: float | None = None
     goal_x: float | None = None
     goal_y: float | None = None
+    #: 全图巡游测试模式：按拓扑依次经过所有平台与绳索，不主动打怪/休息
+    tour_mode: bool = False
 
     def __post_init__(self) -> None:
         baseline = self.physics if self.physics is not None else default_physics_profile()
@@ -104,6 +120,34 @@ class Arbiter:
         self._latch = latch if latch is not None else PathLatch()
         self._context: ArbiterContext | None = None
         self._last_planned_edge: str | None = None
+        # 全图巡游状态：航点进度、当前边动作、台阶卡滞检测、受击标记
+        self._tour_topology_id: int | None = None
+        self._tour_waypoints: tuple[TourWaypoint, ...] = ()
+        self._tour_index = 0
+        self._tour_goal: TourWaypoint | None = None
+        self._tour_last_node_id: str | None = None
+        self._tour_covered_nodes: set[str] = set()
+        self._tour_covered_edges: set[str] = set()
+        self._tour_complete_logged = False
+        self._tour_active_action: str | None = None
+        self._tour_active_edge_id: str | None = None
+        self._tour_active_target_x: float | None = None
+        self._tour_active_start_x: float | None = None
+        self._tour_active_land_y: float | None = None
+        self._tour_active_started_at = 0.0
+        self._tour_active_start_y: float | None = None
+        self._tour_active_delta_y: float | None = None
+        self._tour_active_to_node: str | None = None
+        self._last_located_node_id: str | None = None
+        self._tour_stall_since: float | None = None
+        self._tour_last_x: float | None = None
+        self._tour_progress_x: float | None = None
+        self._tour_progress_dir = 0
+        self._tour_jump_until = 0.0
+        self._tour_jump_dir: str | None = None
+        self._tour_grace_until = 0.0
+        self._tour_damaged_pending = False
+        self._tour_hold_log_at = 0.0
         # 拟人化随机统一走 RandomSource：(seed, stream, tag, tick, index) 可回放；
         # 仍兼容旧的 rng 入参，但只用来派生一个稳定种子。
         if random_source is not None:
@@ -150,6 +194,15 @@ class Arbiter:
     def reset_transient(self) -> None:
         """清空裁决瞬态（卡死/空挥/喝药/走神计时）并解除路径锁存。"""
         self._state.reset_transient()
+        self._clear_tour_active()
+        self._tour_stall_since = None
+        self._tour_last_x = None
+        self._tour_progress_x = None
+        self._tour_progress_dir = 0
+        self._tour_jump_until = 0.0
+        self._tour_jump_dir = None
+        self._tour_grace_until = 0.0
+        self._tour_damaged_pending = False
         latch = self._latch
         if latch is None:
             return
@@ -178,19 +231,21 @@ class Arbiter:
         # 血量未知（-1.0 或显式标记）时不得喂给受击/喝药统计，避免误判掉血与喝药失败
         hp_known = snapshot.hp_ratio >= 0.0 and not bool(snapshot.debug_meta.get("hp_unknown"))
         damaged = state.observe_vitals(snapshot.hp_ratio, snapshot.mp_ratio, timestamp) if hp_known else False
+        if ctx.tour_mode and damaged:
+            self._tour_damaged_pending = True
         # P0 条件先算出来：急停帧要冻结精力，并立即退出休息
         emergency = self._decide_p0(snapshot, cfg)
 
         monsters = self._monsters_world(snapshot, ctx)
         others = self._other_players_world(snapshot, ctx)
-        node = ctx.topology.locate_node(snapshot.world_x, snapshot.world_y)
+        node = self._locate_node(ctx, snapshot)
 
         # 在线记忆闭环：把本平台的同层怪物喂给经验记忆，热度/安全分随运行持续更新
         if ctx.memory is not None and node is not None:
             same_floor_xs = [
                 monster_x
                 for monster_x, monster_y in monsters
-                if abs(monster_y - node.y) <= SAME_FLOOR_TOLERANCE
+                if node.y_distance(monster_y) <= SAME_FLOOR_TOLERANCE
             ]
             ctx.memory.observe(node.node_id, snapshot.world_x, same_floor_xs, timestamp)
 
@@ -206,13 +261,16 @@ class Arbiter:
             damaged=damaged,
             hp_known=hp_known,
         )
+        if ctx.tour_mode and state.mode is FatigueMode.RESTING:
+            # 全图巡游测试模式不就地休息，避免把巡游进度停在原地
+            state.set_mode(FatigueMode.FOCUSED)
         stuck = state.update_position(timestamp, snapshot.world_x, snapshot.world_y)
 
         intent = (
             emergency
             or self._decide_p3(snapshot)
             or self._decide_p1(snapshot, cfg, timestamp)
-            or self._decide_p2(cfg, node, timestamp, stuck)
+            or self._decide_p2(ctx, node, timestamp, stuck)
             or self._decide_p4(snapshot, ctx, node, monsters, others, timestamp)
             or self._decide_p5(snapshot, ctx, node, timestamp)
         )
@@ -346,11 +404,12 @@ class Arbiter:
 
     def _decide_p2(
         self,
-        cfg: BotConfig,
+        ctx: ArbiterContext,
         node: PlatformNode | None,
         now: float,
         stuck: float,
     ) -> ActionIntent | None:
+        cfg = ctx.config
         if stuck < cfg.safety.stuck_timeout_sec:
             return None
         if self._last_planned_edge is not None:
@@ -361,8 +420,13 @@ class Arbiter:
                 "卡死 %.1fs：拉黑边 %s 并尝试脱困", stuck, self._last_planned_edge
             )
         self._state.reset_stuck()
-        target_x = None if node is None else (node.x_min + node.x_max) / 2.0
-        target_y = None if node is None else node.y
+        if ctx.tour_mode and self._tour_goal is not None:
+            # 巡游中卡在台阶前时朝当前巡游目标跳，避免被平台中心带偏方向
+            target_x = self._tour_goal.x
+            target_y = self._tour_goal.y
+        else:
+            target_x = None if node is None else (node.x_min + node.x_max) / 2.0
+            target_y = None if node is None else node.y
         return ActionIntent(
             P3_UNSTUCK,
             "unstuck",
@@ -409,6 +473,11 @@ class Arbiter:
 
         resting = state.mode is FatigueMode.RESTING
         side = [] if resting else self._collect_side(ctx, now)
+
+        if ctx.tour_mode:
+            tour_intent = self._tour_intent(snapshot, ctx, node, now)
+            if tour_intent is not None:
+                return self._attach_side(tour_intent, side)
 
         buff_intent = self._buff_intent(snapshot, monsters, skills, cfg, now)
         if buff_intent is not None:
@@ -559,8 +628,10 @@ class Arbiter:
             if skills.count_hits(followup, px, py, facing, monsters) > 0:
                 return followup
 
-        best: AttackSkillSpec | None = None
-        best_score = 0.0
+        best_aoe: AttackSkillSpec | None = None
+        best_aoe_score = 0.0
+        best_single: AttackSkillSpec | None = None
+        best_single_score = 0.0
         count = len(monsters)
         for skill in skills.attacks:
             if not state.skill_ready(skill.skill_id, now):
@@ -568,15 +639,20 @@ class Arbiter:
             hits = skills.count_hits(skill, px, py, facing, monsters)
             if hits <= 0:
                 continue
-            if skill.kind is AttackKind.FRONT_SINGLE:
-                if count > cfg.combat.single_target_max:
-                    continue
-            elif hits < cfg.combat.aoe_min_monsters:
-                continue
             score = skill.damage_weight * hits
-            if best is None or score > best_score:
-                best, best_score = skill, score
-        return best
+            if skill.kind is AttackKind.FRONT_SINGLE:
+                # 单体技能是兜底：屏幕怪多但只有 1 只进入射程时，仍要能出手
+                if best_single is None or score > best_single_score:
+                    best_single, best_single_score = skill, score
+                continue
+            if hits < cfg.combat.aoe_min_monsters:
+                continue
+            if best_aoe is None or score > best_aoe_score:
+                best_aoe, best_aoe_score = skill, score
+        if best_aoe is not None:
+            return best_aoe
+        # 多怪场景优先群攻；群攻凑不够命中数时允许单体兜底，避免「有怪却永远不打」
+        return best_single
 
     def _dash_intent(
         self,
@@ -637,7 +713,12 @@ class Arbiter:
             return None
         blocked = self._state.blocked_edges(now)
         planned = ctx.topology.plan_path(
-            snapshot.world_x, snapshot.world_y, goal[0], goal[1], blocked_edges=blocked
+            snapshot.world_x,
+            snapshot.world_y,
+            goal[0],
+            goal[1],
+            blocked_edges=blocked,
+            start_node_id=None if node is None else node.node_id,
         )
         latch = ctx.latch if ctx.latch is not None else self._latch
         path = latch.update(
@@ -663,6 +744,7 @@ class Arbiter:
                 snapshot.world_y,
                 blocked,
                 now=now,
+                start_node_id=node.node_id,
             )
         if path is None:
             return self._attach_side(
@@ -711,6 +793,526 @@ class Arbiter:
                 debug_meta={"edge_action": edge.action, "edge_target_x": edge.target_x},
             ),
             side,
+        )
+
+    # ---------------- 全图巡游（--tour） ----------------
+
+    def _clear_tour_active(self) -> None:
+        self._tour_active_action = None
+        self._tour_active_edge_id = None
+        self._tour_active_target_x = None
+        self._tour_active_start_x = None
+        self._tour_active_land_y = None
+        self._tour_active_start_y = None
+        self._tour_active_started_at = 0.0
+        self._tour_active_delta_y = None
+        self._tour_active_to_node = None
+
+    @staticmethod
+    def _node_y_error(node: PlatformNode, x: float, y: float) -> float:
+        if x < node.x_min - 8.0 or x > node.x_max + 8.0:
+            return float("inf")
+        near_heights = node.local_heights_near(x, radius=18.0)
+        if near_heights:
+            return min(abs(value - y) for value in near_heights)
+        return node.y_distance(y)
+
+    def _locate_node(
+        self, ctx: ArbiterContext, snapshot: WorldSnapshot
+    ) -> PlatformNode | None:
+        """吸附当前平台：容忍小地图黄点纵向偏差，并优先保持上一帧平台避免重叠坡误跳。"""
+        topology = ctx.topology
+        x, y = snapshot.world_x, snapshot.world_y
+        last = (
+            topology.node(self._last_located_node_id)
+            if self._last_located_node_id is not None
+            else None
+        )
+        if last is not None and self._node_y_error(last, x, y) <= LOCATE_HYSTERESIS_Y_TOL:
+            return last
+        node = topology.locate_node(x, y, y_tolerance=LOCATE_FALLBACK_Y_TOL)
+        if node is not None:
+            self._last_located_node_id = node.node_id
+        return node
+
+    @staticmethod
+    def _tour_nav(
+        target_x: float | None,
+        target_y: float | None,
+        target_id: str | None,
+        reason: str,
+        debug_meta: dict | None = None,
+    ) -> ActionIntent:
+        return ActionIntent(
+            P4_COMBAT,
+            "navigate",
+            target_x,
+            target_y,
+            target_id,
+            False,
+            False,
+            (),
+            reason,
+            debug_meta=debug_meta or {},
+        )
+
+    @staticmethod
+    def _tour_hold(reason: str) -> ActionIntent:
+        return ActionIntent(P4_COMBAT, "hold", None, None, None, False, False, (), reason)
+
+    def _ensure_tour_route(
+        self,
+        ctx: ArbiterContext,
+        snapshot: WorldSnapshot,
+        node: PlatformNode | None,
+    ) -> None:
+        topology = ctx.topology
+        if self._tour_waypoints and self._tour_topology_id == id(topology):
+            return
+        waypoints = topology.build_full_map_tour()
+        self._tour_topology_id = id(topology)
+        self._tour_waypoints = waypoints
+        self._tour_covered_nodes = set()
+        self._tour_covered_edges = set()
+        self._tour_complete_logged = False
+        self._clear_tour_active()
+        self._tour_stall_since = None
+        self._tour_last_x = None
+        self._tour_progress_x = None
+        self._tour_progress_dir = 0
+        self._tour_jump_until = 0.0
+        self._tour_jump_dir = None
+        self._tour_grace_until = 0.0
+        self._tour_last_node_id = node.node_id if node is not None else None
+        if not waypoints:
+            self._tour_index = 0
+            self._tour_goal = None
+            logger.warning("全图巡游：地图没有可用平台，无法生成巡游路线")
+            return
+        start: int | None = None
+        best_distance: float | None = None
+        if node is not None:
+            for index, waypoint in enumerate(waypoints):
+                if waypoint.node_id != node.node_id:
+                    continue
+                distance = abs(waypoint.x - snapshot.world_x)
+                if best_distance is None or distance < best_distance:
+                    best_distance = distance
+                    start = index
+        self._tour_index = 0 if start is None else start
+        self._tour_goal = waypoints[self._tour_index]
+        node_total = len({wp.node_id for wp in waypoints})
+        rope_total = sum(1 for edge in topology.edges if edge.action == "climb_up")
+        logger.info(
+            "全图巡游路线已生成：%d 个平台 / %d 个航点 / %d 条绳索，起点 %s（%.1f, %.1f）",
+            node_total,
+            len(waypoints),
+            rope_total,
+            self._tour_goal.label,
+            self._tour_goal.x,
+            self._tour_goal.y,
+        )
+
+    def _tour_arrived(
+        self, snapshot: WorldSnapshot, node: PlatformNode | None, waypoint: TourWaypoint
+    ) -> bool:
+        if node is None or node.node_id != waypoint.node_id:
+            return False
+        if abs(snapshot.world_x - waypoint.x) > TOUR_ARRIVE_X_TOL:
+            return False
+        return abs(snapshot.vx) <= SETTLE_SPEED
+
+    def _tour_cover_edge(self, edge) -> None:
+        if edge.edge_id in self._tour_covered_edges:
+            return
+        self._tour_covered_edges.add(edge.edge_id)
+        if edge.action in ("climb_up", "jump_up", "drop_down"):
+            logger.info(
+                "全图巡游经过边 %s（%s：%s → %s）",
+                edge.edge_id,
+                edge.action,
+                edge.from_node,
+                edge.to_node,
+            )
+
+    def _tour_check_complete(self, ctx: ArbiterContext) -> None:
+        if self._tour_complete_logged:
+            return
+        all_nodes = {wp.node_id for wp in self._tour_waypoints}
+        ropes = {edge.edge_id for edge in ctx.topology.edges if edge.action == "climb_up"}
+        if all_nodes <= self._tour_covered_nodes and ropes <= self._tour_covered_edges:
+            self._tour_complete_logged = True
+            logger.info(
+                "全图巡游覆盖完成：平台 %d/%d，绳索 %d/%d",
+                len(all_nodes & self._tour_covered_nodes),
+                len(all_nodes),
+                len(ropes & self._tour_covered_edges),
+                len(ropes),
+            )
+
+    def _tour_intent(
+        self,
+        snapshot: WorldSnapshot,
+        ctx: ArbiterContext,
+        node: PlatformNode | None,
+        now: float,
+    ) -> ActionIntent | None:
+        topology = ctx.topology
+        latch = ctx.latch if ctx.latch is not None else self._latch
+        self._ensure_tour_route(ctx, snapshot, node)
+        waypoint = self._tour_goal
+        if not self._tour_waypoints or waypoint is None:
+            return self._tour_hold("全图巡游：地图没有可用航点")
+        if (
+            now < self._tour_grace_until
+            and self._tour_last_node_id is not None
+            and (node is None or node.node_id != self._tour_last_node_id)
+        ):
+            # 巡游小跳越台阶期间不切换平台，避免跳到半空被误判成上层平台
+            previous = topology.node(self._tour_last_node_id)
+            if previous is not None:
+                node = previous
+                self._last_located_node_id = previous.node_id
+
+        if self._tour_damaged_pending:
+            self._tour_damaged_pending = False
+            latch.invalidate()
+            self._clear_tour_active()
+            self._tour_stall_since = None
+            self._tour_last_x = None
+            self._tour_progress_x = None
+            self._tour_progress_dir = 0
+            self._tour_jump_until = 0.0
+            logger.warning(
+                "全图巡游中受击（HP 下降）：保持目标 %s，自动重新规划回归路线",
+                waypoint.label,
+            )
+
+        # 1) 正在执行原子边动作：按真实落地高度判断完成，避免被重叠坡的吸附误导
+        active = self._tour_active_action
+        if active == "climb_up":
+            target_x = self._tour_active_target_x
+            land_y = self._tour_active_land_y
+            near_rope = target_x is not None and abs(snapshot.world_x - target_x) <= 20.0
+            if near_rope and self._tour_active_start_y is None:
+                # 真正走到绳子正下方才开始计爬升进度与超时；落点按相对高度差换算，抵消黄点纵向偏差
+                self._tour_active_start_y = snapshot.world_y
+                self._tour_active_started_at = now
+                delta = self._tour_active_delta_y
+                if delta is not None:
+                    self._tour_active_land_y = snapshot.world_y + delta
+            land_y = self._tour_active_land_y
+            elapsed = now - self._tour_active_started_at
+            start_x = (
+                self._tour_active_start_x
+                if self._tour_active_start_x is not None
+                else target_x
+            )
+            drifted = start_x is not None and abs(snapshot.world_x - start_x) > 60.0
+            stalled = (
+                self._tour_active_start_y is not None
+                and elapsed > 2.5
+                and snapshot.world_y >= self._tour_active_start_y - 5.0
+            )
+            if land_y is not None and snapshot.world_y <= land_y + TOUR_CLIMB_TOP_TOL:
+                target_node_id = self._tour_active_to_node
+                self._clear_tour_active()
+                if target_node_id is not None:
+                    self._last_located_node_id = target_node_id
+            elif elapsed > TOUR_ACTIVE_TIMEOUT_SEC or stalled or drifted:
+                logger.warning(
+                    "全图巡游爬绳中断（偏移/坠落/超时）：从当前位置自动回归目标 %s",
+                    waypoint.label,
+                )
+                self._clear_tour_active()
+                latch.invalidate()
+            else:
+                return self._tour_nav(
+                    target_x,
+                    None,
+                    self._tour_active_edge_id,
+                    f"全图巡游爬绳中：{self._tour_active_edge_id}",
+                    {
+                        "edge_action": "climb_up",
+                        "edge_target_x": target_x,
+                    },
+                )
+        elif active == "jump_up":
+            elapsed = now - self._tour_active_started_at
+            land_y = self._tour_active_land_y
+            landed = (
+                land_y is not None
+                and abs(snapshot.world_y - land_y) <= TOUR_JUMP_LAND_TOL
+                and abs(snapshot.vy) <= 60.0
+            )
+            if landed or elapsed > TOUR_ACTIVE_TIMEOUT_SEC:
+                target_node_id = self._tour_active_to_node if landed else None
+                self._clear_tour_active()
+                if target_node_id is not None:
+                    self._last_located_node_id = target_node_id
+            else:
+                return self._tour_nav(
+                    self._tour_active_target_x,
+                    None,
+                    self._tour_active_edge_id,
+                    f"全图巡游跳跃中：{self._tour_active_edge_id}",
+                    {
+                        "edge_action": "jump_up",
+                        "edge_target_x": self._tour_active_target_x,
+                    },
+                )
+        elif active == "drop_down":
+            elapsed = now - self._tour_active_started_at
+            land_y = self._tour_active_land_y
+            landed_drop = (
+                land_y is not None
+                and snapshot.world_y >= land_y - TOUR_DROP_LAND_TOL
+            )
+            if landed_drop or elapsed > TOUR_ACTIVE_TIMEOUT_SEC:
+                target_node_id = self._tour_active_to_node if landed_drop else None
+                self._clear_tour_active()
+                if target_node_id is not None:
+                    self._last_located_node_id = target_node_id
+            else:
+                if now - self._tour_hold_log_at >= 1.0:
+                    self._tour_hold_log_at = now
+                    logger.info(
+                        "全图巡游下落中：边 %s world=(%.1f, %.1f) 期望落点 y=%.1f",
+                        self._tour_active_edge_id,
+                        snapshot.world_x,
+                        snapshot.world_y,
+                        -1.0 if land_y is None else land_y,
+                    )
+                return self._tour_hold(f"全图巡游下落中：{self._tour_active_edge_id}")
+        elif active is not None:
+            self._clear_tour_active()
+
+        # 2) 到达当前航点：记录覆盖并推进到下一站
+        if self._tour_arrived(snapshot, node, waypoint):
+            if waypoint.node_id not in self._tour_covered_nodes:
+                self._tour_covered_nodes.add(waypoint.node_id)
+                total_nodes = len({wp.node_id for wp in self._tour_waypoints})
+                logger.info(
+                    "全图巡游覆盖平台 %s（%d/%d）",
+                    waypoint.node_id,
+                    len(self._tour_covered_nodes),
+                    total_nodes,
+                )
+            self._tour_index = (self._tour_index + 1) % len(self._tour_waypoints)
+            next_waypoint = self._tour_waypoints[self._tour_index]
+            logger.info(
+                "全图巡游到达 %s，下一站 %s（%d/%d）",
+                waypoint.label,
+                next_waypoint.label,
+                self._tour_index + 1,
+                len(self._tour_waypoints),
+            )
+            self._tour_goal = waypoint = next_waypoint
+            self._tour_stall_since = None
+            self._tour_last_x = None
+            self._tour_progress_x = None
+            self._tour_progress_dir = 0
+            self._tour_jump_until = 0.0
+            latch.invalidate()
+            self._tour_check_complete(ctx)
+
+        # 3) 偏离路线检测：被怪物撞落/掉到别的平台时保留当前目标并重算回归路径
+        current_node_id = node.node_id if node is not None else None
+        if (
+            self._tour_last_node_id is not None
+            and current_node_id is not None
+            and current_node_id != self._tour_last_node_id
+            and current_node_id != waypoint.node_id
+        ):
+            logger.warning(
+                "全图巡游偏离路线（可能被怪物撞落/掉落）：%s → %s，目标仍为 %s，world=(%.1f, %.1f)，自动重算回归路径",
+                self._tour_last_node_id,
+                current_node_id,
+                waypoint.label,
+                snapshot.world_x,
+                snapshot.world_y,
+            )
+            latch.invalidate()
+            self._clear_tour_active()
+            self._tour_stall_since = None
+            self._tour_last_x = None
+            self._tour_progress_x = None
+            self._tour_progress_dir = 0
+            self._tour_jump_until = 0.0
+        if current_node_id is not None:
+            self._tour_last_node_id = current_node_id
+
+        if node is None:
+            if now - self._tour_hold_log_at >= 1.0:
+                self._tour_hold_log_at = now
+                logger.info(
+                    "全图巡游等待落地/重新吸附平台：world=(%.1f, %.1f) 目标=%s",
+                    snapshot.world_x,
+                    snapshot.world_y,
+                    waypoint.label,
+                )
+            return self._tour_hold("全图巡游腾空中：等待落地后自动回归路线")
+
+        blocked = self._state.blocked_edges(now)
+        planned = topology.plan_path(
+            snapshot.world_x,
+            snapshot.world_y,
+            waypoint.x,
+            waypoint.y,
+            blocked_edges=blocked,
+            start_node_id=node.node_id,
+        )
+        path = latch.update(
+            waypoint.node_id,
+            planned,
+            blocked,
+            now=now,
+            goal_xy=(waypoint.x, waypoint.y),
+        )
+        if path and path[0].from_node != node.node_id:
+            logger.warning(
+                "全图巡游落地偏离：路径首边 %s 起点 %s，当前在 %s，world=(%.1f, %.1f)，自动重算回归目标 %s",
+                path[0].edge_id,
+                path[0].from_node,
+                node.node_id,
+                snapshot.world_x,
+                snapshot.world_y,
+                waypoint.label,
+            )
+            path = latch.rebase(
+                topology,
+                snapshot.world_x,
+                snapshot.world_y,
+                blocked,
+                now=now,
+                start_node_id=node.node_id,
+            )
+
+        if path is None:
+            if now - self._tour_hold_log_at >= 1.0:
+                self._tour_hold_log_at = now
+                logger.warning(
+                    "全图巡游寻路失败：当前平台 %s world=(%.1f, %.1f) 目标 %s",
+                    node.node_id,
+                    snapshot.world_x,
+                    snapshot.world_y,
+                    waypoint.label,
+                )
+            return self._tour_hold(f"全图巡游无路可达：等待重规划到 {waypoint.label}")
+
+        if not path:
+            # 同平台走位；若前方有台阶/矮墙挡住，按一下跳并继续朝目标方向按住
+            if now < self._tour_jump_until:
+                direction = self._tour_jump_dir or (
+                    "right" if waypoint.x >= snapshot.world_x else "left"
+                )
+                return self._tour_nav(
+                    waypoint.x,
+                    waypoint.y,
+                    waypoint.node_id,
+                    f"全图巡游跳跃越台阶（{direction}）",
+                    {"edge_action": "jump_step", "jump_dir": direction},
+                )
+            if abs(snapshot.world_x - waypoint.x) <= TOUR_ARRIVE_X_TOL:
+                self._tour_stall_since = None
+                self._tour_last_x = snapshot.world_x
+                return self._tour_nav(
+                    waypoint.x,
+                    waypoint.y,
+                    waypoint.node_id,
+                    f"全图巡游已在 {waypoint.label}，微调站位",
+                )
+            move_dir = 1 if waypoint.x > snapshot.world_x else -1
+            if self._tour_progress_dir != move_dir or self._tour_progress_x is None:
+                self._tour_progress_dir = move_dir
+                self._tour_progress_x = snapshot.world_x
+                self._tour_stall_since = now
+            else:
+                improved = (
+                    snapshot.world_x - self._tour_progress_x
+                    if move_dir > 0
+                    else self._tour_progress_x - snapshot.world_x
+                )
+                # 小地图黄点 x 有像素级抖动（约 16px），只有真正前进超过阈值才刷新卡滞计时
+                if improved >= TOUR_STALL_PROGRESS_EPS:
+                    self._tour_progress_x = snapshot.world_x
+                    self._tour_stall_since = now
+            self._tour_last_x = snapshot.world_x
+            if (
+                self._tour_stall_since is not None
+                and now - self._tour_stall_since >= TOUR_STALL_JUMP_SEC
+            ):
+                direction = "right" if move_dir > 0 else "left"
+                self._tour_jump_dir = direction
+                self._tour_jump_until = now + TOUR_JUMP_HOLD_SEC
+                self._tour_grace_until = self._tour_jump_until + 0.35
+                self._tour_stall_since = now
+                self._tour_progress_x = snapshot.world_x
+                logger.info(
+                    "全图巡游遇到台阶/阻挡：朝 %s 跳跃前进（目标 %s）",
+                    direction,
+                    waypoint.label,
+                )
+                return self._tour_nav(
+                    waypoint.x,
+                    waypoint.y,
+                    waypoint.node_id,
+                    f"全图巡游跳跃越台阶（{direction}）",
+                    {"edge_action": "jump_step", "jump_dir": direction},
+                )
+            return self._tour_nav(
+                waypoint.x,
+                waypoint.y,
+                waypoint.node_id,
+                f"全图巡游前往 {waypoint.label}",
+            )
+
+        edge = path[0]
+        self._last_planned_edge = edge.edge_id
+        trigger_x = (edge.trigger_x_min + edge.trigger_x_max) / 2.0
+        if abs(snapshot.world_x - trigger_x) > TOUR_EDGE_TRIGGER_TOL:
+            # 先走到边触发点，避免在错误 x 处提前爬绳/下跳
+            self._tour_stall_since = None
+            self._tour_last_x = snapshot.world_x
+            self._tour_progress_x = snapshot.world_x
+            self._tour_progress_dir = 1 if trigger_x > snapshot.world_x else -1
+            return self._tour_nav(
+                trigger_x,
+                node.y,
+                edge.edge_id,
+                f"全图巡游前往 {waypoint.label}：先到边 {edge.edge_id} 触发点",
+            )
+        self._tour_cover_edge(edge)
+        target_node = topology.node(edge.to_node)
+        land_y = edge.land_y
+        if land_y is None and target_node is not None:
+            local_y = target_node.height_at(edge.target_x)
+            land_y = target_node.y if local_y is None else local_y
+        self._tour_active_action = edge.action
+        self._tour_active_edge_id = edge.edge_id
+        self._tour_active_to_node = edge.to_node
+        self._tour_active_target_x = trigger_x
+        self._tour_active_start_x = snapshot.world_x
+        self._tour_active_land_y = land_y
+        self._tour_active_started_at = now
+        self._tour_active_start_y = snapshot.world_y
+        delta = (
+            land_y - edge.exit_y
+            if land_y is not None and edge.exit_y is not None
+            else None
+        )
+        self._tour_active_delta_y = delta
+        if delta is not None:
+            # 用起点处实测 minimap y + 高度差推算落点，抵消黄点整体纵向偏差
+            self._tour_active_land_y = snapshot.world_y + delta
+        self._tour_stall_since = None
+        self._tour_last_x = snapshot.world_x
+        return self._tour_nav(
+            trigger_x,
+            node.y,
+            edge.edge_id,
+            f"全图巡游前往 {waypoint.label}：经边 {edge.edge_id}（{edge.action}）",
+            {"edge_action": edge.action, "edge_target_x": edge.target_x},
         )
 
     def _choose_goal(
@@ -1086,7 +1688,7 @@ class Arbiter:
             return False
         if node is None:
             return False
-        return abs(snapshot.world_y - node.y) <= SAME_FLOOR_TOLERANCE
+        return node.y_distance(snapshot.world_y) <= SAME_FLOOR_TOLERANCE
 
     def _leave_rest(self, reason: str, cfg: BotConfig, now: float) -> None:
         """离开就地休息：急停不补回（当帧起能量冻结）；其余按比例补回并进入清怪冷却。"""

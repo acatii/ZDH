@@ -71,6 +71,7 @@ OVERRIDE_EDGE_FIELDS = frozenset(
         "takeoff_x",
         "land_x",
         "exit_y",
+        "land_y",
         "y_min",
         "y_max",
     }
@@ -110,6 +111,8 @@ class PlatformNode:
     #: 斜坡/起伏平台的真实高度区间（可选）；y 仍为平台代表高度，locate_node 用区间吸附
     y_min: float | None = None
     y_max: float | None = None
+    #: 原始水平段几何 (x1, y1, x2, y2)（可选）；用于按 x 求平台真实高度，避免重叠坡误吸附
+    segments: tuple[tuple[float, float, float, float], ...] = ()
 
     def __post_init__(self) -> None:
         if self.x_max <= self.x_min:
@@ -118,6 +121,63 @@ class PlatformNode:
             raise ValueError(f"平台高度区间必须成对给出：{self.node_id}")
         if self.y_min is not None and self.y_max is not None and self.y_max < self.y_min:
             raise ValueError(f"平台高度区间非法（y_max < y_min）：{self.node_id}")
+
+    def height_at(self, x: float) -> float | None:
+        """按原始段几何插值平台在 x 处的真实高度；没有段几何返回 None。"""
+        if not self.segments:
+            return None
+        clamped = min(max(float(x), self.x_min), self.x_max)
+        interior: list[float] = []
+        boundary: list[float] = []
+        for x1, y1, x2, y2 in self.segments:
+            lo, hi = (x1, x2) if x1 <= x2 else (x2, x1)
+            if lo - 1e-6 <= clamped <= hi + 1e-6:
+                if hi - lo <= 1e-6:
+                    continue
+                ratio = (clamped - lo) / (hi - lo)
+                ya, yb = (y1, y2) if x1 <= x2 else (y2, y1)
+                y = ya + ratio * (yb - ya)
+                if lo + 1e-6 < clamped < hi - 1e-6:
+                    interior.append(y)
+                else:
+                    boundary.append(y)
+        if interior:
+            return sum(interior) / len(interior)
+        if boundary:
+            return min(boundary)
+        best: tuple[float, float] | None = None
+        for x1, y1, x2, y2 in self.segments:
+            lo, hi = (x1, x2) if x1 <= x2 else (x2, x1)
+            if clamped < lo:
+                distance = lo - clamped
+                y = y1 if x1 <= x2 else y2
+            elif clamped > hi:
+                distance = clamped - hi
+                y = y2 if x1 <= x2 else y1
+            else:
+                continue
+            if best is None or (distance, y) < best:
+                best = (distance, y)
+        return best[1] if best is not None else None
+
+    def local_heights_near(self, x: float, radius: float = 18.0) -> tuple[float, ...]:
+        """返回 x 附近（±radius，容忍小地图横向像素误差）所有原始段的可能高度。"""
+        if not self.segments:
+            return ()
+        lo_search = float(x) - radius
+        hi_search = float(x) + radius
+        heights: list[float] = []
+        for x1, y1, x2, y2 in self.segments:
+            lo, hi = (x1, x2) if x1 <= x2 else (x2, x1)
+            if hi < lo_search or lo > hi_search:
+                continue
+            if hi - lo <= 1e-6:
+                continue
+            clamped = min(max(float(x), lo), hi)
+            ratio = (clamped - lo) / (hi - lo)
+            ya, yb = (y1, y2) if x1 <= x2 else (y2, y1)
+            heights.append(ya + ratio * (yb - ya))
+        return tuple(heights)
 
     def y_distance(self, y: float) -> float:
         """目标高度到平台高度区间的距离；无区间时退化为到代表高度 y 的距离。"""
@@ -154,6 +214,7 @@ class TopologyEdge:
     takeoff_x: float | None = None
     land_x: float | None = None
     exit_y: float | None = None
+    land_y: float | None = None
     y_min: float | None = None
     y_max: float | None = None
 
@@ -192,6 +253,16 @@ class TopologyEdge:
     def is_slope(self) -> bool:
         """是否带高度区间的斜坡边。"""
         return self.y_min is not None and self.y_max is not None
+
+
+@dataclass(frozen=True, slots=True)
+class TourWaypoint:
+    """全图巡游航点：平台两端各取一个点，按平台高度从低到高排列。"""
+
+    node_id: str
+    x: float
+    y: float
+    label: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -557,7 +628,7 @@ class MapTopology:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MapTopology:
         try:
-            nodes = [
+            nodes = [  # noqa: C416
                 PlatformNode(
                     node_id=str(item["node_id"]),
                     x_min=float(item["x_min"]),
@@ -569,6 +640,10 @@ class MapTopology:
                     decoration=bool(item.get("decoration", False)),
                     y_min=_optional_float(item, "y_min"),
                     y_max=_optional_float(item, "y_max"),
+                    segments=tuple(
+                        (float(seg[0]), float(seg[1]), float(seg[2]), float(seg[3]))
+                        for seg in (item.get("segments") or ())
+                    ),
                 )
                 for item in data.get("nodes", [])
             ]
@@ -586,12 +661,13 @@ class MapTopology:
                     takeoff_x=_optional_float(item, "takeoff_x"),
                     land_x=_optional_float(item, "land_x"),
                     exit_y=_optional_float(item, "exit_y"),
+                    land_y=_optional_float(item, "land_y"),
                     y_min=_optional_float(item, "y_min"),
                     y_max=_optional_float(item, "y_max"),
                 )
                 for item in data.get("edges", [])
             ]
-        except (KeyError, TypeError, ValueError) as exc:
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"地图骨架 JSON 非法：{exc}") from exc
 
         base = cls(nodes, edges, map_id=str(data.get("map_id", "")))
@@ -647,6 +723,44 @@ class MapTopology:
         if from_node_id == to_node_id:
             return 0.0
         return self._all_pairs_cost.get((from_node_id, to_node_id))
+
+    def build_full_map_tour(self, margin: float = 40.0) -> tuple[TourWaypoint, ...]:
+        """生成覆盖所有非装饰平台的全图巡游航点。
+
+        每个平台取左右两端（窄平台退化为中点），按代表高度从低到高排序；
+        相邻平台之间的移动交给 plan_path，因此会自然经过爬绳/跳跃/下跳边。
+        """
+        if margin < 0.0:
+            raise ValueError(f"巡游边距不得为负：{margin}")
+        ordered = sorted(
+            (node for node in self._nodes.values() if not node.decoration),
+            key=lambda node: (-node.y, node.node_id),
+        )
+        waypoints: list[TourWaypoint] = []
+        for node in ordered:
+            inner = min(float(margin), (node.x_max - node.x_min) / 4.0)
+            left = node.x_min + inner
+            right = node.x_max - inner
+            left_y = node.height_at(left)
+            right_y = node.height_at(right)
+            waypoints.append(
+                TourWaypoint(
+                    node.node_id,
+                    round(left, 2),
+                    round(node.y if left_y is None else left_y, 2),
+                    f"{node.node_id} 左端",
+                )
+            )
+            if right - left > 1.0:
+                waypoints.append(
+                    TourWaypoint(
+                        node.node_id,
+                        round(right, 2),
+                        round(node.y if right_y is None else right_y, 2),
+                        f"{node.node_id} 右端",
+                    )
+                )
+        return tuple(waypoints)
 
     # ---------------- 连通性自检 ----------------
 
@@ -817,7 +931,7 @@ class MapTopology:
             raise ValueError(f"下跳边代价必须为正：{base_cost}")
 
         existing_drop_pairs = {
-            (edge.from_node, edge.to_node)
+            (min(edge.from_node, edge.to_node), max(edge.from_node, edge.to_node))
             for edge in self._edges.values()
             if edge.action == "drop_down"
         }
@@ -837,7 +951,11 @@ class MapTopology:
                 overlap_hi = min(upper.x_max, lower.x_max)
                 if overlap_hi - overlap_lo < min_overlap_x:
                     continue
-                if (upper.node_id, lower.node_id) in existing_drop_pairs:
+                pair_key = (
+                    min(upper.node_id, lower.node_id),
+                    max(upper.node_id, lower.node_id),
+                )
+                if pair_key in existing_drop_pairs:
                     continue
 
                 edge_id = f"auto_drop_{upper.node_id}_{lower.node_id}"
@@ -870,18 +988,28 @@ class MapTopology:
         x_tolerance: float = 8.0,
     ) -> PlatformNode | None:
         """把世界坐标吸附到最近的可站立平台；找不到返回 None。"""
-        best: tuple[tuple[float, float, str], PlatformNode] | None = None
+        best: tuple[tuple[float, float, float, str], PlatformNode] | None = None
         for node in self._nodes.values():
-            y_distance = node.y_distance(y)
-            if y_distance > y_tolerance:
-                continue
             if x < node.x_min - x_tolerance or x > node.x_max + x_tolerance:
+                continue
+            near_heights = node.local_heights_near(x, radius=18.0)
+            if near_heights:
+                # 平台边界/台阶处小地图 x 可能偏到相邻段，取附近段中高度最接近者
+                local_y = min(near_heights, key=lambda value: abs(value - y))
+                y_distance = abs(local_y - y)
+                reference_y = local_y
+            else:
+                y_distance = node.y_distance(y)
+                reference_y = node.y
+            if y_distance > y_tolerance:
                 continue
             if node.x_min <= x <= node.x_max:
                 interval_distance = 0.0
             else:
                 interval_distance = min(abs(x - node.x_min), abs(x - node.x_max))
-            key = (y_distance, interval_distance, node.node_id)
+            # 有原始段几何时按 x 处真实高度吸附，避免整图大坡的 y 区间吞掉小平台；
+            # 没有几何时退化为区间距离 + 标称高度接近程度打破平局。
+            key = (y_distance, interval_distance, abs(reference_y - y), node.node_id)
             if best is None or key < best[0]:
                 best = (key, node)
         return best[1] if best is not None else None
@@ -895,9 +1023,16 @@ class MapTopology:
         goal_x: float,
         goal_y: float,
         blocked_edges: AbstractSet[str] = frozenset(),
+        start_node_id: str | None = None,
     ) -> list[TopologyEdge] | None:
-        """A* 求最低代价有向边序列；已在本平台返回空表；不可达返回 None。"""
-        start_node = self.locate_node(start_x, start_y)
+        """A* 求最低代价有向边序列；已在本平台返回空表；不可达返回 None。
+
+        start_node_id 允许上层传入已吸附好的起点平台，避免小地图纵向误差让起点重复吸附失败。
+        """
+        if start_node_id is not None:
+            start_node = self._nodes.get(start_node_id)
+        else:
+            start_node = self.locate_node(start_x, start_y)
         goal_node = self.locate_node(goal_x, goal_y)
         if start_node is None or goal_node is None:
             logger.warning(
@@ -1031,6 +1166,7 @@ class PathLatch:
         current_y: float,
         blocked_edges: AbstractSet[str] = frozenset(),
         now: float | None = None,
+        start_node_id: str | None = None,
     ) -> list[TopologyEdge] | None:
         """落地偏离/位置跳变后，只重算到原锁存目标的局部路径。
 
@@ -1053,7 +1189,12 @@ class PathLatch:
             goal_xy = ((goal_node.x_min + goal_node.x_max) / 2.0, goal_node.y)
 
         planned = topology.plan_path(
-            current_x, current_y, goal_xy[0], goal_xy[1], blocked_edges=blocked_edges
+            current_x,
+            current_y,
+            goal_xy[0],
+            goal_xy[1],
+            blocked_edges=blocked_edges,
+            start_node_id=start_node_id,
         )
         self._locked_at = current
         if planned is None:

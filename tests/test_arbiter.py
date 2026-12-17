@@ -497,6 +497,16 @@ def test_centered_aoe_preferred_when_monsters_on_both_sides():
     assert intent.target_id == "a_centered"
 
 
+def test_front_single_used_as_fallback_when_only_one_monster_in_reach():
+    arbiter = Arbiter()
+    snapshot = _snapshot(monsters=((50.0, 0.0), (800.0, 0.0)))
+
+    intent = arbiter.decide(snapshot, now=0.0, context=_context(_basic_skills()))
+
+    assert intent.intent_type == "attack"
+    assert intent.target_id == "a_front_single", "群攻凑不够 2 只命中时，单体技能必须兜底出手"
+
+
 def test_front_single_preferred_for_single_monster():
     arbiter = Arbiter()
     snapshot = _snapshot(monsters=((50.0, 0.0),))

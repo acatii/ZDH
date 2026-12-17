@@ -347,3 +347,46 @@ def test_scroll_tracker_locates_viewport_and_ignores_dots():
 
     # 视口比大图还大 → None
     assert tracker.locate(np.zeros((240, 240, 3), np.uint8)) is None
+
+
+def test_template_detector_allowed_groups_keeps_map_mobs_and_player(tmp_path):
+    from perception.target_detector import TemplateTargetDetector
+
+    def write_template(folder: str, name: str) -> None:
+        directory = tmp_path / folder
+        directory.mkdir(parents=True, exist_ok=True)
+        sprite = np.zeros((20, 20, 3), np.uint8)
+        sprite[:, :] = (0, 255, 0)
+        sprite[5:15, 5:15] = (30, 60, 200)
+        cv2.imwrite(str(directory / f"{name}.png"), sprite)
+
+    write_template("100101", "100101_1")
+    write_template("120100", "120100_1")
+    write_template("player", "player_1")
+
+    detector = TemplateTargetDetector(
+        template_dir=tmp_path,
+        max_per_folder=99,
+        allowed_groups=("100101",),
+    )
+
+    assert "100101/100101_1" in detector.labels
+    assert "player/player_1" in detector.labels, "玩家锚点模板不受地图怪物过滤影响"
+    assert not any(label.startswith("120100/") for label in detector.labels)
+
+    monster_only = TemplateTargetDetector(
+        template_dir=tmp_path,
+        max_per_folder=99,
+        allowed_groups=("100101",),
+        include_player=False,
+    )
+    assert not any(label.startswith("player/") for label in monster_only.labels)
+
+    player_only = TemplateTargetDetector(
+        template_dir=tmp_path,
+        max_per_folder=99,
+        only_groups=("player",),
+    )
+    assert tuple(player_only.labels) and all(
+        label.startswith("player/") for label in player_only.labels
+    )

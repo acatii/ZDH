@@ -60,7 +60,7 @@ import random
 import signal
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
@@ -511,6 +511,32 @@ def _relabel_template_boxes(
     return wrapped
 
 
+class _CombinedTargetDetector:
+    """把「玩家名字锚点快线程」与「怪物慢扫描后台线程」合并成主循环可调用的识别器。
+
+    关键：玩家框在每次主循环调用时实时读取（最多 ~80ms 旧），不会跟着怪物全屏
+    慢扫描的结果一起保鲜过期，从而保证移动中玩家锚点仍然准确。
+    """
+
+    def __init__(
+        self,
+        monster: AsyncTargetDetector,
+        player: AsyncTargetDetector | None = None,
+    ) -> None:
+        self._monster = monster
+        self._player = player
+
+    def __call__(self, frame: FramePacket) -> tuple[DetectionBox, ...]:
+        player_boxes = self._player(frame) if self._player is not None else ()
+        monster_boxes = self._monster(frame)
+        return (*player_boxes, *monster_boxes)
+
+    def close(self) -> None:
+        self._monster.close()
+        if self._player is not None:
+            self._player.close()
+
+
 def _resolve_target_detector(
     *,
     model_path: str | Path | None,
@@ -518,6 +544,7 @@ def _resolve_target_detector(
     target_detector: TargetDetectorFn | None,
     has_external_perceiver: bool,
     detector_config: DetectorConfig | None = None,
+    map_mobs: Collection[str] | None = None,
 ) -> TargetDetectorFn | None:
     """按「显式/默认模型 → 模板降级 → 无识别器」优先级解析怪框识别器。"""
     if target_detector is not None:
@@ -540,11 +567,19 @@ def _resolve_target_detector(
         Path(template_dir) if template_dir is not None else resolve_resource(DEFAULT_TEMPLATE_DIR)
     )
     if template_search is not None and template_search.is_dir():
-        template_detector = TemplateTargetDetector(template_dir=template_search)
+        # 启用全部动画帧，否则怪物换帧就会漏检；只保留本地图 mobs 分组以控制耗时
+        template_detector = TemplateTargetDetector(
+            template_dir=template_search,
+            max_per_folder=99,
+            allowed_groups=map_mobs,
+            include_player=False,  # 玩家名字锚点由单独的快速异步检测器负责，避免跟着怪物慢扫描一起过期
+        )
         if template_detector.has_templates:
             logger.warning(
-                "未指定 YOLO 模型，已降级启用模板识别（目录：%s），仅支持基础打怪",
+                "未指定 YOLO 模型，已降级启用模板识别（目录：%s，%d 个模板，地图怪物=%s），仅支持基础打怪",
                 template_search,
+                len(template_detector.labels),
+                ",".join(sorted(map_mobs)) if map_mobs else "未过滤",
             )
             return HybridTargetDetector(
                 config=detector_config, infer_fn=_relabel_template_boxes(template_detector)
@@ -762,6 +797,7 @@ def build_runner(
     physics: PhysicsProfile | None = None,
     firmware_policy: str = FIRMWARE_POLICY_WARN,
     config_overrides: dict[str, Any] | None = None,
+    tour_mode: bool = False,
 ) -> BotRunner:
     """按参数装配完整 BotRunner；dry_run 时使用 MockInputBackend 不触碰真实键鼠。
 
@@ -967,14 +1003,43 @@ def build_runner(
         target_detector=target_detector,
         has_external_perceiver=perceiver is not None,
         detector_config=detector_config,
+        map_mobs=(
+            tuple(str(item) for item in map_data.get("mobs") or ())
+            if isinstance(map_data, dict)
+            else None
+        ),
     )
     if template_mode and target_detector is None and detector is not None:
-        async_detector = AsyncTargetDetector(detector)
-        atexit.register(async_detector.close)
-        detector = async_detector
+        monster_async = AsyncTargetDetector(detector, name="monster-template-detector")
+        atexit.register(monster_async.close)
+        player_search = (
+            Path(template_dir) if template_dir is not None else resolve_resource(DEFAULT_TEMPLATE_DIR)
+        )
+        player_async: AsyncTargetDetector | None = None
+        if player_search is not None and player_search.is_dir():
+            player_detector = TemplateTargetDetector(
+                template_dir=player_search,
+                max_per_folder=99,
+                only_groups=("player",),
+            )
+            if player_detector.has_templates:
+                player_relabel = _relabel_template_boxes(player_detector)
+
+                def _player_infer(frame: FramePacket) -> tuple[DetectionBox, ...]:
+                    return tuple(player_relabel(frame.image))
+
+                player_async = AsyncTargetDetector(_player_infer, name="player-template-detector")
+                atexit.register(player_async.close)
+
+        if player_async is not None:
+            combined = _CombinedTargetDetector(monster_async, player_async)
+            atexit.register(combined.close)
+            detector = combined
+        else:
+            detector = monster_async
         logger.info(
-            "模板识别已切到后台线程：主循环不再等待识别，每次全屏扫描；"
-            "识别结果保鲜 %.1fs（过期按无目标处理）",
+            "模板识别已切到后台线程：主循环不再等待识别；怪物全屏扫描保鲜 %.1fs，"
+            "玩家名字锚点由独立快速线程实时更新（过期按无目标处理）",
             DEFAULT_ASYNC_RESULT_TTL_SEC,
         )
     lie_probe = (
@@ -1054,8 +1119,14 @@ def build_runner(
 
     arbiter = Arbiter()
     context = ArbiterContext(
-        topology=topo, skills=profile, config=config, physics=resolved_physics
+        topology=topo,
+        skills=profile,
+        config=config,
+        physics=resolved_physics,
+        tour_mode=tour_mode,
     )
+    if tour_mode:
+        logger.info("全图巡游测试模式已启用：依次经过所有平台与绳索，不主动攻击、不原地休息")
     arbiter.bind(context)
     executor = Executor(
         profile, config, obs_lag_sec=context.obs_lag_sec, rng=random.Random()
@@ -1267,6 +1338,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--dry-run", action="store_true", help="安全演练：不发送真实键鼠")
+    parser.add_argument(
+        "--tour",
+        action="store_true",
+        help="全图巡游测试：依次经过所有平台与绳索，受击/掉落偏离后自动回归路线",
+    )
     return parser
 
 
@@ -1428,6 +1504,7 @@ def main(argv: list[str] | None = None) -> int:
             physics_path=args.physics,
             firmware_policy=args.firmware_policy,
             config_overrides=options.safety_overrides,
+            tour_mode=args.tour,
         )
     except ValueError as exc:
         parser.error(str(exc))

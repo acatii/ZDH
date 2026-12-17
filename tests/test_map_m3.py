@@ -761,6 +761,23 @@ def test_aoe_station_ignores_monsters_on_other_floor():
     assert station is None, "别的楼层上的怪不能隔着地板算命中"
 
 
+def test_aoe_station_accepts_slope_monster_within_height_range():
+    profile = JobSkillProfile(attacks=(_melee_skill(),))
+    slope = PlatformNode(
+        "slope",
+        -500.0,
+        800.0,
+        532.5,
+        y_min=437.0,
+        y_max=677.0,
+    )
+
+    station = select_aoe_station(profile, slope, [(100.0, 450.0)], current_x=-100.0)
+
+    assert station is not None, "斜坡高度区间内的怪必须能算出 AOE 站位"
+    assert station.expected_hits == 1
+
+
 def test_arbiter_navigates_to_aoe_station_when_out_of_reach():
     topology = MapTopology.from_dict(
         {

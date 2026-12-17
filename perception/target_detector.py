@@ -10,7 +10,7 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -459,6 +459,9 @@ class TemplateTargetDetector:
         threshold: float = 0.78,
         masked_max_diff: float = 0.05,
         max_per_folder: int = 3,
+        allowed_groups: Collection[str] | None = None,
+        include_player: bool = True,
+        only_groups: Collection[str] | None = None,
     ) -> None:
         if not 0.0 < threshold <= 1.0:
             raise ValueError(f"模板匹配阈值必须落在 (0, 1]：{threshold}")
@@ -469,6 +472,11 @@ class TemplateTargetDetector:
         self._threshold = float(threshold)
         self._masked_max_diff = float(masked_max_diff)
         self._max_per_folder = int(max_per_folder)
+        allowed = [str(group).strip() for group in (allowed_groups or ()) if str(group).strip()]
+        self._allowed_groups: frozenset[str] | None = frozenset(allowed) if allowed else None
+        only = [str(group).strip() for group in (only_groups or ()) if str(group).strip()]
+        self._only_groups: frozenset[str] | None = frozenset(only) if only else None
+        self._include_player = bool(include_player)
         self._templates: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
         for label, template in (templates or {}).items():
             array = np.asarray(template)
@@ -508,6 +516,17 @@ class TemplateTargetDetector:
                 continue
             # 子文件夹名当作怪物分组，避免不同怪物的同名帧互相覆盖
             folder = "" if path.parent == directory else path.parent.name
+            if self._only_groups is not None and folder not in self._only_groups:
+                continue
+            if folder == "player" and not self._include_player:
+                continue
+            if (
+                folder
+                and folder != "player"
+                and self._allowed_groups is not None
+                and folder not in self._allowed_groups
+            ):
+                continue
             label = path.stem if not folder else f"{folder}/{path.stem}"
             template, mask = _split_green_background(image)
             if template is None or (mask is not None and not np.any(mask)):
