@@ -1,7 +1,7 @@
 # 全图巡游长跑：异常定位与修复记录（2026-12-24）
 
 > 交付物：本文件 + `reports/tour_101000000_*.md`（每次长跑的原始报告）+ `logs/bot.log`。
-> 全量单测状态：**861 passed / 2 skipped**（本轮共修 12 项，新增 16 个用例，全部先 RED 再改代码）。
+> 全量单测状态：**864 passed / 1 skipped**（本轮共修 13 项，新增 18 个用例，全部先 RED 再改代码）。
 
 ## 一、用户口径（本轮验收标准）
 
@@ -220,17 +220,22 @@
 
 ## 五、剩余风险与下一步
 
-- **R1（唯一未闭环项）**：`climb_p45_p53_15` 仍抓不到，但根因已完全查清：
-  - 地图：触发点 x=675、绳在 x=722（差 47px），绳底高度 = 平台面 `-1650.27`（`node.height_at(722)` 有值）。
-  - 按触发点助跑：`x=755.7 rope_x=722.0 drifted=True` —— **冲过头 33px，越过平台右边缘掉下去**
-    （`y` 从 -1629 掉到 -1344）。
-  - 改为「走到绳正下方原地起跳」后：`x=721.9 rope_x=722.0 drifted=False stalled=True`
-    —— x 完全对上了，但角色在 x=722 处**站不住**（y 直接掉了 307px），说明平台面在 x≈722 已经是
-    边沿/斜坡，绳底实际上悬在不可站立的位置。
-  - 结论：这条绳必须「助跑起跳 + 空中提前收方向键」才能抓到（普通按住方向必然过冲、原地又站不住）。
-    下一步：给 `_edge_climb_up` 加"按剩余水平距离提前收键"（短跳），或在
-    `maps/ws/map_override.json` 把该绳的 `trigger_x` 校正为实测值并显式标注"需短跳"。
-    此项只影响这 1 条绳的覆盖率，不影响安全性（其余 35 条绳全部跑通）。
+- **R1（已修复，待实机复验）**：`climb_p45_p53_15` 的根因与修法：
+  - 地图：触发点 x=675、绳在 x=722（差 47px），绳底高度 = 平台面 `-1650.27`。
+  - 按触发点助跑：`x=755.7 rope_x=722.0 drifted=True` —— **冲过头 33.7px，越过平台右边缘掉下去**。
+  - 改「走到绳正下方原地起跳」后：`x=721.9 rope_x=722.0 drifted=False stalled=True`
+    —— x 完全对上了，但角色在 x=722 处站不住（y 直接掉 307px），该处实测不是可站立地面。
+  - **修法（助跑 + 空中提前收键的短跳）**：
+    - Arbiter：新增 `_learn_climb_release_lead()`，把漂移中断时实测的过冲量记入
+      `_tour_climb_release_lead[边]`，按 `max(8px, 过冲量)` 加码、封顶 `TOUR_CLIMB_RELEASE_LEAD_MAX_PX=32px`；
+      该边一旦有过冲记录就不再改去绳正下方（那里站不住），保持地图助跑点并下发 `climb_release_lead`。
+    - Executor：抓绳窗口的松方向判据由 `rope_x ± 8px` 提前到 `rope_x ± (8 + 提前量)`，
+      按实测惯性在绳前提前松键，让角色正好落在绳上而不是冲过平台边沿。
+    - 只对**真正冲过头**的边生效，已跑通的 35 条绳行为不变。
+  - 新增用例：`test_climb_short_hop_releases_direction_before_rope_when_lead_given`、
+    `test_tour_climb_drift_failure_switches_to_short_hop_with_early_release`（均先 RED 后转绿）。
+  - 复验方式：重启长跑后日志出现「爬绳过冲 … 下次起跳提前 Npx 松方向键」且
+    `climb_p45_p53_15` 记 success，即 36/36。
 
 - **R2**：`p43/p44`、`p66/p68` 等小台阶仍会让平台身份在两层之间来回（`偏离路线` 偏多），
   但已被 `LOCATE_SWITCH_CONFIRM_SEC` 时间确认 + `TOUR_WAYPOINT_DEADLINE_SEC` 兜住，不再卡死整轮。

@@ -64,6 +64,9 @@ CLIMB_JUMP_UP_DELAY_SEC = 0.03
 #: 越界绳索需提前起跳；同时限制总横向跨度不超过安全跳跃距离
 CLIMB_EARLY_TAKEOFF_MAX = 12.0
 CLIMB_JUMP_SAFE_REACH = 58.0
+#: 助跑抓绳的「空中提前收键」上限：绳底贴平台边沿时惯性会把角色带过绳掉层，
+#: 上位机按实测过冲量下发提前量，这里只做安全封顶
+CLIMB_RELEASE_LEAD_MAX_PX = 40.0
 CLIMB_RISE_EPS = 2.0
 MAX_CLIMB_RETRIES = 2
 JUMP_TRIGGER_DEADBAND = 10.0
@@ -513,6 +516,10 @@ class Executor:
         jump_grab_dir = raw_jump_dir if raw_jump_dir in ("left", "right") else None
         raw_jump_x = intent.debug_meta.get("jump_x")
         jump_x = float(raw_jump_x) if isinstance(raw_jump_x, (int, float)) else None
+        raw_lead = intent.debug_meta.get("climb_release_lead")
+        release_lead = 0.0
+        if isinstance(raw_lead, (int, float)):
+            release_lead = min(CLIMB_RELEASE_LEAD_MAX_PX, max(0.0, float(raw_lead)))
 
         if self._edge_phase == 0:
             if target_x is not None:
@@ -585,12 +592,15 @@ class Executor:
             jump_dir = self._climb_jump_dir
             predicted_x = snapshot.world_x + snapshot.vx * self._obs_lag_sec
             if rope_x is not None and jump_elapsed >= 0.08:
+                # 提前量把「到绳才松键」改成「离绳还有 release_lead 就松键」：
+                # 绳底贴边沿的绳松晚一步就会被惯性带过绳、越过平台边缘掉层
+                grab_tol = CLIMB_EDGE_GRAB_X_TOL * 0.5 + release_lead
                 if jump_dir == "left":
-                    reached_rope = predicted_x <= rope_x + CLIMB_EDGE_GRAB_X_TOL * 0.5
+                    reached_rope = predicted_x <= rope_x + grab_tol
                 elif jump_dir == "right":
-                    reached_rope = predicted_x >= rope_x - CLIMB_EDGE_GRAB_X_TOL * 0.5
+                    reached_rope = predicted_x >= rope_x - grab_tol
                 else:
-                    reached_rope = abs(predicted_x - rope_x) <= CLIMB_EDGE_GRAB_X_TOL
+                    reached_rope = abs(predicted_x - rope_x) <= grab_tol
                 if reached_rope:
                     # 到达绳索 x 后才锁存「只按上」：提前锁存会松方向，导致差一格抓不到绳
                     # 而掉下平台；锁存后不会因量化读数回跳又补按方向把角色推离绳

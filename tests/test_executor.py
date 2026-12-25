@@ -353,6 +353,39 @@ def test_climb_up_retries_sideways_when_y_does_not_rise():
     assert "F007_CLIMB_RETRY_EXHAUSTED" in executor.pop_fail_codes()
 
 
+def test_climb_short_hop_releases_direction_before_rope_when_lead_given():
+    """助跑+空中提前收键的短跳：带 climb_release_lead 时必须比默认更早松开方向。
+
+    真机 climb_p45_p53_15：绳在 x=722、起跳点 688，按默认判据（到绳前 8px 才松方向）
+    角色会惯性地冲到 755.7（过冲 33.7px）越过平台边缘掉层。松键提前量由上位机按实测
+    过冲量下发，执行层只负责照这个提前量收键。
+    """
+    debug = {
+        "edge_action": "climb_up",
+        "rope_x": 230.0,
+        "jump_x": 176.0,
+        "jump_grab_dir": "right",
+        "rope_top_y": -100.0,
+        "dismount_dir": "left",
+        "climb_release_lead": 24.0,
+    }
+    executor = _executor()
+    intent = _intent(target_x=156.0, debug=debug)
+    executor.step(intent, _snapshot((156.0, 0.0)), now=0.0)
+    runup = executor.step(intent, _snapshot((156.0, 0.0)), now=0.2)
+    assert runup.desired_holds == frozenset({"right"})
+    launched = executor.step(intent, _snapshot((176.0, 0.0), vx=120.0), now=0.4)
+    assert any(key == "jump" for key, _ms in launched.pulses)
+
+    # 离绳 42px（> 提前量 24 + 容差 8）：仍要压着方向横移，不能提前松
+    still_far = executor.step(intent, _snapshot((188.0, -20.0), vy=-200.0), now=0.5)
+    assert still_far.desired_holds == frozenset({"right", "up"}), "离绳 42px 时方向不能提前松掉"
+
+    # 离绳 30px：默认判据要到绳前 8px 才松键（会惯性冲出 33px），给提前量后必须已经只按上
+    near = executor.step(intent, _snapshot((200.0, -28.0), vy=-180.0), now=0.55)
+    assert near.desired_holds == frozenset({"up"}), "提前量为 24 时，离绳 30px 就应停止压方向"
+
+
 def test_edge_rope_jumps_toward_rope_then_holds_up_and_releases_direction():
     executor = _executor()
     intent = _intent(

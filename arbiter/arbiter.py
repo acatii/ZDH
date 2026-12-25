@@ -101,6 +101,9 @@ TOUR_JUMP_MIN_SEC = 0.45
 TOUR_JUMP_ACTIVE_TIMEOUT_SEC = 1.8
 #: 爬绳时「地图触发点」与「绳子实际 x」的允许偏差：超过就先走到绳正下方再起跳
 TOUR_CLIMB_ROPE_ALIGN_MIN_DX = 20.0
+#: 爬绳助跑过冲后的「空中提前收键」补偿：每次按实测过冲量加码，上限为该值
+TOUR_CLIMB_RELEASE_LEAD_MAX_PX = 32.0
+TOUR_CLIMB_RELEASE_LEAD_STEP_PX = 8.0
 #: 横向跳跃落地确认：主画面里角色水平位移达到该像素即认定「已经跳过去」
 #: （小地图黄点滞后/纵轴钳制会导致落地平台迟迟判不出来，必须用主画面独立确认）
 TOUR_JUMP_VISUAL_CONFIRM_PX = 52.0
@@ -208,6 +211,10 @@ class Arbiter:
         self._tour_abandon_reasons: dict[str, int] = {}
         self._tour_requeue_done = False
         self._tour_edge_attempts: dict[str, int] = {}
+        # 爬绳「助跑过冲」实测记录：边 -> 空中需提前收键的水平距离（px）
+        # 绳底贴边的绳按下发助跑点起跳后，松方向太晚会被惯性带出平台边沿掉层，
+        # 这里把实测过冲量回灌成提前量，下一次起跳提前收键
+        self._tour_climb_release_lead: dict[str, float] = {}
         self._tour_complete_logged = False
         self._tour_active_action: str | None = None
         self._tour_active_edge_id: str | None = None
@@ -1538,6 +1545,7 @@ class Arbiter:
             self._tour_restored_edges = set()
         self._tour_waypoints = waypoints
         self._tour_edge_attempts: dict[str, int] = {}
+        self._tour_climb_release_lead: dict[str, float] = {}
         self._tour_complete_logged = False
         self._clear_tour_active()
         self._tour_stall_since = None
@@ -1891,6 +1899,8 @@ class Arbiter:
                 self._clear_tour_active()
                 latch.invalidate()
             elif elapsed > self._tour_active_timeout_sec or stalled or drifted:
+                if drifted:
+                    self._learn_climb_release_lead(rope_x, start_x, snapshot.world_x)
                 self._record_edge_event(
                     self._tour_active_edge_id,
                     "fail",
@@ -1936,6 +1946,12 @@ class Arbiter:
                     climb_meta["dismount_dir"] = dismount_dir
                 if jump_grab_dir is not None:
                     climb_meta["jump_grab_dir"] = jump_grab_dir
+                lead = self._tour_climb_release_lead.get(
+                    self._tour_active_edge_id or "", 0.0
+                )
+                if lead > 0.0:
+                    # 助跑+空中提前收键的短跳：绳底贴边时必须提前松方向，否则惯性带出平台
+                    climb_meta["climb_release_lead"] = round(lead, 2)
                 return self._tour_nav(
                     target_x,
                     None,
@@ -2539,6 +2555,38 @@ class Arbiter:
             edge, snapshot, node, waypoint, latch, now, ctx=ctx
         )
 
+    def _learn_climb_release_lead(
+        self, rope_x: float | None, start_x: float | None, world_x: float
+    ) -> None:
+        """把「助跑冲过绳头」的实测过冲量回灌成空中提前收键的提前量。
+
+        绳底常压在平台边沿：起跳后方向键松得太晚，角色会被惯性带过绳、越过边沿掉层
+        （真机 climb_p45_p53_15 实测过冲 33.7px，多轮都拿不到这条绳）。提前量按实测
+        过冲逐步加码并封顶，只影响真正冲过头的边，不动已经跑通的 35 条绳。
+        """
+        edge_id = self._tour_active_edge_id
+        if edge_id is None or rope_x is None:
+            return
+        travel_dir = 1.0 if (start_x is None or rope_x >= start_x) else -1.0
+        overshoot = (world_x - rope_x) * travel_dir
+        if overshoot <= 0.0:
+            return
+        prev = self._tour_climb_release_lead.get(edge_id, 0.0)
+        lead = min(
+            TOUR_CLIMB_RELEASE_LEAD_MAX_PX,
+            prev + max(TOUR_CLIMB_RELEASE_LEAD_STEP_PX, overshoot),
+        )
+        self._tour_climb_release_lead[edge_id] = lead
+        logger.warning(
+            "全图巡游爬绳过冲：边 %s 实测过冲 %.1fpx（落点 x=%.1f rope_x=%.1f），"
+            "下次起跳提前 %.1fpx 松方向键（助跑+空中收键短跳）",
+            edge_id,
+            overshoot,
+            world_x,
+            rope_x,
+            lead,
+        )
+
     def _tour_start_edge(
         self,
         edge,
@@ -2633,11 +2681,14 @@ class Arbiter:
             # 第二次起改为「走到绳子正下方原地起跳」：实测 climb_p83_p88_29 按地图触发点
             # （x≈1018，绳在 1063）站定后起跳抓不到绳，还会从左边缘掉下去，连续 3 次判缺失。
             # 首次仍走地图给出的助跑起跳点，避免影响已经跑通的 31 条绳。
+            # 例外：该边已被实测判为「助跑冲过绳头」（绳底贴边、惯性带出平台），此时原地
+            # 站在绳正下方也站不住，必须保留助跑改走「空中提前收键」的短跳。
             rope_x = edge.land_x if edge.land_x is not None else edge.target_x
             src_node = topology.node(edge.from_node)
             base_y = src_node.height_at(rope_x) if (src_node is not None and rope_x is not None) else None
             if (
-                rope_x is not None
+                self._tour_climb_release_lead.get(edge.edge_id, 0.0) <= 0.0
+                and rope_x is not None
                 and base_y is not None
                 and abs(rope_x - trigger_x) > TOUR_CLIMB_ROPE_ALIGN_MIN_DX
             ):
@@ -2695,6 +2746,9 @@ class Arbiter:
                     meta["jump_grab_dir"] = "right"
                 elif rope_x < trigger_x - 1.0:
                     meta["jump_grab_dir"] = "left"
+            lead = self._tour_climb_release_lead.get(edge.edge_id, 0.0)
+            if lead > 0.0:
+                meta["climb_release_lead"] = round(lead, 2)
         return self._tour_nav(
             trigger_x,
             node.y,

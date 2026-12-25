@@ -1542,6 +1542,65 @@ def test_tour_climb_edge_aligns_under_rope_when_map_trigger_is_off_rope():
     assert aligned.debug_meta.get("jump_x") == 1063.0
 
 
+def test_tour_climb_drift_failure_switches_to_short_hop_with_early_release():
+    """爬绳助跑冲过绳头掉层后，下一次必须改走「助跑+空中提前收键」的短跳。
+
+    真机 climb_p45_p53_15：绳在 x=722、地图触发点 x≈675，按下发助跑点在 688 起跳、
+    到绳前 8px 才松方向，结果惯性冲到 755.7（过冲 33.7px）越过平台边沿掉到下层，
+    连续多轮都拿不到这条绳。过冲量必须回灌成「提前收键」的提前量，并且保留助跑
+    （不能再去绳正下方原地跳，因为该处实测站不住）。
+    """
+    skills = _skills()
+    topology = MapTopology.from_dict(
+        {
+            "map_id": MAP_ID,
+            "nodes": [
+                {"node_id": "base", "x_min": 660, "x_max": 960, "y": -1650.0, "segments": [[660, -1650, 960, -1650]]},
+                {"node_id": "top", "x_min": 660, "x_max": 960, "y": -1934.0, "segments": [[660, -1934, 960, -1934]]},
+            ],
+            "edges": [
+                {
+                    "edge_id": "climb_base_top",
+                    "from_node": "base",
+                    "to_node": "top",
+                    "action": "climb_up",
+                    "edge_type": "climb_up",
+                    "trigger_x_min": 669,
+                    "trigger_x_max": 681,
+                    "target_x": 675,
+                    "takeoff_x": 688,
+                    "land_x": 722,
+                    "exit_y": -1650.0,
+                    "land_y": -1934.0,
+                }
+            ],
+        }
+    )
+    arbiter = Arbiter()
+    arbiter.bind(_context_for(topology, skills))
+    waypoint = TourWaypoint("base", 675.0, -1650.0, "边 climb_base_top", edge_id="climb_base_top")
+    arbiter._tour_waypoints = (waypoint,)
+    arbiter._tour_topology_id = id(topology)
+    arbiter._tour_index = 0
+    arbiter._tour_goal = waypoint
+
+    started = arbiter.decide(_snapshot((675.0, -1650.0)), now=1.0)
+    assert started.debug_meta.get("edge_action") == "climb_up"
+    assert "climb_release_lead" not in started.debug_meta, "首次仍走默认助跑，不提前收键"
+
+    # 冲过绳 33.7px（真机实测 755.7）→ 必须判漂移中断
+    arbiter.decide(_snapshot((755.7, -1450.0)), now=1.9)
+    arbiter._tour_edge_attempts["climb_base_top"] = 1
+
+    retry = arbiter.decide(_snapshot((675.0, -1650.0)), now=2.5)
+    assert retry.debug_meta.get("edge_action") == "climb_up"
+    lead = retry.debug_meta.get("climb_release_lead")
+    assert isinstance(lead, float) and lead > 0.0, "过冲后必须下发提前收键的提前量"
+    assert retry.target_x == 675.0, "短跳仍要按地图触发点助跑，不能改去绳正下方原地跳"
+    assert retry.debug_meta.get("jump_grab_dir") == "right"
+    assert retry.debug_meta.get("jump_x") == 688.0
+
+
 def test_tour_progress_export_matches_coverage():
     skills = _skills()
     arbiter = Arbiter()
