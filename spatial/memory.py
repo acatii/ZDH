@@ -222,6 +222,14 @@ class MapExperienceMemory:
         geom_key = event.get("geom_key")
         if isinstance(geom_key, str) and geom_key:
             stats["geom_key"] = geom_key
+        if stats.get("param_prior_missing") and (
+            isinstance(event.get("trigger_x_offset"), (int, float))
+            or isinstance(event.get("release_lead"), (int, float))
+        ):
+            # 首次拿到真实实测参数：丢掉 v1 补出来的 0.0 占位，直接取本次值
+            stats.pop("param_prior_missing", None)
+            stats.pop("trigger_x_offset", None)
+            stats.pop("release_lead", None)
         self._update_edge_param(
             stats,
             "trigger_x_offset",
@@ -257,6 +265,17 @@ class MapExperienceMemory:
             if previous is None
             else (1.0 - EDGE_PARAM_EMA_ALPHA) * float(previous) + EDGE_PARAM_EMA_ALPHA * clipped
         )
+
+    def edge_param_prior(self, edge_id: str) -> dict[str, float] | None:
+        """该边是否真的学到过参数：v1 老记录只有成败计数时返回 None。
+
+        只在「确实记录过实测参数」时返回参数，避免老记录补出来的 0.0 占位值
+        把优先级更高的跨图几何先验整套盖住。
+        """
+        stats = self._edges.get(edge_id) or {}
+        if not stats or stats.get("param_prior_missing"):
+            return None
+        return self.edge_params(edge_id)
 
     def edge_params(self, edge_id: str) -> dict[str, float]:
         """该边可用的在线微调参数（只读）：偏移/提前收键/实测落点。"""
@@ -417,11 +436,18 @@ class MapExperienceMemory:
                 raise ValueError("地图经验记忆 edge 条目非法")
             stats = dict(item)
             # v1 没有这些字段：补齐默认值，保证下游读到的形状一致
+            legacy_params = (
+                "trigger_x_offset" not in stats and "release_lead" not in stats
+            )
             stats.setdefault("action", "")
             stats.setdefault("trigger_x_offset", 0.0)
             stats.setdefault("release_lead", 0.0)
             stats.setdefault("geom_key", "")
             stats.setdefault("updated_at", 0.0)
+            if legacy_params:
+                # v1 老记录只有成败计数，没有任何实测参数：这里补的 0.0 只是占位，
+                # 不能当成本边"学会的参数"，否则会把跨图几何先验整个盖掉
+                stats["param_prior_missing"] = True
             memory._edges[str(edge_id)] = stats
         return memory
 

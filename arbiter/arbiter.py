@@ -386,13 +386,15 @@ class Arbiter:
                 edge, topology.node(edge.from_node), topology.node(edge.to_node)
             )
         if memory is not None and memory.edge_samples(edge.edge_id) >= EDGE_PARAM_MIN_SAMPLES:
-            params = memory.edge_params(edge.edge_id)
-            return EdgePrior(
-                trigger_x_offset=float(params.get("trigger_x_offset", 0.0)),
-                release_lead=float(params.get("release_lead", 0.0)),
-                geom_key=geom_key,
-                source="map_memory",
-            )
+            # v1 老记录只有成败计数、没有实测参数时不参与抢占，继续落到跨图几何先验
+            params = memory.edge_param_prior(edge.edge_id)
+            if params is not None:
+                return EdgePrior(
+                    trigger_x_offset=float(params.get("trigger_x_offset", 0.0)),
+                    release_lead=float(params.get("release_lead", 0.0)),
+                    geom_key=geom_key,
+                    source="map_memory",
+                )
         motion = resolved.motion_memory if resolved is not None else None
         if motion is not None and geom_key:
             prior = motion.lookup(geom_key, min_samples=MOTION_MIN_SAMPLES)

@@ -430,6 +430,64 @@ def test_cross_map_climb_prior_applied_on_first_attempt(tmp_path: Path):
     assert arbiter_b._tour_climb_release_lead.get("climb_base_top") is None
 
 
+def test_legacy_v1_edge_record_does_not_shadow_motion_prior():
+    """v1 老记录只有成败计数（参数是补出来的 0.0），不得盖住跨图几何先验。"""
+    topo = _climb_topology(
+        MAP_A, trigger_x=675.0, rope_x=722.0, base_x_min=660.0, base_x_max=960.0
+    )
+    edge = topo.edge("climb_base_top")
+    assert edge is not None
+    geom = edge_geometry_key(edge, topo.node("base"), topo.node("top"))
+
+    legacy = MapExperienceMemory.from_dict(
+        {
+            "map_id": MAP_A,
+            "schema_version": 1,
+            "edges": {
+                "climb_base_top": {
+                    "success": 2,
+                    "fail": 1,
+                    "measured_land_x": 700.0,
+                    "measured_land_y": -1934.0,
+                }
+            },
+        }
+    )
+    assert legacy.edge_samples("climb_base_top") == 3
+    assert legacy.edge_param_prior("climb_base_top") is None, "v1 记录不得被当成学到过参数"
+    # 兼容：默认值查询仍然可用，不抛错
+    assert legacy.edge_params("climb_base_top")["trigger_x_offset"] == 0.0
+
+    motion = MotionPriorMemory()
+    for _ in range(3):
+        motion.record(geom, {"result": "success", "release_lead": 24.0, "trigger_x_offset": 16.0})
+
+    arbiter = Arbiter()
+    ctx = _context(topo, memory=legacy, motion=motion)
+    arbiter.bind(ctx)
+    prior = arbiter._resolve_edge_prior(ctx, edge)
+    assert prior.source == "motion_memory", "单图只有 v1 计数时必须落到跨图先验"
+    assert prior.trigger_x_offset == 16.0
+    assert prior.release_lead == 24.0
+
+    upgraded = MapExperienceMemory.from_dict(legacy.to_dict())
+    upgraded.record_edge_event(
+        {
+            "edge_id": "climb_base_top",
+            "result": "fail",
+            "trigger_x_offset": -8.0,
+            "release_lead": 12.0,
+        }
+    )
+    assert upgraded.edge_param_prior("climb_base_top") is not None
+    params = upgraded.edge_params("climb_base_top")
+    assert params["trigger_x_offset"] == -8.0, "首条实测参数不能被 v1 占位的 0.0 稀释"
+    assert params["release_lead"] == 12.0
+    assert arbiter._resolve_edge_prior(_context(topo, memory=upgraded, motion=motion), edge).source == (
+        "map_memory"
+    )
+
+
 def test_trigger_offset_prior_is_clamped_into_platform_range():
     topo = _climb_topology(
         MAP_A, trigger_x=675.0, rope_x=722.0, base_x_min=660.0, base_x_max=960.0
