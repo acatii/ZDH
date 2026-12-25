@@ -241,6 +241,11 @@ class Arbiter:
         # 绳底贴边的绳按下发助跑点起跳后，松方向太晚会被惯性带出平台边沿掉层，
         # 这里把实测过冲量回灌成提前量，下一次起跳提前收键
         self._tour_climb_release_lead: dict[str, float] = {}
+        # 先验日志去重：每条边只在实际参数变化时打印一次，避免每帧刷屏
+        self._tour_prior_logged: dict[str, tuple[str, float, float]] = {}
+        # 圈次与「边在哪一圈被覆盖」：用来区分「本轮刚完成」与「上一轮就覆盖、本轮只剩空航点」
+        self._tour_lap = 0
+        self._tour_edge_covered_lap: dict[str, int] = {}
         self._tour_complete_logged = False
         self._tour_active_action: str | None = None
         self._tour_active_edge_id: str | None = None
@@ -1540,6 +1545,9 @@ class Arbiter:
             self._tour_index = 0
             return
         wrapped = self._tour_index + 1 >= len(self._tour_waypoints)
+        if wrapped:
+            # 走完一圈：之后的边航点若早已覆盖，属于「上一圈就完成了」，日志不能打成「到达」
+            self._tour_lap += 1
         if wrapped and self._tour_deferred and not self._tour_requeue_done:
             requeue = tuple(self._tour_deferred)
             self._tour_deferred.clear()
@@ -1651,6 +1659,8 @@ class Arbiter:
         self._tour_waypoints = waypoints
         self._tour_edge_attempts: dict[str, int] = {}
         self._tour_climb_release_lead: dict[str, float] = {}
+        self._tour_prior_logged = {}
+        self._tour_edge_covered_lap = {}
         self._tour_complete_logged = False
         self._clear_tour_active()
         self._tour_no_path_since = None
@@ -1730,6 +1740,7 @@ class Arbiter:
         if edge.edge_id in self._tour_covered_edges:
             return
         self._tour_covered_edges.add(edge.edge_id)
+        self._tour_edge_covered_lap[edge.edge_id] = self._tour_lap
         # 走过一条边等于两端平台都到过：上下重叠平台的身份吸附会漏记端点，
         # 实测 p52 的出边全部覆盖却又被判"未到达"（98 个平台永远差 1~2 个）。
         for node_id in (edge.from_node, edge.to_node):
@@ -2302,15 +2313,30 @@ class Arbiter:
                     len(self._tour_covered_nodes),
                     total_nodes,
                 )
+            already_covered = (
+                waypoint.edge_id is not None
+                and self._tour_edge_covered_lap.get(waypoint.edge_id) != self._tour_lap
+            )
             self._tour_advance_waypoint()
             next_waypoint = self._tour_waypoints[self._tour_index]
-            logger.info(
-                "全图巡游到达 %s，下一站 %s（%d/%d）",
-                waypoint.label,
-                next_waypoint.label,
-                self._tour_index + 1,
-                len(self._tour_waypoints),
-            )
+            if already_covered:
+                # 这条边在更早的圈次（或上次进程）就已覆盖，本轮航点里残留：别打成「到达」，
+                # 否则日志里会在几十毫秒内连发一串到达，看起来像瞬间跑完好几条边
+                logger.info(
+                    "全图巡游跳过已覆盖 %s，下一站 %s（%d/%d）",
+                    waypoint.label,
+                    next_waypoint.label,
+                    self._tour_index + 1,
+                    len(self._tour_waypoints),
+                )
+            else:
+                logger.info(
+                    "全图巡游到达 %s，下一站 %s（%d/%d）",
+                    waypoint.label,
+                    next_waypoint.label,
+                    self._tour_index + 1,
+                    len(self._tour_waypoints),
+                )
             self._tour_goal = waypoint = next_waypoint
             self._tour_stall_since = None
             self._tour_blocked_since = None
@@ -2720,6 +2746,12 @@ class Arbiter:
         declared_trigger_x = (edge.trigger_x_min + edge.trigger_x_max) / 2.0
         trigger_x = declared_trigger_x
         prior = self._resolve_edge_prior(ctx, edge)
+        prior_signature = (
+            prior.source,
+            round(float(prior.trigger_x_offset), 1),
+            round(float(prior.release_lead), 1),
+        )
+        prior_logged = self._tour_prior_logged.get(edge.edge_id) == prior_signature
         if prior.trigger_x_offset:
             # 在线微调：叠加实测触发点偏移并夹回平台可站立区间，绝不越界
             trigger_x = declared_trigger_x + prior.trigger_x_offset
@@ -2729,13 +2761,14 @@ class Arbiter:
                 ).node(edge.from_node)
                 if src_node is not None:
                     trigger_x = min(max(trigger_x, src_node.x_min), src_node.x_max)
-            logger.info(
-                "全图巡游边 %s 采用触发点先验：x %.1f → %.1f（来源 %s）",
-                edge.edge_id,
-                declared_trigger_x,
-                trigger_x,
-                prior.source,
-            )
+            if not prior_logged:
+                logger.info(
+                    "全图巡游边 %s 采用触发点先验：x %.1f → %.1f（来源 %s）",
+                    edge.edge_id,
+                    declared_trigger_x,
+                    trigger_x,
+                    prior.source,
+                )
         if (
             edge.action == "climb_up"
             and prior.release_lead > 0.0
@@ -2745,12 +2778,14 @@ class Arbiter:
             self._tour_climb_release_lead[edge.edge_id] = min(
                 TOUR_CLIMB_RELEASE_LEAD_MAX_PX, float(prior.release_lead)
             )
-            logger.info(
-                "全图巡游爬绳先验：边 %s 预先采用提前收键 %.1fpx（来源 %s）",
-                edge.edge_id,
-                self._tour_climb_release_lead[edge.edge_id],
-                prior.source,
-            )
+            if not prior_logged:
+                logger.info(
+                    "全图巡游爬绳先验：边 %s 预先采用提前收键 %.1fpx（来源 %s）",
+                    edge.edge_id,
+                    self._tour_climb_release_lead[edge.edge_id],
+                    prior.source,
+                )
+        self._tour_prior_logged[edge.edge_id] = prior_signature
         approach_tol = (
             TOUR_PORTAL_APPROACH_TOL if edge.action == "portal" else TOUR_EDGE_TRIGGER_TOL
         )

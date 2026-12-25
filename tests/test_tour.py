@@ -9,6 +9,7 @@ from arbiter.arbiter import Arbiter, ArbiterContext
 from config.bot_config import BotConfig
 from config.skill_profile import AttackKind, AttackSkillSpec, JobSkillProfile
 from core.contracts import DetectionBox, WorldSnapshot
+from spatial.memory import MapExperienceMemory
 from spatial.topology import MapTopology, TourWaypoint
 
 MAP_ID = "104000100"
@@ -1805,3 +1806,168 @@ def test_tour_progress_export_matches_coverage():
     assert "p2" in progress["covered_nodes"], "恢复的历史覆盖必须保留在导出进度里"
     assert progress["covered_nodes"] == arbiter.tour_coverage()["nodes_covered"]
     assert progress["covered_edges"] == []
+
+
+def test_tour_edge_prior_log_is_deduplicated_until_params_change(caplog):
+    """同一条边的同一套先验只打一次日志，参数变了才再打。
+
+    真机长跑实测：站在边触发点上时 `_tour_start_edge` 每帧调用一次，5 分钟刷出
+    6553 行 / 1.3MB「采用触发点先验」，把真正的失败证据全埋了。
+    """
+    skills = _skills()
+    topology = MapTopology.from_dict(
+        {
+            "map_id": MAP_ID,
+            "nodes": [
+                {"node_id": "base", "x_min": 660, "x_max": 960, "y": -1650.0, "segments": [[660, -1650, 960, -1650]]},
+                {"node_id": "top", "x_min": 660, "x_max": 960, "y": -1934.0, "segments": [[660, -1934, 960, -1934]]},
+            ],
+            "edges": [
+                {
+                    "edge_id": "climb_base_top",
+                    "from_node": "base",
+                    "to_node": "top",
+                    "action": "climb_up",
+                    "edge_type": "climb_up",
+                    "trigger_x_min": 669,
+                    "trigger_x_max": 681,
+                    "target_x": 675,
+                    "takeoff_x": 688,
+                    "land_x": 722,
+                    "exit_y": -1650.0,
+                    "land_y": -1934.0,
+                }
+            ],
+        }
+    )
+    memory = MapExperienceMemory(map_id=MAP_ID)
+    for _ in range(2):
+        memory.record_edge_event(
+            {
+                "edge_id": "climb_base_top",
+                "result": "success",
+                "action": "climb_up",
+                "trigger_x_offset": 16.0,
+                "release_lead": 8.0,
+                "land_x": 722.0,
+                "land_y": -1934.0,
+            }
+        )
+    ctx = replace(_context_for(topology, skills), memory=memory)
+    arbiter = Arbiter()
+    arbiter.bind(ctx)
+    waypoint = TourWaypoint("base", 675.0, -1650.0, "边 climb_base_top", edge_id="climb_base_top")
+    edge = topology.edge("climb_base_top")
+    node = topology.node("base")
+    assert edge is not None and node is not None
+    snapshot = _snapshot((675.0, -1650.0))
+
+    with caplog.at_level(logging.INFO, logger="arbiter.arbiter"):
+        for now in (1.0, 1.02, 1.04):
+            arbiter._tour_start_edge(
+                edge, snapshot, node, waypoint, arbiter._latch, now, ctx=ctx
+            )
+        trigger_logs = [r for r in caplog.records if "采用触发点先验" in r.message]
+        assert len(trigger_logs) == 1, (
+            f"同一套先验被每帧重复打印：{len(trigger_logs)} 行"
+        )
+        assert "map_memory" in trigger_logs[0].message
+        assert len([r for r in caplog.records if "爬绳先验" in r.message]) == 1
+
+        # 新样本把偏移推大（16 → 20.8）→ 参数确实变了，允许再打印一次
+        memory.record_edge_event(
+            {
+                "edge_id": "climb_base_top",
+                "result": "success",
+                "action": "climb_up",
+                "trigger_x_offset": 32.0,
+                "release_lead": 8.0,
+                "land_x": 722.0,
+                "land_y": -1934.0,
+            }
+        )
+        arbiter._tour_start_edge(
+            edge, snapshot, node, waypoint, arbiter._latch, 1.06, ctx=ctx
+        )
+        trigger_logs = [r for r in caplog.records if "采用触发点先验" in r.message]
+        assert len(trigger_logs) == 2, "先验参数变化后必须重新打印一次，便于事后取证"
+
+
+def test_tour_arrival_log_distinguishes_first_lap_from_already_covered(caplog):
+    """本轮刚覆盖的边打「到达」；上一轮/上次进度就覆盖的残留航点只打「跳过已覆盖」。
+
+    旧实现不区分圈次，新一圈开头的残留边航点会在几十毫秒内连发一串「到达」，
+    看起来像瞬间跑完好几条边；但首圈真的完成一条边时也不能被误打成「跳过已覆盖」。
+    """
+    skills = _skills()
+    topology = MapTopology.from_dict(
+        {
+            "map_id": MAP_ID,
+            "nodes": [
+                {"node_id": "a", "x_min": 0, "x_max": 200, "y": 0.0, "segments": [[0, 0, 200, 0]]},
+                {"node_id": "b", "x_min": 400, "x_max": 600, "y": 0.0, "segments": [[400, 0, 600, 0]]},
+            ],
+            "edges": [
+                {
+                    "edge_id": "across_a_b",
+                    "from_node": "a",
+                    "to_node": "b",
+                    "action": "jump_across",
+                    "edge_type": "jump_across",
+                    "trigger_x_min": 190,
+                    "trigger_x_max": 200,
+                    "target_x": 195,
+                    "takeoff_x": 200,
+                    "land_x": 400,
+                    "exit_y": 0.0,
+                    "land_y": 0.0,
+                }
+            ],
+        }
+    )
+    edge = topology.edge("across_a_b")
+    assert edge is not None
+
+    def _prepare(arbiter: Arbiter) -> None:
+        waypoint = TourWaypoint("a", 195.0, 0.0, "边 across_a_b", edge_id="across_a_b")
+        arbiter._tour_waypoints = (waypoint, TourWaypoint("b", 500.0, 0.0, "b 平台"))
+        arbiter._tour_topology_id = id(topology)
+        arbiter._tour_index = 0
+        arbiter._tour_goal = waypoint
+
+    # 1) 首圈本轮刚覆盖 → 必须打「到达」
+    fresh = Arbiter()
+    fresh.bind(_context_for(topology, skills))
+    _prepare(fresh)
+    fresh._tour_cover_edge(edge)
+    with caplog.at_level(logging.INFO, logger="arbiter.arbiter"):
+        fresh.decide(_snapshot((100.0, 0.0)), now=1.0)
+    assert any("全图巡游到达" in r.message for r in caplog.records), (
+        "首圈真正完成一条边时必须打「到达」，不能一律打成「跳过已覆盖」"
+    )
+    assert not any("跳过已覆盖" in r.message for r in caplog.records)
+
+    caplog.clear()
+
+    # 2) 上一圈已覆盖（新一圈里残留的边航点）→ 只打「跳过已覆盖」
+    warm = Arbiter()
+    warm.bind(_context_for(topology, skills))
+    _prepare(warm)
+    warm._tour_covered_edges = {"across_a_b"}
+    warm._tour_edge_covered_lap = {"across_a_b": 0}
+    warm._tour_lap = 1
+    with caplog.at_level(logging.INFO, logger="arbiter.arbiter"):
+        warm.decide(_snapshot((100.0, 0.0)), now=1.0)
+    assert any("跳过已覆盖" in r.message for r in caplog.records)
+    assert not any("全图巡游到达" in r.message for r in caplog.records)
+
+    caplog.clear()
+
+    # 3) 上次进程恢复的覆盖（没有圈次记录）同样按「跳过已覆盖」处理
+    restored = Arbiter()
+    restored.bind(_context_for(topology, skills))
+    _prepare(restored)
+    restored._tour_covered_edges = {"across_a_b"}
+    with caplog.at_level(logging.INFO, logger="arbiter.arbiter"):
+        restored.decide(_snapshot((100.0, 0.0)), now=1.0)
+    assert any("跳过已覆盖" in r.message for r in caplog.records)
