@@ -23,7 +23,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -288,11 +288,6 @@ def simulate_jump(
         abs(x - sample.land_x) <= LAND_X_TOL
         and sample.target_x_min - LAND_X_TOL <= x <= sample.target_x_max + LAND_X_TOL
     )
-
-
-def _neighbor_rate(rate: dict, offsets: Iterable[int], leads: Iterable[int]) -> float:
-    values = [rate[(o, l)] for (o, l) in rate if (o, l) in {(oo, ll) for oo in offsets for ll in leads}]
-    return sum(values) / len(values) if values else 0.0
 
 
 def optimize_bucket(

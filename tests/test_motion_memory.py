@@ -468,6 +468,57 @@ def test_trigger_offset_prior_is_clamped_into_platform_range():
 # ---------------- 冷启动软惩罚 ----------------
 
 
+def test_record_marks_sim_bucket_as_real_so_pretrain_cannot_overwrite(tmp_path: Path):
+    """实机写入样本后必须把 source 从 sim_prior 切回 real，否则下次预训练会覆盖调好的参数。"""
+    path = tmp_path / "motion.json"
+    payload = {
+        "schema_version": MOTION_SCHEMA_VERSION,
+        "ema_alpha": 0.3,
+        "buckets": {
+            "climb_up|dx=0|edge=tight|h=-5": {
+                "attempts": 3,
+                "success": 2,
+                "fail": 1,
+                "trigger_x_offset_ema": 8.0,
+                "release_lead_ema": 16.0,
+                "updated_at": 0.0,
+                "source": "sim_prior",
+                "sim_success_rate": 0.66,
+                "map_edge_count": 5,
+            }
+        },
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    memory = MotionPriorMemory.load(path)
+
+    memory.record(
+        "climb_up|dx=0|edge=tight|h=-5",
+        {"result": "success", "release_lead": 20.0, "trigger_x_offset": 12.0},
+    )
+    entry = memory.to_dict()["buckets"]["climb_up|dx=0|edge=tight|h=-5"]
+    assert entry["source"] == "real"
+    assert entry.get("had_sim_prior") is True
+    assert entry["attempts"] == 4
+    assert entry["map_edge_count"] == 5, "实机写入不应丢仿真期统计字段"
+
+    from tools.pretrain_motion_priors import build_memory
+
+    merged, stats = build_memory(
+        {
+            "climb_up|dx=0|edge=tight|h=-5": {
+                "trigger_x_offset": -8,
+                "release_lead": 4,
+                "rate": 0.9,
+                "count": 7,
+            }
+        },
+        memory,
+        force=False,
+    )
+    assert stats["kept_real"] == 1, "已被实机调过的桶默认不得被仿真覆盖"
+    assert merged.to_dict()["buckets"]["climb_up|dx=0|edge=tight|h=-5"]["attempts"] == 4
+
+
 def test_low_success_bucket_gives_cold_start_path_penalty():
     topology = MapTopology.from_dict(
         {

@@ -150,6 +150,11 @@ class MotionPriorMemory:
             stats["success"] = int(stats["success"]) + 1
         else:
             stats["fail"] = int(stats["fail"]) + 1
+        # 一旦写入实机样本，这个桶就不再是「仿真先验」：否则下次预训练会把它当仿真桶覆盖掉，
+        # 把实机调准的参数冲掉；来源痕迹用 had_sim_prior 保留，便于追溯
+        if str(stats.get("source", "real")) == "sim_prior":
+            stats["had_sim_prior"] = True
+        stats["source"] = "real"
         self._ema_param(
             stats,
             "trigger_x_offset_ema",
