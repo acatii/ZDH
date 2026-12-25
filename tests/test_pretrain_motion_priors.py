@@ -208,6 +208,22 @@ def test_dangling_rope_bucket_exported_with_air_grab_metadata(tmp_path: Path):
     assert exported[tight_keys[0]]["grab_mode"] == "ground_grab"
 
 
+def test_air_control_factor_never_makes_air_grab_easier():
+    """保守空中控制系数只会压低成功率，不允许越调越乐观。"""
+    sample = _sample("climb_up", trigger_x=400.0, rope_x=448.0, x_min=0.0, x_max=400.0)
+    assert is_air_grab(sample) is True
+
+    def rate(factor: float) -> float:
+        return optimize_bucket(
+            "climb_up", [sample], PHYSICS, trials=40, seed=11, air_control=factor
+        )["rate"]
+
+    strict = rate(0.6)
+    full = rate(1.0)
+    assert strict <= full, f"air_control 变保守后成功率反而升高：{strict} > {full}"
+    assert strict < 1.0, "48px 远距悬空绳在保守系数下不应被判成 100%"
+
+
 def test_tight_bucket_not_polluted_by_dangling_rope():
     """平台内贴边绳与平台外悬空绳不得混在同一桶里相互拉低成功率。"""
     inside = _sample("climb_up", trigger_x=390.0, rope_x=390.0, x_min=0.0, x_max=400.0)

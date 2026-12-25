@@ -56,6 +56,8 @@ OBS_LAG_MINUS = 0.02
 OBS_LAG_PLUS = 0.04
 RELEASE_JITTER_SEC = 0.015
 SPEED_PERTURB = 0.03
+#: 空中横向控制保守系数：实机空中修正不如地面满速，按此折扣估成功率（避免 off_far 乐观估成 100%）
+DEFAULT_AIR_CONTROL_FACTOR = 0.85
 #: 扫参网格
 OFFSET_GRID = tuple(range(-48, 49, 8))
 LEAD_GRID = tuple(range(0, 33, 4))
@@ -255,11 +257,13 @@ def simulate_climb_air_grab(
     lead: float,
     rng: random.Random,
     physics: dict[str, float],
+    air_control: float = DEFAULT_AIR_CONTROL_FACTOR,
 ) -> bool:
     """助跑 → 平台边缘前起跳 → 空中横移 → 上升段进入抓绳窗口。
 
     `lead` 是起跳点相对平台边缘的提前量：留小了会被观测延迟推着继续跑、跑出平台掉层，
     留大了空中横移距离不够抓不到绳，所以必须扫参而不是取固定值。
+    `air_control` 是空中横向控制折扣：实机空中修正不如地面满速，按此系数压低以保持保守。
     """
     speed = physics["max_speed"] * rng.uniform(1.0 - SPEED_PERTURB, 1.0 + SPEED_PERTURB)
     jump_speed = physics["jump_speed"] * rng.uniform(1.0 - SPEED_PERTURB, 1.0 + SPEED_PERTURB)
@@ -292,10 +296,14 @@ def simulate_climb_air_grab(
     else:
         return False
     # 阶段 B：空中横移，上升段/弧顶附近进窗即算抓绳成功
+    # 空中控制打折：横速上限与加速度同时收缩，起跳瞬间的初速也一并限幅
+    factor = min(1.0, max(0.01, float(air_control)))
+    air_speed = speed * factor
+    vx = min(vx, air_speed)
     vy = jump_speed
     y_up = 0.0
     while t < 3.0:
-        vx = min(speed, vx + push * SIM_DT)
+        vx = min(air_speed, vx + push * factor * SIM_DT)
         x += direction * vx * SIM_DT
         vy -= gravity * SIM_DT
         y_up += vy * SIM_DT
@@ -360,6 +368,7 @@ def optimize_bucket(
     *,
     trials: int,
     seed: int,
+    air_control: float = DEFAULT_AIR_CONTROL_FACTOR,
 ) -> dict[str, float]:
     """扫参选优：成功率最高 → 邻域更稳（抗抖动）→ 偏移绝对值更小。"""
     rng = random.Random(seed)
@@ -377,7 +386,14 @@ def optimize_bucket(
                 if is_air_grab(sample):
                     ok += (
                         1
-                        if simulate_climb_air_grab(sample, float(offset), float(lead), rng, physics)
+                        if simulate_climb_air_grab(
+                            sample,
+                            float(offset),
+                            float(lead),
+                            rng,
+                            physics,
+                            air_control=air_control,
+                        )
                         else 0
                     )
                 else:
@@ -413,6 +429,7 @@ def pretrain(
     min_count: int = 1,
     trials: int = 24,
     seed: int = 42,
+    air_control: float = DEFAULT_AIR_CONTROL_FACTOR,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """完整跑一遍扫描 + 仿真，返回 (结果字典, 桶统计, 扫描统计)。"""
     physics_profile: PhysicsProfile = load_physics_profile(warn=logger.warning)
@@ -432,6 +449,7 @@ def pretrain(
             physics,
             trials=trials,
             seed=seed + index,
+            air_control=air_control,
         )
         params["kind"] = kind
         params["count"] = int(bucket["count"])
@@ -538,6 +556,8 @@ def render_report(
         f"清理过期仿真桶 {merged.get('pruned', 0)} 个"
     )
     lines.append(f"- 仿真耗时：{stats.get('elapsed_sec', 0)}s（不含扫描/写入）")
+    if stats.get("air_control") is not None:
+        lines.append(f"- 空中横向控制系数：{float(stats['air_control']):.2f}（越小越保守）")
     lines.append(f"- 输出文件：`{out_path}`")
     lines.append("")
     lines.append("## 高频桶 Top 20")
@@ -624,6 +644,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trials", type=int, default=24, help="每组参数采样次数")
     parser.add_argument("--seed", type=int, default=42, help="随机种子（固定后可复现）")
     parser.add_argument(
+        "--air-control",
+        type=float,
+        default=DEFAULT_AIR_CONTROL_FACTOR,
+        help="空中横向控制保守系数（0~1]，默认 0.85",
+    )
+    parser.add_argument(
         "--out", default=str(DEFAULT_MOTION_MEMORY_PATH), help="输出记忆 JSON 路径"
     )
     parser.add_argument("--report", default=str(DEFAULT_REPORT_PATH), help="输出报告路径")
@@ -638,14 +664,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     out_path = Path(args.out)
     started = time.perf_counter()
+    air_control = float(args.air_control)
+    if not 0.0 < air_control <= 1.0:
+        parser.error("--air-control 必须落在 (0, 1] 区间")
     results, _buckets, stats = pretrain(
         args.ws_root,
         max_maps=args.max_maps,
         min_count=args.min_count,
         trials=args.trials,
         seed=args.seed,
+        air_control=air_control,
     )
     stats["ws_root"] = str(args.ws_root)
+    stats["air_control"] = air_control
     existing = MotionPriorMemory.load_or_empty(out_path) if out_path.is_file() else None
     memory, merged = build_memory(results, existing, force=args.force)
     memory.save(out_path)

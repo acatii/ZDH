@@ -11,13 +11,16 @@ import logging
 import types
 from pathlib import Path
 
+import pytest
+
 from arbiter.arbiter import Arbiter
 from config.bot_config import BotConfig
 from config.skill_profile import AttackKind, AttackSkillSpec, JobSkillProfile
 from core.contracts import WorldSnapshot
 from runtime.runner import BotRunner
-from spatial.memory import MEMORY_SCHEMA_VERSION, MapExperienceMemory
+from spatial.memory import MEMORY_SCHEMA_VERSION, DEFAULT_EDGE_PENALTY_MAX_SEC, MapExperienceMemory
 from spatial.motion_memory import (
+    MOTION_PENALTY_FULL_SAMPLES,
     MOTION_SCHEMA_VERSION,
     MotionPriorMemory,
     edge_geometry_key,
@@ -493,6 +496,53 @@ def test_trigger_offset_prior_is_clamped_into_platform_range():
 # ---------------- 冷启动软惩罚 ----------------
 
 
+def test_penalty_scales_with_sample_confidence():
+    """失败率相同的前提下，样本越少越不该重罚；满样本仍是封顶 5s。"""
+
+    def bucket(attempts: int, fail: int, **extra) -> dict:
+        return {
+            "attempts": attempts,
+            "success": attempts - fail,
+            "fail": fail,
+            "trigger_x_offset_ema": 0.0,
+            "release_lead_ema": 0.0,
+            "updated_at": 0.0,
+            **extra,
+        }
+
+    memory = MotionPriorMemory()
+    memory._buckets["small"] = bucket(3, 2)
+    memory._buckets["full"] = bucket(6, 4)
+    memory._buckets["allfail"] = bucket(5, 5)
+    assert memory.penalty("small") < memory.penalty("full")
+    assert memory.penalty("full") == pytest.approx(
+        (4 / 6 - 0.5) * 2.0 * DEFAULT_EDGE_PENALTY_MAX_SEC, abs=1e-3
+    )
+    assert memory.penalty("allfail") == pytest.approx(DEFAULT_EDGE_PENALTY_MAX_SEC, abs=1e-3)
+
+
+def test_penalty_scales_sim_bucket_by_edge_count():
+    """仿真桶按全服出现次数缩放：冷门 3 次的桶不能和 20 次的高频桶同权降权。"""
+
+    def sim_bucket(edge_count: int) -> dict:
+        return {
+            "attempts": 3,
+            "success": 0,
+            "fail": 3,
+            "trigger_x_offset_ema": 0.0,
+            "release_lead_ema": 0.0,
+            "updated_at": 0.0,
+            "source": "sim_prior",
+            "map_edge_count": edge_count,
+        }
+
+    memory = MotionPriorMemory()
+    memory._buckets["rare"] = sim_bucket(3)
+    memory._buckets["common"] = sim_bucket(20)
+    assert memory.penalty("rare") < memory.penalty("common")
+    assert memory.penalty("common") == pytest.approx(DEFAULT_EDGE_PENALTY_MAX_SEC, abs=1e-3)
+
+
 def test_record_marks_sim_bucket_as_real_so_pretrain_cannot_overwrite(tmp_path: Path):
     """实机写入样本后必须把 source 从 sim_prior 切回 real，否则下次预训练会覆盖调好的参数。"""
     path = tmp_path / "motion.json"
@@ -575,9 +625,13 @@ def test_low_success_bucket_gives_cold_start_path_penalty():
     geom = edge_geometry_key(edge, topology.node("low"), topology.node("high"))
 
     motion = MotionPriorMemory()
-    for _ in range(3):
+    for _ in range(4):
         motion.record(geom, {"result": "fail"})
-    assert motion.penalty(geom) == 5.0
+    partial = motion.penalty(geom)
+    assert 0.0 < partial < 5.0, "样本不足 5 次时惩罚要按置信度缩放"
+    for _ in range(MOTION_PENALTY_FULL_SAMPLES - 4):
+        motion.record(geom, {"result": "fail"})
+    assert motion.penalty(geom) == 5.0, "满 5 次全失败才封顶 DEFAULT_EDGE_PENALTY_MAX_SEC"
 
     stub = types.SimpleNamespace()
     stub._arbiter = types.SimpleNamespace(

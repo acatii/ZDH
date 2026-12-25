@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 MOTION_SCHEMA_VERSION = 1
 #: 跨图先验生效门槛：同一几何桶至少观测到这么多次才允许影响决策
 MOTION_MIN_SAMPLES = 3
+#: 惩罚达到满额所需的样本量（不足则按比例缩放置信度）
+MOTION_PENALTY_FULL_SAMPLES = 5
 #: 参数 EMA 平滑系数
 MOTION_EMA_ALPHA = 0.3
 #: 与单图记忆一致的硬限幅
@@ -237,9 +239,18 @@ class MotionPriorMemory:
         ratio = int(stats.get("fail", 0)) / attempts
         if ratio <= 0.5:
             return 0.0
-        return min(
+        base = min(
             DEFAULT_EDGE_PENALTY_MAX_SEC, (ratio - 0.5) * 2.0 * DEFAULT_EDGE_PENALTY_MAX_SEC
         )
+        # 置信度缩放：样本越少越不敢重罚，避免 3 次的冷门桶和几千次的大桶同权。
+        # 仿真桶的有效样本量取「全服同几何出现次数」，否则 attempts 恒为 3 的仿真桶
+        # 永远拿不到满额惩罚，高频危险几何反而被低估。
+        if str(stats.get("source", "real")) == "sim_prior":
+            effective = max(1, int(stats.get("map_edge_count", 1) or 1))
+        else:
+            effective = attempts
+        conf = min(1.0, effective / float(MOTION_PENALTY_FULL_SAMPLES))
+        return round(base * conf, 3)
 
     @property
     def buckets(self) -> tuple[str, ...]:
