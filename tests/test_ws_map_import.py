@@ -46,6 +46,28 @@ def test_across_edges_keep_normal_gap_jump():
         assert abs(edge["land_x"] - edge["takeoff_x"]) <= 100.0
 
 
+def test_across_edges_left_overlap_runway_stays_right_of_takeoff():
+    """少量重叠且向左跳时，助跑点必须在起跳点右侧（否则会朝反方向助跑）。"""
+    nodes = [
+        _platform("a", 1000.0, 1400.0, y=0.0),
+        _platform("b", 990.0, 1010.0, y=-60.0),
+    ]
+    edges = _build_across_edges(nodes)
+    across = [
+        edge
+        for edge in edges
+        if edge["action"] == "jump_across" and edge["from_node"] == "a" and edge["to_node"] == "b"
+    ]
+    assert across, f"少量重叠的左跳应生成 jump_across，实际：{edges}"
+    for edge in across:
+        centre = (edge["trigger_x_min"] + edge["trigger_x_max"]) / 2.0
+        assert centre > edge["takeoff_x"], (
+            f"向左跳的助跑点必须位于起跳点右侧：centre={centre} takeoff={edge['takeoff_x']}"
+        )
+        assert 1000.0 <= edge["trigger_x_min"] <= 1400.0
+        assert 1000.0 <= edge["trigger_x_max"] <= 1400.0
+
+
 def test_across_edges_never_exceed_physical_span():
     """任意两平台组合下，jump_across 的起落点横向跨距都不得超物理可达距离。"""
     nodes = [

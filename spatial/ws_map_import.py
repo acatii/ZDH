@@ -680,10 +680,18 @@ def _build_across_edges(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 # 仅有少量重叠：起跳/落点必须落在重叠边界上，不能拉到两块平台远端
                 takeoff_x = float(boundary_a)
                 land_x = float(boundary_b)
-                runway_start = max(
-                    float(a["x_min"]) + ACROSS_RUNWAY_EDGE_MARGIN,
-                    min(float(a["x_max"]), takeoff_x - ACROSS_RUNWAY_PX),
-                )
+                if direction == "right":
+                    runway_start = max(
+                        float(a["x_min"]) + ACROSS_RUNWAY_EDGE_MARGIN,
+                        min(float(a["x_max"]), takeoff_x - ACROSS_RUNWAY_PX),
+                    )
+                    runway_start = min(runway_start, takeoff_x - 4.0)
+                else:
+                    runway_start = min(
+                        float(a["x_max"]) - ACROSS_RUNWAY_EDGE_MARGIN,
+                        max(float(a["x_min"]), takeoff_x + ACROSS_RUNWAY_PX),
+                    )
+                    runway_start = max(runway_start, takeoff_x + 4.0)
             # 物理跨距护栏：起跳点到落点的横向距离不得超过该落差下的安全可达距离
             span = abs(float(land_x) - float(takeoff_x))
             span_limit = max(reach, MAX_ACROSS_GAP) + MAX_ACROSS_SPAN_TOL_PX
