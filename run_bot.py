@@ -133,6 +133,7 @@ from runtime.runner import BotRunner, DefaultPerceptionAdapter, PerceptionAdapte
 from runtime.watchdog import SafetyWatchdog
 from spatial.calibration import CalibrationProfile, MinimapCalibrator
 from spatial.memory import MapExperienceMemory
+from spatial.motion_memory import DEFAULT_MOTION_MEMORY_PATH, MotionPriorMemory
 from spatial.topology import ConnectivityReport, MapTopology, apply_override
 from spatial.tour_route_cache import TourRouteCache
 from spatial.ws_map_import import DEFAULT_WS_ROOT
@@ -1225,6 +1226,14 @@ def _load_map_memory(
     return memory, resolved_memory_path
 
 
+def _load_motion_memory(
+    motion_path: str | Path | None,
+) -> tuple[MotionPriorMemory, Path]:
+    """加载跨地图动作记忆；缺失/损坏时用空记忆继续并显式告警（不阻塞主循环）。"""
+    resolved = Path(motion_path) if motion_path is not None else DEFAULT_MOTION_MEMORY_PATH
+    return MotionPriorMemory.load_or_empty(resolved), resolved
+
+
 def build_runner(
     *,
     window_title: str = DEFAULT_WINDOW_TITLE,
@@ -1263,6 +1272,7 @@ def build_runner(
     config_overrides: dict[str, Any] | None = None,
     tour_mode: bool = False,
     memory_path: str | Path | None = None,
+    motion_memory_path: str | Path | None = None,
 ) -> BotRunner:
     """按参数装配完整 BotRunner；dry_run 时使用 MockInputBackend 不触碰真实键鼠。
 
@@ -1345,6 +1355,7 @@ def build_runner(
     perceiver = perception.perceiver
 
     memory, resolved_memory_path = _load_map_memory(resolved_map_id, memory_path)
+    motion_memory, resolved_motion_path = _load_motion_memory(motion_memory_path)
 
     arbiter = Arbiter()
     context = ArbiterContext(
@@ -1353,6 +1364,7 @@ def build_runner(
         config=config,
         physics=resolved_physics,
         memory=memory,
+        motion_memory=motion_memory,
         tour_mode=tour_mode,
         tour_route=(
             TourRouteCache(
@@ -1419,6 +1431,8 @@ def build_runner(
     )
     runner._map_memory = memory  # type: ignore[attr-defined]
     runner._map_memory_path = resolved_memory_path  # type: ignore[attr-defined]
+    runner._motion_memory = motion_memory  # type: ignore[attr-defined]
+    runner._motion_memory_path = resolved_motion_path  # type: ignore[attr-defined]
     runner._map_topology = topo  # type: ignore[attr-defined]
     estop_relay.bind(runner)
     return runner
@@ -1788,6 +1802,14 @@ def main(argv: list[str] | None = None) -> int:
                 logger.info("地图经验记忆已保存：%s", memory_path)
             except OSError as exc:
                 logger.error("地图经验记忆保存失败：%s（%s）", memory_path, exc)
+        motion = getattr(runner, "_motion_memory", None)
+        motion_path = getattr(runner, "_motion_memory_path", None)
+        if motion is not None and motion_path is not None:
+            try:
+                motion.save(motion_path)
+                logger.info("跨图动作记忆已保存：%s", motion_path)
+            except OSError as exc:
+                logger.error("跨图动作记忆保存失败：%s（%s）", motion_path, exc)
 
 
 if __name__ == "__main__":

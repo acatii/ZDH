@@ -323,6 +323,16 @@ def main(argv: list[str] | None = None) -> int:
 
     def _save_memory(force: bool = False) -> None:
         _save_tour(force)
+        motion_state = getattr(runner, "_motion_memory", None)
+        motion_path = getattr(runner, "_motion_memory_path", None)
+        if motion_state is not None and motion_path is not None:
+            now_motion = time.monotonic()
+            if force or now_motion - last_memory_save[0] >= MEMORY_SAVE_INTERVAL_SEC:
+                try:
+                    motion_state.save(motion_path)
+                    logger.info("跨图动作记忆已保存：%s", motion_path)
+                except (OSError, ValueError, TypeError) as exc:
+                    logger.error("跨图动作记忆保存失败：%s（%s）", motion_path, exc)
         if memory_state is None or memory_path is None:
             return
         now_mono = time.monotonic()

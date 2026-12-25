@@ -29,7 +29,12 @@ from config.skill_profile import (
 from core.contracts import ActionIntent, DetectionBox, WorldSnapshot
 from core.failcodes import FailCode
 from core.random_source import RandomSource
-from spatial.memory import DEFAULT_TRAVEL_COST_WEIGHT, MapExperienceMemory
+from spatial.memory import DEFAULT_TRAVEL_COST_WEIGHT, EDGE_PARAM_MIN_SAMPLES, MapExperienceMemory
+from spatial.motion_memory import (
+    MOTION_MIN_SAMPLES,
+    MotionPriorMemory,
+    edge_geometry_key,
+)
 from spatial.jump_model import physical_jump_metrics
 from spatial.positioning import select_aoe_station
 from spatial.topology import MapTopology, PathLatch, PlatformNode, TourWaypoint
@@ -64,6 +69,8 @@ TOUR_STALL_PROGRESS_EPS = 48.0
 TOUR_STALL_JUMP_SEC = 0.90
 #: 同平台走位/前往边触发点长时间无净进展（即使不断跳台阶也过不去）则放弃当前航点，避免整场卡死
 TOUR_STUCK_ABANDON_SEC = 10.0
+#: 寻路连续无解超过该时长即放弃当前航点（否则会原地干等到航点硬时限）
+TOUR_NO_PATH_ABANDON_SEC = 6.0
 #: 单个航点的硬性时限：平台身份在小台阶间来回抖动时「无进展」计时会被每次重规划清零，
 #: 于是同一条路线可以无限重规划下去。到点就放弃并继续后续路线（进回补队列）。
 TOUR_WAYPOINT_DEADLINE_SEC = 60.0
@@ -152,6 +159,8 @@ class ArbiterContext:
     skills: JobSkillProfile
     config: BotConfig
     memory: MapExperienceMemory | None = None
+    #: 跨地图通用动作记忆（几何桶先验）：新图冷启动时提供动作参数与软惩罚
+    motion_memory: MotionPriorMemory | None = None
     latch: PathLatch | None = None
     physics: PhysicsProfile | None = None
     pixel_scale_x: float | None = None
@@ -176,6 +185,23 @@ class ArbiterContext:
         object.__setattr__(self, "pixel_scale_x", scale_x)
         object.__setattr__(self, "pixel_scale_y", scale_y)
         object.__setattr__(self, "obs_lag_sec", lag)
+
+
+#: 需要写入边记忆的动作类型（其它动作只统计成功率，不做参数微调）
+EDGE_MEMORY_ACTIONS = frozenset({"climb_up", "jump_up", "jump_across"})
+
+
+@dataclass(frozen=True, slots=True)
+class EdgePrior:
+    """边的软先验（只读）：参数微调值 + 来源标记，便于日志与测试追溯。
+
+    记忆只提供软先验，绝不参与 P0~P3 安全判定，也不改变拓扑寻路的结果集合。
+    """
+
+    trigger_x_offset: float = 0.0
+    release_lead: float = 0.0
+    geom_key: str = ""
+    source: str = "map"
 
 
 class Arbiter:
@@ -260,6 +286,13 @@ class Arbiter:
         self._tour_grace_until = 0.0
         self._tour_damaged_pending = False
         self._tour_hold_log_at = 0.0
+        # 三条恢复路径各自独立的日志节流时间戳：共用 _tour_hold_log_at 会让「等待落地」
+        # 每 1s 刷新一次，把「已站稳」和「持续悬空」两条告警的判据差值压成 0，永远不输出
+        self._tour_steady_log_at = 0.0
+        self._tour_air_log_at = 0.0
+        # 寻路无解计时：连续无解超过 TOUR_NO_PATH_ABANDON_SEC 就放弃当前航点推进
+        self._tour_no_path_since: float | None = None
+        self._tour_nopath_log_at = 0.0
         # 拟人化随机统一走 RandomSource：(seed, stream, tag, tick, index) 可回放；
         # 仍兼容旧的 rng 入参，但只用来派生一个稳定种子。
         if random_source is not None:
@@ -304,7 +337,73 @@ class Arbiter:
             return
         if result == "success":
             self._edge_fail_streak.pop(edge_id, None)
+        self._enrich_edge_event(edge_id, detail)
         self._edge_events.append({"edge_id": edge_id, "result": result, **detail})
+
+    def _enrich_edge_event(self, edge_id: str, detail: dict[str, Any]) -> None:
+        """给动作类边事件补齐记忆所需字段：动作、触发点偏移、提前收键、几何桶键。
+
+        只补字段不改语义；缺哪个就不写哪个（零静默失败：宁可少记也不猜）。
+        """
+        ctx = self._context
+        topology = ctx.topology if ctx is not None else None
+        edge = topology.edge(edge_id) if topology is not None else None
+        action = str(detail.get("action") or (edge.action if edge is not None else ""))
+        if action not in EDGE_MEMORY_ACTIONS:
+            return
+        detail.setdefault("action", action)
+        lead = self._tour_climb_release_lead.get(edge_id)
+        if lead is not None:
+            detail.setdefault("release_lead", round(float(lead), 2))
+        if (
+            self._tour_active_edge_id == edge_id
+            and self._tour_active_trigger_offset is not None
+        ):
+            detail.setdefault("trigger_x_offset", round(self._tour_active_trigger_offset, 2))
+        if edge is not None and topology is not None:
+            detail.setdefault(
+                "geom_key",
+                edge_geometry_key(
+                    edge,
+                    topology.node(edge.from_node),
+                    topology.node(edge.to_node),
+                ),
+            )
+
+    def _resolve_edge_prior(
+        self, ctx: ArbiterContext | None, edge
+    ) -> EdgePrior:
+        """按优先级取边参数：单图实测(>=2) → 跨图几何桶(>=3) → 地图原值(0)。
+
+        记忆只提供软先验：任何来源都经过硬限幅，且不改变边的拓扑可达性。
+        """
+        resolved = ctx if ctx is not None else self._context
+        topology = resolved.topology if resolved is not None else None
+        memory = resolved.memory if resolved is not None else None
+        geom_key = ""
+        if topology is not None:
+            geom_key = edge_geometry_key(
+                edge, topology.node(edge.from_node), topology.node(edge.to_node)
+            )
+        if memory is not None and memory.edge_samples(edge.edge_id) >= EDGE_PARAM_MIN_SAMPLES:
+            params = memory.edge_params(edge.edge_id)
+            return EdgePrior(
+                trigger_x_offset=float(params.get("trigger_x_offset", 0.0)),
+                release_lead=float(params.get("release_lead", 0.0)),
+                geom_key=geom_key,
+                source="map_memory",
+            )
+        motion = resolved.motion_memory if resolved is not None else None
+        if motion is not None and geom_key:
+            prior = motion.lookup(geom_key, min_samples=MOTION_MIN_SAMPLES)
+            if prior is not None:
+                return EdgePrior(
+                    trigger_x_offset=float(prior.get("trigger_x_offset", 0.0)),
+                    release_lead=float(prior.get("release_lead", 0.0)),
+                    geom_key=geom_key,
+                    source="motion_memory",
+                )
+        return EdgePrior(geom_key=geom_key, source="map")
 
     def _block_edge_with_backoff(self, edge_id: str, now: float) -> float:
         """失败边按连续失败次数退避拉黑：15s → 45s → 90s。
@@ -1148,12 +1247,14 @@ class Arbiter:
         self._tour_active_jump_dir = None
         self._tour_active_takeoff_x = None
         self._tour_active_player_x = None
+        self._tour_active_trigger_offset: float | None = None
         self._tour_active_timeout_sec = TOUR_ACTIVE_TIMEOUT_SEC
         self._tour_air_since = None
         self._tour_platform_since = None
         self._tour_still_y = None
         self._tour_still_y_at = 0.0
         self._tour_climb_top_since = None
+        self._tour_no_path_since = None
         # 探空告警节流：站在空隙边缘时每帧都会探到空，日志必须限速
         self._tour_gap_log_at = 0.0
 
@@ -1444,6 +1545,7 @@ class Arbiter:
             self._tour_waypoints = tuple(self._tour_waypoints) + requeue
             logger.warning("全图巡游主路线走完，回补 %d 个卡滞放弃的航点", len(requeue))
         self._tour_index = (self._tour_index + 1) % len(self._tour_waypoints)
+        self._tour_no_path_since = None
 
     def _tour_abandon_waypoint(
         self,
@@ -1475,6 +1577,7 @@ class Arbiter:
         self._tour_progress_dir = 0
         self._tour_jump_until = 0.0
         self._tour_jump_dir = None
+        self._tour_no_path_since = None
         self._clear_tour_active()
         (ctx.latch if ctx.latch is not None else self._latch).invalidate()
         self._tour_check_complete(ctx)
@@ -1548,6 +1651,7 @@ class Arbiter:
         self._tour_climb_release_lead: dict[str, float] = {}
         self._tour_complete_logged = False
         self._clear_tour_active()
+        self._tour_no_path_since = None
         self._tour_stall_since = None
         self._tour_blocked_since = None
         self._tour_last_x = None
@@ -1807,14 +1911,6 @@ class Arbiter:
                     # 已经走到绳正下方（重试对齐）：原地起跳直接抓，绝不再按方向
                     # （绳底常贴在平台边沿，多按一次方向就会冲出边缘掉层）
                     jump_grab_dir = None
-            near_rope = target_x is not None and abs(snapshot.world_x - target_x) <= 20.0
-            if near_rope and self._tour_active_start_y is None:
-                # 真正走到绳子正下方才开始计爬升进度与超时；落点按相对高度差换算，抵消黄点纵向偏差
-                self._tour_active_start_y = snapshot.world_y
-                self._tour_active_started_at = now
-                delta = self._tour_active_delta_y
-                if delta is not None:
-                    self._tour_active_land_y = snapshot.world_y + delta
             land_y = self._tour_active_land_y
             elapsed = now - self._tour_active_started_at
             start_x = (
@@ -1835,10 +1931,6 @@ class Arbiter:
                 and snapshot.world_y >= self._tour_active_start_y - 5.0
             )
             at_rope_top = land_y is not None and snapshot.world_y <= land_y + TOUR_CLIMB_TOP_TOL
-            if at_rope_top and self._tour_climb_top_since is None:
-                self._tour_climb_top_since = now
-            elif not at_rope_top:
-                self._tour_climb_top_since = None
             reference_rope_x = rope_x if rope_x is not None else target_x
             moved_off_rope = (
                 reference_rope_x is not None
@@ -1856,11 +1948,12 @@ class Arbiter:
                 land_y is not None
                 and snapshot.world_y <= land_y + TOUR_CLIMB_STEP_OFF_TRIGGER_TOL
             )
-            if at_top_for_stepoff and self._tour_climb_top_since is None:
-                self._tour_climb_top_since = now
-            elif at_rope_top and self._tour_climb_top_since is None:
-                self._tour_climb_top_since = now
-            elif not at_top_for_stepoff and not at_rope_top:
+            # 翻越计时只在这里维护：之前上面还有一段用 at_rope_top(16px) 清零的旧逻辑，
+            # 会让卡在 16~36px 区间的角色每帧把计时归零、超时永远不触发
+            if at_top_for_stepoff:
+                if self._tour_climb_top_since is None:
+                    self._tour_climb_top_since = now
+            else:
                 self._tour_climb_top_since = None
             # 必须真正从绳顶横移到平台内部至少 20px，且当前已吸附到目标平台，才算翻上去；
             # 避免黄点/锚点抖动造成横向读数偏离绳索时仍在绳上挂住却误判完成
@@ -2160,7 +2253,12 @@ class Arbiter:
             self._clear_tour_active()
 
         # 无原子边动作却长时间完全没有位移：多半是误挂绳索/卡在障碍上，主动松绳跳离恢复
-        if active is None and now >= self._tour_recover_until:
+        # 寻路无解期间不适用：那时角色本来就该站着等重规划，误判成挂绳会让它反复松绳
+        if (
+            active is None
+            and self._tour_no_path_since is None
+            and now >= self._tour_recover_until
+        ):
             ref = self._tour_recover_ref_xy
             if (
                 ref is None
@@ -2282,8 +2380,8 @@ class Arbiter:
                             steady_edge.trigger_x_min + steady_edge.trigger_x_max
                         ) / 2.0
                 if steady_target_x is not None:
-                    if now - self._tour_hold_log_at >= 2.0:
-                        self._tour_hold_log_at = now
+                    if now - self._tour_steady_log_at >= 2.0:
+                        self._tour_steady_log_at = now
                         logger.warning(
                             "全图巡游：当前位置无平台记录但已站稳，按目标 x 继续推进 "
                             "world=(%.1f, %.1f) 目标=%s",
@@ -2301,8 +2399,8 @@ class Arbiter:
                 # 正常跳跃/高台下落 1.2s 内必落地；仍悬空多半是误抓绳索挂住。
                 # 每帧持续下发 rope_release 让执行器一直按住 down 顺绳下爬，
                 # 直到重新吸附平台（不能再退回 hold，否则执行器每帧被重置只按一下）。
-                if now - self._tour_hold_log_at >= 1.0:
-                    self._tour_hold_log_at = now
+                if now - self._tour_air_log_at >= 1.0:
+                    self._tour_air_log_at = now
                     logger.warning(
                         "全图巡游检测到持续悬空/挂绳：持续顺绳下爬恢复，world=(%.1f, %.1f)",
                         snapshot.world_x,
@@ -2455,16 +2553,33 @@ class Arbiter:
             )
 
         if path is None:
-            if now - self._tour_hold_log_at >= 1.0:
-                self._tour_hold_log_at = now
+            # 连续无解计时：之前只刷日志干等到航点硬时限（R3），这里主动放弃推进
+            if self._tour_no_path_since is None:
+                self._tour_no_path_since = now
+            elif now - self._tour_no_path_since >= TOUR_NO_PATH_ABANDON_SEC:
+                self._tour_no_path_since = None
+                self._tour_abandon_waypoint(
+                    ctx,
+                    waypoint,
+                    now,
+                    f"连续 {TOUR_NO_PATH_ABANDON_SEC:.0f}s 寻路无解",
+                )
+                return self._tour_hold(f"全图巡游放弃无路可达的航点：{waypoint.label}")
+            if now - self._tour_nopath_log_at >= 1.0:
+                self._tour_nopath_log_at = now
                 logger.warning(
-                    "全图巡游寻路失败：当前平台 %s world=(%.1f, %.1f) 目标 %s",
+                    "全图巡游寻路失败：当前平台 %s world=(%.1f, %.1f) 目标 %s"
+                    "（已连续无解 %.1fs，超 %.0fs 将放弃该航点）",
                     node.node_id,
                     snapshot.world_x,
                     snapshot.world_y,
                     waypoint.label,
+                    now - self._tour_no_path_since,
+                    TOUR_NO_PATH_ABANDON_SEC,
                 )
             return self._tour_hold(f"全图巡游无路可达：等待重规划到 {waypoint.label}")
+
+        self._tour_no_path_since = None
 
         if not path:
             # 同平台走位；若前方有台阶/矮墙挡住，按一下跳并继续朝目标方向按住
@@ -2600,7 +2715,40 @@ class Arbiter:
     ) -> ActionIntent:
         """到达边触发点后启动原子边动作（爬绳/跳跃/横向跳/下跳/传送门）。"""
         self._last_planned_edge = edge.edge_id
-        trigger_x = (edge.trigger_x_min + edge.trigger_x_max) / 2.0
+        declared_trigger_x = (edge.trigger_x_min + edge.trigger_x_max) / 2.0
+        trigger_x = declared_trigger_x
+        prior = self._resolve_edge_prior(ctx, edge)
+        if prior.trigger_x_offset:
+            # 在线微调：叠加实测触发点偏移并夹回平台可站立区间，绝不越界
+            trigger_x = declared_trigger_x + prior.trigger_x_offset
+            if edge.from_node:
+                src_node = (
+                    ctx.topology if ctx is not None else self._context.topology
+                ).node(edge.from_node)
+                if src_node is not None:
+                    trigger_x = min(max(trigger_x, src_node.x_min), src_node.x_max)
+            logger.info(
+                "全图巡游边 %s 采用触发点先验：x %.1f → %.1f（来源 %s）",
+                edge.edge_id,
+                declared_trigger_x,
+                trigger_x,
+                prior.source,
+            )
+        if (
+            edge.action == "climb_up"
+            and prior.release_lead > 0.0
+            and self._tour_climb_release_lead.get(edge.edge_id, 0.0) <= 0.0
+        ):
+            # 跨图/单图先验直接带入提前收键：新图遇到同类贴边绳不必再掉层几次重新学
+            self._tour_climb_release_lead[edge.edge_id] = min(
+                TOUR_CLIMB_RELEASE_LEAD_MAX_PX, float(prior.release_lead)
+            )
+            logger.info(
+                "全图巡游爬绳先验：边 %s 预先采用提前收键 %.1fpx（来源 %s）",
+                edge.edge_id,
+                self._tour_climb_release_lead[edge.edge_id],
+                prior.source,
+            )
         approach_tol = (
             TOUR_PORTAL_APPROACH_TOL if edge.action == "portal" else TOUR_EDGE_TRIGGER_TOL
         )
@@ -2625,6 +2773,21 @@ class Arbiter:
                     ctx, waypoint, now, f"无法到达边 {edge.edge_id} 触发点"
                 )
                 return self._tour_hold(f"全图巡游放弃卡住航点：边 {edge.edge_id}")
+            # 去触发点的路上同样要探空：除下跳外任何缝隙都必须跳过去，否则会踩空掉层
+            topology = self._context.topology if self._context is not None else None
+            if topology is not None:
+                gap_intent = self._tour_gap_handle(
+                    topology,
+                    snapshot,
+                    trigger_x,
+                    node.y,
+                    edge.edge_id,
+                    now,
+                    f"前往边 {edge.edge_id} 触发点",
+                    reference_node=node,
+                )
+                if gap_intent is not None:
+                    return gap_intent
             if stalled:
                 direction = "right" if move_dir > 0 else "left"
                 return self._tour_jump_step_intent(
@@ -2695,6 +2858,12 @@ class Arbiter:
                 trigger_x = float(rope_x)
         self._tour_active_target_x = trigger_x
         self._tour_active_start_x = snapshot.world_x
+        # 实测触发点相对地图声明值的偏差：成功/失败事件都会带出去，供下次微调
+        self._tour_active_trigger_offset = (
+            float(snapshot.world_x - declared_trigger_x)
+            if edge.action in EDGE_MEMORY_ACTIONS
+            else None
+        )
         self._tour_active_land_y = land_y
         self._tour_active_land_x = edge.land_x
         self._tour_active_jump_dir = None

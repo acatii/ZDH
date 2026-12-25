@@ -1256,7 +1256,10 @@ def test_tour_waypoint_deadline_breaks_endless_replan_loop():
         # 同一位置读数的纵向量化抖动：每秒在上下两块平台之间翻转一次
         y = -1040.0 if step % 2 == 0 else -1060.0
         arbiter.decide(_snapshot((1300.0, y)), now=1.0 + step)
-        if arbiter._tour_abandon_reasons.get("单航点超时"):
+        # R3 之后寻路无解会先按「连续 6s 无解」放弃，硬时限只兜住还有路但走不动的情况
+        if arbiter._tour_abandon_reasons.get("单航点超时") or (
+            arbiter._tour_abandon_reasons.get("连续 6s 寻路无解")
+        ):
             abandoned = True
             break
     assert abandoned, "单航点必须有时限，否则会在两块平台之间无限来回重规划"
@@ -1599,6 +1602,196 @@ def test_tour_climb_drift_failure_switches_to_short_hop_with_early_release():
     assert retry.target_x == 675.0, "短跳仍要按地图触发点助跑，不能改去绳正下方原地跳"
     assert retry.debug_meta.get("jump_grab_dir") == "right"
     assert retry.debug_meta.get("jump_x") == 688.0
+
+
+def test_tour_climb_step_off_timeout_fires_when_stuck_between_16_and_36px():
+    """卡在绳顶下方 16~36px 区间时，绳顶翻越超时必须真正触发。
+
+    旧实现先用 at_rope_top（容差 16）把 _tour_climb_top_since 清零，紧接着又用更宽的
+    at_top_for_stepoff（容差 36）重新赋值成 now，于是 16~36px 区间内计时每帧归零，
+    TOUR_CLIMB_STEP_OFF_TIMEOUT_SEC 永远到不了，角色会一直挂在绳上耗到整轮超时。
+    """
+    skills = _skills()
+    topology = MapTopology.from_dict(
+        {
+            "map_id": MAP_ID,
+            "nodes": [
+                {"node_id": "base", "x_min": 660, "x_max": 960, "y": -1650.0, "segments": [[660, -1650, 960, -1650]]},
+                {"node_id": "top", "x_min": 660, "x_max": 960, "y": -1934.0, "segments": [[660, -1934, 960, -1934]]},
+            ],
+            "edges": [
+                {
+                    "edge_id": "climb_base_top",
+                    "from_node": "base",
+                    "to_node": "top",
+                    "action": "climb_up",
+                    "edge_type": "climb_up",
+                    "trigger_x_min": 669,
+                    "trigger_x_max": 681,
+                    "target_x": 675,
+                    "takeoff_x": 688,
+                    "land_x": 722,
+                    "exit_y": -1650.0,
+                    "land_y": -1934.0,
+                }
+            ],
+        }
+    )
+    arbiter = Arbiter()
+    arbiter.bind(_context_for(topology, skills))
+    waypoint = TourWaypoint("base", 675.0, -1650.0, "边 climb_base_top", edge_id="climb_base_top")
+    arbiter._tour_waypoints = (waypoint,)
+    arbiter._tour_topology_id = id(topology)
+    arbiter._tour_index = 0
+    arbiter._tour_goal = waypoint
+
+    started = arbiter.decide(_snapshot((675.0, -1650.0)), now=1.0)
+    assert started.debug_meta.get("edge_action") == "climb_up"
+    assert arbiter._tour_active_action == "climb_up"
+
+    # 挂在绳顶下方 30px（16 < 30 < 36）：既不属于已到顶，也没到可以翻越的完成判定
+    hanging = arbiter.decide(_snapshot((722.0, -1904.0)), now=1.3)
+    assert arbiter._tour_active_action == "climb_up"
+    assert hanging.debug_meta.get("edge_action") == "climb_up"
+
+    # 1.3s 之后必须判「绳顶翻越超时」并清掉当前动作，不能每帧把计时重置
+    arbiter.decide(_snapshot((722.0, -1904.0)), now=2.6)
+    assert arbiter._tour_active_action is None, (
+        "卡在 16~36px 区间超过翻越超时时间必须复位重试，不能无限挂着"
+    )
+
+
+def test_tour_approach_edge_trigger_jumps_over_gap_before_walking():
+    """走去普通路径边触发点的路上也要探空起跳，不能直接踩空掉层。"""
+    skills = _skills()
+    topology = MapTopology.from_dict(
+        {
+            "map_id": MAP_ID,
+            "nodes": [
+                {
+                    "node_id": "ledge",
+                    "x_min": 0.0,
+                    "x_max": 1000.0,
+                    "y": -1000.0,
+                    "segments": [[0.0, -1000.0, 300.0, -1000.0], [340.0, -1000.0, 1000.0, -1000.0]],
+                },
+                {
+                    "node_id": "upper",
+                    "x_min": 0.0,
+                    "x_max": 1000.0,
+                    "y": -1100.0,
+                    "segments": [[0.0, -1100.0, 1000.0, -1100.0]],
+                },
+            ],
+            "edges": [
+                {
+                    "edge_id": "jump_ledge_upper",
+                    "from_node": "ledge",
+                    "to_node": "upper",
+                    "action": "jump_up",
+                    "edge_type": "jump_up",
+                    "trigger_x_min": 595,
+                    "trigger_x_max": 605,
+                    "target_x": 600,
+                    "exit_y": -1000.0,
+                    "land_y": -1100.0,
+                }
+            ],
+        }
+    )
+    arbiter = Arbiter()
+    ctx = _context_for(topology, skills)
+    arbiter.bind(ctx)
+    waypoint = TourWaypoint(
+        "ledge", 600.0, -1000.0, "边 jump_ledge_upper", edge_id="jump_ledge_upper"
+    )
+    arbiter._tour_waypoints = (waypoint,)
+    arbiter._tour_topology_id = id(topology)
+    arbiter._tour_index = 0
+    arbiter._tour_goal = waypoint
+    edge = topology.edge("jump_ledge_upper")
+    node = topology.node("ledge")
+    assert edge is not None and node is not None
+
+    # 站在 290：前方 300~340 是空隙，触发点在 600
+    intent = arbiter._tour_start_edge(
+        edge, _snapshot((290.0, -1000.0)), node, waypoint, arbiter._latch, 1.0, ctx=ctx
+    )
+    assert intent.debug_meta.get("edge_action") == "jump_step", (
+        "前往边触发点的路上探到空隙必须先起跳，不能继续按住方向走进缝里"
+    )
+    assert intent.debug_meta.get("jump_dir") == "right"
+
+
+def test_tour_steady_and_airborne_recovery_logs_are_independent(caplog):
+    """「无平台记录但已站稳」与「持续悬空/挂绳」两条告警不能被等待落地日志吞掉。"""
+    skills = _skills()
+    topology = MapTopology.from_dict(
+        {
+            "map_id": MAP_ID,
+            "nodes": [
+                {"node_id": "solo", "x_min": 0.0, "x_max": 200.0, "y": 0.0, "segments": [[0.0, 0.0, 200.0, 0.0]]}
+            ],
+            "edges": [],
+        }
+    )
+    arbiter = Arbiter()
+    arbiter.bind(_context_for(topology, skills))
+    waypoint = TourWaypoint("solo", 100.0, 0.0, "solo 平台")
+    arbiter._tour_waypoints = (waypoint,)
+    arbiter._tour_topology_id = id(topology)
+    arbiter._tour_index = 0
+    arbiter._tour_goal = waypoint
+
+    with caplog.at_level(logging.WARNING, logger="arbiter.arbiter"):
+        # 远离任何平台：node=None，先触发「等待落地」info，再站稳 → 必须能输出「已站稳」
+        arbiter.decide(_snapshot((100.0, -3000.0)), now=10.0)
+        arbiter.decide(_snapshot((100.0, -3000.0)), now=10.6)
+        assert any("已站稳" in record.message for record in caplog.records), (
+            "已站稳告警被等待落地的节流时间戳吞掉了"
+        )
+
+        # 换成持续下坠：1.2s 后必须能输出「持续悬空/挂绳」
+        arbiter.decide(_snapshot((100.0, -3010.0), vy=-200.0), now=11.0)
+        arbiter.decide(_snapshot((100.0, -3040.0), vy=-200.0), now=11.6)
+        assert any("持续悬空" in record.message for record in caplog.records), (
+            "持续悬空告警被等待落地的节流时间戳吞掉了"
+        )
+
+
+def test_tour_abandons_waypoint_when_path_unresolvable_for_six_seconds():
+    """寻路连续无解 6s 必须放弃当前航点，且期间不能被「长时间无位移」抢占成松绳。"""
+    skills = _skills()
+    topology = MapTopology.from_dict(
+        {
+            "map_id": MAP_ID,
+            "nodes": [
+                {"node_id": "here", "x_min": 0.0, "x_max": 200.0, "y": 0.0, "segments": [[0.0, 0.0, 200.0, 0.0]]},
+                {"node_id": "island", "x_min": 600.0, "x_max": 800.0, "y": 0.0, "segments": [[600.0, 0.0, 800.0, 0.0]]},
+            ],
+            "edges": [],
+        }
+    )
+    arbiter = Arbiter()
+    arbiter.bind(_context_for(topology, skills))
+    waypoint = TourWaypoint("island", 700.0, 0.0, "island 平台")
+    arbiter._tour_waypoints = (waypoint,)
+    arbiter._tour_topology_id = id(topology)
+    arbiter._tour_index = 0
+    arbiter._tour_goal = waypoint
+
+    intents = [arbiter.decide(_snapshot((100.0, 0.0)), now=1.0)]
+    for stamp in (2.0, 3.0, 4.0, 5.0, 6.0, 6.5, 7.2):
+        intents.append(arbiter.decide(_snapshot((100.0, 0.0)), now=stamp))
+
+    assert all(
+        intent.debug_meta.get("edge_action") != "rope_release" for intent in intents
+    ), "寻路无解等待期间不能因为 4s 无位移就被误判成挂绳松绳"
+    assert arbiter._tour_abandon_reasons.get("连续 6s 寻路无解") == 1, (
+        "连续 6s 寻路无解必须放弃当前航点并进回补队列"
+    )
+    # 只有一个航点时放弃会立刻回补，因此校验回补队列已触发而不是列表仍有元素
+    assert arbiter._tour_requeue_done is True
 
 
 def test_tour_progress_export_matches_coverage():

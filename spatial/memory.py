@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,10 +25,20 @@ from spatial.topology import MapTopology, PlatformNode
 
 logger = logging.getLogger(__name__)
 
-MEMORY_SCHEMA_VERSION = 1
+MEMORY_SCHEMA_VERSION = 2
+#: 兼容读取的旧版 schema：v1 没有 action/trigger_x_offset/release_lead/geom_key/updated_at
+MEMORY_SCHEMA_VERSION_LEGACY = 1
 
 DEFAULT_BIN_WIDTH = 100.0
 DEFAULT_EMA_ALPHA = 0.3
+#: 边参数（触发点偏移 / 提前收键）的 EMA 平滑系数
+EDGE_PARAM_EMA_ALPHA = 0.3
+#: 单图实测参数生效门槛：样本数不足时不得当作先验
+EDGE_PARAM_MIN_SAMPLES = 2
+#: 触发点偏移硬限幅（px）
+EDGE_TRIGGER_X_OFFSET_LIMIT = 48.0
+#: 空中提前收键补偿硬限幅（px）
+EDGE_RELEASE_LEAD_LIMIT = 32.0
 HOT_GAIN = 1.0
 HOT_VISIT_DECAY = 0.7
 SAFE_GAIN = 1.0
@@ -181,7 +192,11 @@ class MapExperienceMemory:
     # ---------------- 边执行经验（绳索/跳跃/传送门） ----------------
 
     def record_edge_event(self, event: dict[str, Any]) -> None:
-        """累计一条边的执行结果；成功时用 EMA 平滑实测落点，失败时记原因。"""
+        """累计一条边的执行结果；成功时用 EMA 平滑实测落点，失败时记原因。
+
+        除成功率外还维护「在线微调」参数（动作类型 / 触发点偏移 / 提前收键 / 几何桶键），
+        供裁决层下次同边执行时直接带入，避免反复踩同一个坑。
+        """
         edge_id = str(event.get("edge_id", "") or "")
         if not edge_id:
             return
@@ -201,6 +216,73 @@ class MapExperienceMemory:
             stats["fail"] = int(stats.get("fail", 0)) + 1
             if event.get("reason"):
                 stats["last_fail_reason"] = str(event["reason"])
+        action = event.get("action")
+        if isinstance(action, str) and action:
+            stats["action"] = action
+        geom_key = event.get("geom_key")
+        if isinstance(geom_key, str) and geom_key:
+            stats["geom_key"] = geom_key
+        self._update_edge_param(
+            stats,
+            "trigger_x_offset",
+            event.get("trigger_x_offset"),
+            EDGE_TRIGGER_X_OFFSET_LIMIT,
+            symmetric=True,
+        )
+        self._update_edge_param(
+            stats, "release_lead", event.get("release_lead"), EDGE_RELEASE_LEAD_LIMIT
+        )
+        updated_at = event.get("updated_at")
+        stats["updated_at"] = (
+            float(updated_at) if isinstance(updated_at, (int, float)) else time.time()
+        )
+
+    @staticmethod
+    def _update_edge_param(
+        stats: dict[str, Any],
+        key: str,
+        value: Any,
+        limit: float,
+        *,
+        symmetric: bool = False,
+    ) -> None:
+        """带硬限幅的 EMA 更新：单次脏数据不得把参数推到危险区。"""
+        if not isinstance(value, (int, float)):
+            return
+        low = -limit if symmetric else 0.0
+        clipped = min(limit, max(low, float(value)))
+        previous = stats.get(key)
+        stats[key] = (
+            clipped
+            if previous is None
+            else (1.0 - EDGE_PARAM_EMA_ALPHA) * float(previous) + EDGE_PARAM_EMA_ALPHA * clipped
+        )
+
+    def edge_params(self, edge_id: str) -> dict[str, float]:
+        """该边可用的在线微调参数（只读）：偏移/提前收键/实测落点。"""
+        stats = self._edges.get(edge_id) or {}
+        params: dict[str, float] = {
+            "trigger_x_offset": float(stats.get("trigger_x_offset", 0.0)),
+            "release_lead": max(
+                0.0, min(EDGE_RELEASE_LEAD_LIMIT, float(stats.get("release_lead", 0.0)))
+            ),
+        }
+        for key in ("measured_land_x", "measured_land_y"):
+            if key in stats:
+                params[key] = float(stats[key])
+        return params
+
+    def edge_samples(self, edge_id: str) -> int:
+        stats = self._edges.get(edge_id) or {}
+        return int(stats.get("success", 0)) + int(stats.get("fail", 0))
+
+    def edge_success_rate(self, edge_id: str) -> float | None:
+        """单边成功率；样本不足 EDGE_PARAM_MIN_SAMPLES 时返回 None（不拿 1 次当结论）。"""
+        stats = self._edges.get(edge_id) or {}
+        total = int(stats.get("success", 0)) + int(stats.get("fail", 0))
+        if total < EDGE_PARAM_MIN_SAMPLES:
+            return None
+        return int(stats.get("success", 0)) / total
 
     def edge_penalty(self, edge_id: str) -> float:
         """失败率惩罚（秒）：样本 <2 或失败率 <=50% 不罚，之后线性到封顶 5 秒。"""
@@ -283,8 +365,12 @@ class MapExperienceMemory:
         if not isinstance(data, dict):
             raise ValueError("地图经验记忆 JSON 顶层必须为对象")
         version = data.get("schema_version")
-        if version != MEMORY_SCHEMA_VERSION:
+        if version not in (MEMORY_SCHEMA_VERSION, MEMORY_SCHEMA_VERSION_LEGACY):
             raise ValueError(f"不支持的地图经验记忆版本：{version!r}")
+        if version == MEMORY_SCHEMA_VERSION_LEGACY:
+            logger.info(
+                "地图经验记忆为旧版 schema v1，已按 v2 兼容加载（缺失的边参数取默认值）"
+            )
         memory = cls(
             bin_width=float(data.get("bin_width", DEFAULT_BIN_WIDTH)),
             ema_alpha=float(data.get("ema_alpha", DEFAULT_EMA_ALPHA)),
@@ -329,7 +415,14 @@ class MapExperienceMemory:
         for edge_id, item in (edges or {}).items():
             if not isinstance(item, dict):
                 raise ValueError("地图经验记忆 edge 条目非法")
-            memory._edges[str(edge_id)] = dict(item)
+            stats = dict(item)
+            # v1 没有这些字段：补齐默认值，保证下游读到的形状一致
+            stats.setdefault("action", "")
+            stats.setdefault("trigger_x_offset", 0.0)
+            stats.setdefault("release_lead", 0.0)
+            stats.setdefault("geom_key", "")
+            stats.setdefault("updated_at", 0.0)
+            memory._edges[str(edge_id)] = stats
         return memory
 
     def save(self, path: str | os.PathLike[str]) -> None:

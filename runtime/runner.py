@@ -1988,14 +1988,21 @@ class BotRunner:
         if not events:
             return
         memory = getattr(self, "_map_memory", None)
+        motion = getattr(self, "_motion_memory", None)
         topology = getattr(self, "_map_topology", None)
         for event in events:
             if memory is not None:
                 memory.record_edge_event(event)
+            geom_key = str(event.get("geom_key", "") or "")
+            if motion is not None and geom_key:
+                motion.record(geom_key, event)
             edge_id = str(event.get("edge_id", "") or "")
             if topology is None or not edge_id:
                 continue
             penalty = memory.edge_penalty(edge_id) if memory is not None else 0.0
+            if penalty <= 0.0 and motion is not None and geom_key:
+                # 单图样本不足时回退用跨图几何桶的失败率先验，给新图冷启动避坑
+                penalty = motion.penalty(geom_key)
             topology.set_edge_penalty(edge_id, penalty)
             # 同一边至少两次成功实测后才校准，避免一次巧合落点被当成真值
             if (
@@ -2475,3 +2482,19 @@ class BotRunner:
             recorder.request_dump(self._blackbox_dir, reason, critical=is_critical)
         except Exception:
             logger.exception("黑匣子异步落盘请求失败（原因：%s），异常已显式上报", reason)
+        self._persist_memories(reason)
+
+    def _persist_memories(self, reason: str) -> None:
+        """黑匣子落盘时顺带持久化两层记忆，避免长跑中途崩溃丢失已学到的经验。"""
+        for attr, path_attr, label in (
+            ("_map_memory", "_map_memory_path", "地图经验记忆"),
+            ("_motion_memory", "_motion_memory_path", "跨图动作记忆"),
+        ):
+            state = getattr(self, attr, None)
+            path = getattr(self, path_attr, None)
+            if state is None or path is None:
+                continue
+            try:
+                state.save(path)
+            except (OSError, ValueError, TypeError) as exc:
+                logger.error("%s保存失败（原因：%s）：%s（%s）", label, reason, path, exc)
