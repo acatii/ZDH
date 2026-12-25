@@ -244,6 +244,69 @@ def simulate_climb(
     return abs(x - sample.rope_x) <= GRAB_X_TOL
 
 
+def is_air_grab(sample: EdgeSample) -> bool:
+    """绳底悬在平台外侧时只能空中抓绳（地面走过去会直接掉层）。"""
+    return sample.rope_x < sample.x_min or sample.rope_x > sample.x_max
+
+
+def simulate_climb_air_grab(
+    sample: EdgeSample,
+    offset: float,
+    lead: float,
+    rng: random.Random,
+    physics: dict[str, float],
+) -> bool:
+    """助跑 → 平台边缘前起跳 → 空中横移 → 上升段进入抓绳窗口。
+
+    `lead` 是起跳点相对平台边缘的提前量：留小了会被观测延迟推着继续跑、跑出平台掉层，
+    留大了空中横移距离不够抓不到绳，所以必须扫参而不是取固定值。
+    """
+    speed = physics["max_speed"] * rng.uniform(1.0 - SPEED_PERTURB, 1.0 + SPEED_PERTURB)
+    jump_speed = physics["jump_speed"] * rng.uniform(1.0 - SPEED_PERTURB, 1.0 + SPEED_PERTURB)
+    push = max(1.0, physics["push_accel"])
+    gravity = max(1.0, physics["gravity"])
+    lag = rng.uniform(
+        max(0.0, DEFAULT_OBS_LAG_SEC - OBS_LAG_MINUS), DEFAULT_OBS_LAG_SEC + OBS_LAG_PLUS
+    ) + rng.uniform(-RELEASE_JITTER_SEC, RELEASE_JITTER_SEC)
+    x = sample.trigger_x + offset + rng.uniform(-DEFAULT_GRID_ERROR_PX, DEFAULT_GRID_ERROR_PX)
+    if not (sample.x_min <= x <= sample.x_max):
+        return False
+    direction = 1.0 if sample.rope_x >= x else -1.0
+    edge_x = sample.x_max if direction > 0 else sample.x_min
+    jump_x = edge_x - direction * max(lead, 2.0)
+    rope_height = abs(sample.top_y - sample.base_y)
+    # 阶段 A：地面助跑，越过起跳点后再叠加观测延迟才真正起跳
+    vx = 0.0
+    t = 0.0
+    jump_at: float | None = None
+    while t < 2.0:
+        vx = min(speed, vx + push * SIM_DT)
+        x += direction * vx * SIM_DT
+        t += SIM_DT
+        if jump_at is None and direction * (x - jump_x) >= 0.0:
+            jump_at = t + max(0.0, lag)
+        if jump_at is not None and t >= jump_at:
+            break
+        if x < sample.x_min or x > sample.x_max:
+            return False  # 延迟期间跑出平台边沿，掉层
+    else:
+        return False
+    # 阶段 B：空中横移，上升段/弧顶附近进窗即算抓绳成功
+    vy = jump_speed
+    y_up = 0.0
+    while t < 3.0:
+        vx = min(speed, vx + push * SIM_DT)
+        x += direction * vx * SIM_DT
+        vy -= gravity * SIM_DT
+        y_up += vy * SIM_DT
+        t += SIM_DT
+        if abs(x - sample.rope_x) <= GRAB_X_TOL and 0.0 <= y_up <= rope_height:
+            return True
+        if vy < 0.0 and y_up <= 0.0:
+            return False
+    return False
+
+
 def simulate_jump(
     sample: EdgeSample,
     offset: float,
@@ -311,7 +374,14 @@ def optimize_bucket(
         for index in range(trials):
             sample = samples[index % len(samples)]
             if kind == "climb_up":
-                ok += 1 if simulate_climb(sample, float(offset), float(lead), rng, physics) else 0
+                if is_air_grab(sample):
+                    ok += (
+                        1
+                        if simulate_climb_air_grab(sample, float(offset), float(lead), rng, physics)
+                        else 0
+                    )
+                else:
+                    ok += 1 if simulate_climb(sample, float(offset), float(lead), rng, physics) else 0
             else:
                 ok += 1 if simulate_jump(sample, float(offset), rng, physics) else 0
         rate[(offset, lead)] = ok / trials
@@ -366,6 +436,17 @@ def pretrain(
         params["kind"] = kind
         params["count"] = int(bucket["count"])
         params["maps"] = len(bucket["maps"])
+        if kind == "climb_up":
+            samples = bucket["samples"]
+            air = sum(1 for sample in samples if is_air_grab(sample))
+            if air == len(samples) and air > 0:
+                params["grab_mode"] = "air_grab"
+            elif air == 0:
+                params["grab_mode"] = "ground_grab"
+            else:
+                # 桶内混了悬空绳与平台内绳：如实标 mixed，宁可多要求一次实机复核
+                params["grab_mode"] = "mixed"
+            params["requires_air_grab"] = air > 0
         results[key] = params
     stats["elapsed_sec"] = round(time.perf_counter() - started, 2)
     stats["buckets"] = len(buckets)
@@ -405,8 +486,20 @@ def build_memory(
             "source": "sim_prior",
             "sim_success_rate": round(rate, 4),
             "map_edge_count": int(result.get("count", 0)),
+            "grab_mode": str(result.get("grab_mode", "n/a")),
+            "requires_air_grab": bool(result.get("requires_air_grab", False)),
         }
         merged["written"] += 1
+    # 清理过期仿真桶：上一版几何/仿真产出的桶如果这次没再生成，说明它已不代表当前几何
+    # （例如修掉假大跨距后旧桶不再出现），必须删掉，否则会一直残留并污染先验。
+    stale = [
+        key
+        for key, item in buckets.items()
+        if key not in results and str(item.get("source", "real")) == "sim_prior"
+    ]
+    for key in stale:
+        del buckets[key]
+    merged["pruned"] = len(stale)
     return MotionPriorMemory.from_dict(data), merged
 
 
@@ -441,7 +534,8 @@ def render_report(
         f" → 去重后 {stats.get('buckets', 0)} 个几何桶，参与仿真 {stats.get('buckets_optimized', 0)} 个"
     )
     lines.append(
-        f"- 合并结果：写入 {merged.get('written', 0)} 个桶，保留实机桶 {merged.get('kept_real', 0)} 个"
+        f"- 合并结果：写入 {merged.get('written', 0)} 个桶，保留实机桶 {merged.get('kept_real', 0)} 个，"
+        f"清理过期仿真桶 {merged.get('pruned', 0)} 个"
     )
     lines.append(f"- 仿真耗时：{stats.get('elapsed_sec', 0)}s（不含扫描/写入）")
     lines.append(f"- 输出文件：`{out_path}`")
@@ -461,6 +555,41 @@ def render_report(
         for key, item in sorted(results.items())
         if float(item.get("rate", 0.0)) < 0.5
     ]
+    lines.append("")
+    lines.append("## 爬绳几何分类与抓绳模式")
+    lines.append("")
+    lines.append("| 分类 | 桶数 | 出现次数 | 加权成功率 | 抓绳模式 |")
+    lines.append("| --- | --- | --- | --- | --- |")
+    for edge_class in ("tight", "mid", "safe", "off_near", "off_far", "unk"):
+        items = [
+            item
+            for key, item in results.items()
+            if key.startswith("climb_up|") and f"|edge={edge_class}|" in key
+        ]
+        if not items:
+            continue
+        total = sum(int(item.get("count", 0)) for item in items)
+        weighted = (
+            sum(float(item.get("rate", 0.0)) * int(item.get("count", 0)) for item in items) / total
+            if total
+            else 0.0
+        )
+        modes = sorted({str(item.get("grab_mode", "ground_grab")) for item in items})
+        lines.append(
+            f"| {edge_class} | {len(items)} | {total} | {weighted:.0%} | {'/'.join(modes)} |"
+        )
+    air_buckets = [item for item in results.values() if item.get("requires_air_grab")]
+    if air_buckets:
+        air_total = sum(int(item.get("count", 0)) for item in air_buckets)
+        air_rate = (
+            sum(float(item.get("rate", 0.0)) * int(item.get("count", 0)) for item in air_buckets)
+            / air_total
+        )
+        lines.append("")
+        lines.append(
+            f"- 空中跳抓桶：**{len(air_buckets)}** 个（覆盖 {air_total} 条边），"
+            f"加权成功率 {air_rate:.0%}"
+        )
     lines.append("")
     lines.append("## 低成功率危险桶（<50%，冷启动降权用）")
     lines.append("")

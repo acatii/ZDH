@@ -35,6 +35,8 @@ MOTION_HEIGHT_BUCKET_PX = 64.0
 #: 绳底距平台边缘的分类阈值
 EDGE_TIGHT_PX = 24.0
 EDGE_SAFE_PX = 64.0
+#: 绳底悬在平台外侧的分界：[-32, 0) 为近距悬空（可空中抓绳），< -32 为远距悬空
+EDGE_OFF_NEAR_PX = 32.0
 DEFAULT_MOTION_MEMORY_PATH = Path("logs") / "memory" / "global_motion_memory.json"
 
 
@@ -60,9 +62,11 @@ def edge_geometry_key(
 ) -> str:
     """把一条边抽象为地图无关的几何桶键（同类动作 + 同量级几何 → 同键）。
 
-    - `climb_up`：`climb_up|dx=…|edge=tight/mid/safe/unk|h=…`
+    - `climb_up`：`climb_up|dx=…|edge=<class>|h=…`
       - `dx` = 绳 x − 触发点 x（助跑距离，16px 桶）；
-      - `edge` = 绳底距平台左右边缘的较小距离（<24 tight，24~64 mid，>64 safe）；
+      - `edge` = 绳底距平台左右边缘的较小距离，分五档：
+        `off_far`（< -32，绳远离平台）、`off_near`（[-32, 0)，绳贴平台外侧悬空，
+        必须空中抓绳）、`tight`（[0, 24)）、`mid`（[24, 64]）、`safe`（> 64）、`unk`；
       - `h` = 绳高（|绳顶 − 绳底|，64px 桶）。
     - `jump_up`：`jump_up|dx=…|dy=…`（水平差 / 竖直高度差，16px 桶）；
     - `jump_across`：`jump_across|gap=…|dy=…`（跨距 / 高度差，16px 桶）；
@@ -78,7 +82,11 @@ def edge_geometry_key(
             edge_class = "unk"
         else:
             gap = min(rope_x - float(from_node.x_min), float(from_node.x_max) - rope_x)
-            if gap < EDGE_TIGHT_PX:
+            if gap < -EDGE_OFF_NEAR_PX:
+                edge_class = "off_far"
+            elif gap < 0.0:
+                edge_class = "off_near"
+            elif gap < EDGE_TIGHT_PX:
                 edge_class = "tight"
             elif gap <= EDGE_SAFE_PX:
                 edge_class = "mid"

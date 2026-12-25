@@ -55,6 +55,8 @@ JUMP_EDGE_COST = 1.25
 MAX_ACROSS_GAP = _JUMP_METRICS.safe_range
 MAX_ACROSS_DROP = 900.0
 MIN_OVERLAP_FOR_JUMP = 16.0
+#: jump_across 物理跨距兜底容差（px）：起落点横向距离不得超过安全可达距离 + 该容差
+MAX_ACROSS_SPAN_TOL_PX = 32.0
 WALK_GAP_TOL = 8.0
 WALK_Y_TOL = 12.0
 ACROSS_EDGE_COST = 1.3
@@ -596,6 +598,7 @@ def _build_across_edges(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for b in nodes:
             if a is b:
                 continue
+            overlap_tiny = False
             if a["x_max"] < b["x_min"]:
                 gap = b["x_min"] - a["x_max"]
                 direction = "right"
@@ -608,11 +611,19 @@ def _build_across_edges(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 boundary_b = b["x_max"]
             else:
                 overlap = min(a["x_max"], b["x_max"]) - max(a["x_min"], b["x_min"])
+                # 一方被另一方横向完全包含：两者之间没有真实跨越，交给 jump/drop 建边。
+                # 之前这里照样按 a.x_max / b.x_min 硬拉起落点，窄平台落在大平台内部时会
+                # 生成 -1648 / -2768px 这类假大跨距 jump_across。
+                if (b["x_min"] >= a["x_min"] and b["x_max"] <= a["x_max"]) or (
+                    a["x_min"] >= b["x_min"] and a["x_max"] <= b["x_max"]
+                ):
+                    continue
                 if overlap >= MIN_OVERLAP_FOR_JUMP:
                     continue
                 gap = 0.0
                 direction = "right" if b["x_min"] >= a["x_min"] else "left"
                 boundary_a = boundary_b = (max(a["x_min"], b["x_min"]) + min(a["x_max"], b["x_max"])) / 2.0
+                overlap_tiny = True
             if gap > MAX_ACROSS_GAP:
                 continue
             ya = _platform_y_at(a, boundary_a)
@@ -665,6 +676,27 @@ def _build_across_edges(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     takeoff_x + ACROSS_RUNWAY_PX,
                 )
                 runway_start = max(runway_start, takeoff_x + 4.0)
+            if overlap_tiny:
+                # 仅有少量重叠：起跳/落点必须落在重叠边界上，不能拉到两块平台远端
+                takeoff_x = float(boundary_a)
+                land_x = float(boundary_b)
+                runway_start = max(
+                    float(a["x_min"]) + ACROSS_RUNWAY_EDGE_MARGIN,
+                    min(float(a["x_max"]), takeoff_x - ACROSS_RUNWAY_PX),
+                )
+            # 物理跨距护栏：起跳点到落点的横向距离不得超过该落差下的安全可达距离
+            span = abs(float(land_x) - float(takeoff_x))
+            span_limit = max(reach, MAX_ACROSS_GAP) + MAX_ACROSS_SPAN_TOL_PX
+            if span > span_limit:
+                logger.debug(
+                    "跳过超物理跨距的 jump_across：%s→%s span=%.1f > %.1f（rise=%.1f）",
+                    a["node_id"],
+                    b["node_id"],
+                    span,
+                    span_limit,
+                    rise,
+                )
+                continue
             trigger_lo = max(float(a["x_min"]), runway_start - ROPE_TRIGGER_HALF_WIDTH)
             trigger_hi = min(float(a["x_max"]), runway_start + ROPE_TRIGGER_HALF_WIDTH)
             edges.append(

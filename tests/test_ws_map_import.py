@@ -10,11 +10,54 @@ import numpy as np
 import pytest
 
 from spatial.ws_map_import import (
+    _build_across_edges,
     convert_ws_map,
     import_ws_map,
     iter_all_map_ids,
     normalize_map_id,
 )
+
+
+def _platform(node_id: str, x_min: float, x_max: float, y: float = 0.0) -> dict:
+    return {
+        "node_id": node_id,
+        "x_min": x_min,
+        "x_max": x_max,
+        "y": y,
+        "segments": [[x_min, y, x_max, y]],
+    }
+
+
+def test_across_edges_skip_platform_fully_inside_another():
+    """窄平台完全落在宽平台内部时不能生成跨距上千像素的假 jump_across。"""
+    nodes = [_platform("big", 0.0, 2000.0), _platform("small", 900.0, 912.0)]
+    edges = _build_across_edges(nodes)
+    across = [edge for edge in edges if edge["action"] == "jump_across"]
+    assert across == [], "包含关系没有真实跨越，必须交给 jump/drop 建边"
+
+
+def test_across_edges_keep_normal_gap_jump():
+    """正常 40px 间距的平地跨隙边必须照旧生成，且跨距合理。"""
+    nodes = [_platform("left", 0.0, 400.0), _platform("right", 440.0, 840.0)]
+    edges = _build_across_edges(nodes)
+    across = [edge for edge in edges if edge["action"] == "jump_across"]
+    assert across, "40px 空隙应生成 jump_across"
+    for edge in across:
+        assert abs(edge["land_x"] - edge["takeoff_x"]) <= 100.0
+
+
+def test_across_edges_never_exceed_physical_span():
+    """任意两平台组合下，jump_across 的起落点横向跨距都不得超物理可达距离。"""
+    nodes = [
+        _platform("a", 0.0, 2000.0),
+        _platform("b", 900.0, 912.0),
+        _platform("c", 1900.0, 2400.0),
+        _platform("d", 2450.0, 2600.0, y=-200.0),
+    ]
+    for edge in _build_across_edges(nodes):
+        if edge["action"] != "jump_across":
+            continue
+        assert abs(edge["land_x"] - edge["takeoff_x"]) <= 100.0, edge["edge_id"]
 
 
 def _node(name: str, value, *, kind: str = "int") -> dict:

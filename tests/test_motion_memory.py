@@ -254,6 +254,31 @@ def test_motion_memory_clamps_params_and_uses_ema():
     assert principle_close(stats["trigger_x_offset"], 0.7 * -48.0)
 
 
+def test_climb_geometry_key_splits_dangling_rope_classes():
+    """绳底在平台内 / 贴平台外侧悬空 / 远距悬空必须落进三个不同桶。"""
+    inside = _climb_topology(
+        MAP_A, trigger_x=390.0, rope_x=390.0, base_x_min=0.0, base_x_max=400.0
+    )
+    near = _climb_topology(
+        MAP_A, trigger_x=415.0, rope_x=415.0, base_x_min=0.0, base_x_max=400.0
+    )
+    far = _climb_topology(
+        MAP_A, trigger_x=445.0, rope_x=445.0, base_x_min=0.0, base_x_max=400.0
+    )
+    for topology, expected in (
+        (inside, "tight"),
+        (near, "off_near"),
+        (far, "off_far"),
+    ):
+        edge = topology.edge("climb_base_top")
+        assert edge is not None
+        key = edge_geometry_key(edge, topology.node("base"), topology.node("top"))
+        assert f"edge={expected}" in key, key
+    assert "edge=tight" not in edge_geometry_key(
+        near.edge("climb_base_top"), near.node("base"), near.node("top")
+    )
+
+
 def test_motion_memory_atomic_save_and_corrupt_fallback(tmp_path: Path, caplog):
     path = tmp_path / "logs" / "memory" / "global_motion_memory.json"
     memory = MotionPriorMemory()

@@ -9,6 +9,7 @@ from spatial.motion_memory import MotionPriorMemory
 from tools.pretrain_motion_priors import (
     EdgeSample,
     build_memory,
+    is_air_grab,
     main,
     optimize_bucket,
     pretrain,
@@ -46,17 +47,19 @@ def _write_fake_map(
     lower: tuple[float, float, float, float] = (0.0, 0.0, 400.0, 0.0),
     upper: tuple[float, float, float, float] = (0.0, -300.0, 400.0, -300.0),
     rope: tuple[float, float, float] = (200.0, -300.0, 0.0),
+    extra_platforms: tuple[tuple[float, float, float, float], ...] = (),
 ) -> Path:
-    """写一张最小可解析的解包地图：两块平台 + 一根绳子。"""
+    """写一张最小可解析的解包地图：两块平台 + 一根绳子（可追加平台）。"""
     path = root / "json" / "Map" / f"Map{map_id}" / f"{map_id}.img.json"
     path.parent.mkdir(parents=True, exist_ok=True)
+    segments = [_segment(0, lower), _segment(1, upper)]
+    for offset, points in enumerate(extra_platforms, start=2):
+        segments.append(_segment(offset, points))
     payload = {
         "properties": [
             {
                 "name": "foothold",
-                "properties": [
-                    {"properties": [{"properties": [_segment(0, lower), _segment(1, upper)]}]}
-                ],
+                "properties": [{"properties": [{"properties": segments}]}],
             },
             {
                 "name": "ladderRope",
@@ -74,6 +77,31 @@ def _write_fake_map(
     }
     path.write_text(json.dumps(payload), encoding="utf-8")
     return path
+
+
+def _sample(
+    kind: str,
+    *,
+    trigger_x: float,
+    rope_x: float,
+    x_min: float,
+    x_max: float,
+    base_y: float = 0.0,
+    top_y: float = -300.0,
+) -> EdgeSample:
+    return EdgeSample(
+        kind=kind,
+        trigger_x=trigger_x,
+        rope_x=rope_x,
+        takeoff_x=trigger_x,
+        land_x=rope_x,
+        base_y=base_y,
+        top_y=top_y,
+        x_min=x_min,
+        x_max=x_max,
+        target_x_min=x_min,
+        target_x_max=x_max,
+    )
 
 
 def test_scan_dedupes_same_geometry_across_maps(tmp_path: Path):
@@ -141,6 +169,100 @@ def test_tight_rope_prefers_larger_release_lead_than_safe_platform():
     assert tight_best["release_lead"] > safe_best["release_lead"], (
         f"贴边绳应更早收键：tight={tight_best['release_lead']} safe={safe_best['release_lead']}"
     )
+
+
+def test_air_grab_simulation_rescues_dangling_rope_bucket():
+    """绳底悬在平台外 15px 时，空中跳抓必须能给出明显高于 0 的成功率。"""
+    sample = _sample("climb_up", trigger_x=400.0, rope_x=415.0, x_min=0.0, x_max=400.0)
+    assert is_air_grab(sample) is True
+    result = optimize_bucket("climb_up", [sample], PHYSICS, trials=40, seed=3)
+    assert result["rate"] > 0.5, f"空中跳抓成功率过低：{result['rate']}"
+    assert -48.0 <= result["trigger_x_offset"] <= 48.0
+    assert 0.0 <= result["release_lead"] <= 32.0
+
+
+def test_dangling_rope_bucket_exported_with_air_grab_metadata(tmp_path: Path):
+    """悬空绳桶导出时必须带 grab_mode=air_grab / requires_air_grab=True。"""
+    _write_fake_map(tmp_path, "000006001", rope=(415.0, -300.0, 0.0))
+    _write_fake_map(tmp_path, "000006002", rope=(390.0, -300.0, 0.0))
+
+    results, buckets, _ = pretrain(tmp_path, trials=8, seed=4)
+    air_keys = [key for key in results if "edge=off_near" in key]
+    tight_keys = [key for key in results if "edge=tight" in key]
+    assert air_keys, f"悬空绳必须单独成桶，实际桶：{sorted(buckets)}"
+    assert tight_keys, "平台内贴边绳仍应留在 tight 桶"
+    assert all(key.startswith("climb_up|") for key in air_keys + tight_keys)
+
+    air = results[air_keys[0]]
+    tight = results[tight_keys[0]]
+    assert air["grab_mode"] == "air_grab"
+    assert air["requires_air_grab"] is True
+    assert tight["grab_mode"] == "ground_grab"
+    assert tight["requires_air_grab"] is False
+    assert air["rate"] > 0.0
+
+    memory, _ = build_memory(results)
+    exported = memory.to_dict()["buckets"]
+    assert exported[air_keys[0]]["grab_mode"] == "air_grab"
+    assert exported[air_keys[0]]["requires_air_grab"] is True
+    assert exported[tight_keys[0]]["grab_mode"] == "ground_grab"
+
+
+def test_tight_bucket_not_polluted_by_dangling_rope():
+    """平台内贴边绳与平台外悬空绳不得混在同一桶里相互拉低成功率。"""
+    inside = _sample("climb_up", trigger_x=390.0, rope_x=390.0, x_min=0.0, x_max=400.0)
+    outside = _sample("climb_up", trigger_x=400.0, rope_x=415.0, x_min=0.0, x_max=400.0)
+    assert is_air_grab(inside) is False and is_air_grab(outside) is True
+    ground = optimize_bucket("climb_up", [inside], PHYSICS, trials=40, seed=6)
+    air = optimize_bucket("climb_up", [outside], PHYSICS, trials=40, seed=6)
+    assert ground["rate"] > 0.9, "地面抓绳桶应保持高成功率"
+    assert air["rate"] > 0.5
+
+
+def test_jump_buckets_are_not_marked_as_air_grab(tmp_path: Path):
+    """跳跃边的落点本来就在出发平台外，不能被误标成 air_grab（曾把这个统计撑到 617 桶）。"""
+    _write_fake_map(
+        tmp_path,
+        "000007001",
+        extra_platforms=((440.0, 0.0, 840.0, 0.0),),
+    )
+    results, _, _ = pretrain(tmp_path, trials=6, seed=8)
+    jumps = [item for key, item in results.items() if not key.startswith("climb_up")]
+    assert jumps, "假解包图应能生成跳跃桶"
+    for item in jumps:
+        assert "requires_air_grab" not in item
+        assert "grab_mode" not in item
+
+
+def test_stale_sim_bucket_is_pruned_but_real_bucket_kept():
+    """这次没再生成的仿真桶必须删掉，实机桶必须保留（否则旧几何会永久残留）。"""
+    existing = MotionPriorMemory()
+    existing._buckets["jump_across|gap=263|dy=-9"] = {
+        "attempts": 3,
+        "success": 3,
+        "fail": 0,
+        "source": "sim_prior",
+    }
+    existing._buckets["climb_up|dx=0|edge=safe|h=4"] = {
+        "attempts": 9,
+        "success": 8,
+        "fail": 1,
+        "source": "real",
+    }
+    results = {
+        "climb_up|dx=0|edge=safe|h=4": {
+            "trigger_x_offset": 0.0,
+            "release_lead": 12.0,
+            "rate": 0.9,
+            "count": 5,
+        }
+    }
+    memory, merged = build_memory(results, existing, force=False)
+    exported = memory.to_dict()["buckets"]
+    assert "jump_across|gap=263|dy=-9" not in exported
+    assert merged["pruned"] == 1
+    assert merged["kept_real"] == 1
+    assert exported["climb_up|dx=0|edge=safe|h=4"]["attempts"] == 9
 
 
 def test_all_exported_params_respect_hard_limits(tmp_path: Path):
