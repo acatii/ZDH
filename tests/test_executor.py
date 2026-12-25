@@ -228,6 +228,103 @@ def test_drop_down_runs_down_then_jump_then_release():
     assert released.desired_holds == frozenset()
 
 
+def test_rope_release_climbs_down_then_jumps_with_direction_simultaneously():
+    executor = _executor()
+    intent = _intent(target_id="rope_release", debug={"edge_action": "rope_release"})
+
+    down = executor.step(intent, _snapshot(), now=0.0)
+    assert down.desired_holds == frozenset({"down"})
+    assert not any(key == "jump" for key, _ms in down.pulses)
+
+    jumped = executor.step(intent, _snapshot(), now=2.85)
+    assert jumped.desired_holds == frozenset({"right"})
+    assert any(key == "jump" for key, _ms in jumped.pulses)
+
+    still_jumping = executor.step(intent, _snapshot(), now=3.0)
+    assert still_jumping.desired_holds == frozenset({"right"})
+    assert not any(key == "jump" for key, _ms in still_jumping.pulses)
+
+
+def test_jump_across_pulses_jump_and_holds_direction_until_landing():
+    executor = _executor()
+    intent = _intent(target_x=100.0, debug={"edge_action": "jump_across", "jump_dir": "right"})
+
+    at_takeoff = executor.step(intent, _snapshot((100.0, 0.0)), now=0.0)
+    assert at_takeoff.desired_holds == frozenset()
+
+    launched = executor.step(intent, _snapshot((100.0, 0.0)), now=0.15)
+    assert launched.desired_holds == frozenset({"right"})
+    assert any(key == "jump" for key, _ms in launched.pulses)
+
+    airborne = executor.step(intent, _snapshot((140.0, -40.0), vy=-100.0), now=0.30)
+    assert airborne.desired_holds == frozenset({"right"})
+
+    landed = executor.step(intent, _snapshot((190.0, 60.0), vy=0.0), now=0.90)
+    assert landed.desired_holds == frozenset()
+    assert executor.step(_intent(target_x=300.0), _snapshot((190.0, 60.0)), now=0.95).desired_holds == frozenset({"right"})
+
+
+def test_climb_up_near_rope_top_holds_up_plus_platform_inward_direction():
+    executor = _executor()
+    intent = _intent(
+        target_x=627.0,
+        debug={
+            "edge_action": "climb_up",
+            "rope_top_y": -759.0,
+            "dismount_dir": "right",
+        },
+    )
+    # 进入爬绳态并站稳
+    executor.step(intent, _snapshot((627.0, -600.0)), now=0.0)
+    executor.step(intent, _snapshot((627.0, -600.0)), now=0.2)
+    # 距离绳顶 25px 内：必须 up+right 一起按，才能从挂绳状态翻上平台
+    near_top = executor.step(intent, _snapshot((627.0, -734.0)), now=0.4)
+    assert near_top.desired_holds == frozenset({"up", "right"})
+    # 明显还在绳中间时只按上，不横移
+    mid = executor.step(intent, _snapshot((627.0, -600.0)), now=0.6)
+    assert mid.desired_holds == frozenset({"up"})
+
+
+def test_low_energy_fatigue_can_cause_jump_and_climb_input_mistakes():
+    from dataclasses import replace
+
+    skills = _skills()
+    base = BotConfig.standard(MAP_ID, skills)
+    cfg = replace(
+        base, fatigue=replace(base.fatigue, edge_mistake_prob_max=1.0)
+    )
+    executor = Executor(skills, cfg, rng=random.Random(7))
+
+    # 跳跃失误：起跳瞬间漏按方向，短时 0.12s 后才恢复方向
+    jump_intent = _intent(
+        target_x=100.0,
+        debug={
+            "edge_action": "jump_across",
+            "jump_dir": "right",
+            "mistake_risk": 1.0,
+        },
+    )
+    executor.step(jump_intent, _snapshot((100.0, 0.0)), now=0.0)
+    launched = executor.step(jump_intent, _snapshot((100.0, 0.0)), now=0.15)
+    assert any(key == "jump" for key, _ms in launched.pulses)
+    assert launched.desired_holds == frozenset(), "疲劳失误：起跳瞬间漏按方向"
+    resumed = executor.step(jump_intent, _snapshot((120.0, -30.0), vy=-80.0), now=0.30)
+    assert resumed.desired_holds == frozenset({"right"})
+
+    # 爬绳失误：起手误跳一次，随后正常按上抓绳
+    executor = Executor(skills, cfg, rng=random.Random(7))
+    climb_intent = _intent(
+        target_x=100.0,
+        debug={"edge_action": "climb_up", "mistake_risk": 1.0},
+    )
+    executor.step(climb_intent, _snapshot(), now=0.0)
+    mistake = executor.step(climb_intent, _snapshot(), now=0.2)
+    assert any(key == "jump" for key, _ms in mistake.pulses)
+    assert mistake.desired_holds == frozenset()
+    recovered = executor.step(climb_intent, _snapshot(), now=0.25)
+    assert recovered.desired_holds == frozenset({"up"})
+
+
 def test_climb_up_retries_sideways_when_y_does_not_rise():
     executor = _executor()
     intent = _intent(target_x=100.0, debug={"edge_action": "climb_up"})
@@ -235,15 +332,81 @@ def test_climb_up_retries_sideways_when_y_does_not_rise():
     arrived = executor.step(intent, _snapshot(), now=0.0)
     after_guard = executor.step(intent, _snapshot(), now=0.2)
     stalled = executor.step(intent, _snapshot(), now=1.1)
-    stalled_again = executor.step(intent, _snapshot(), now=2.0)
-    exhausted = executor.step(intent, _snapshot(), now=2.9)
+    # 跳起后 0.08s 才重新按上，0.95s 窗口结束时仍未离地 → 判定没抓住
+    jump_hold = executor.step(intent, _snapshot(), now=1.2)
+    jump_failed = executor.step(intent, _snapshot(), now=2.1)
+    # 失败后重新累积 0.8s 停顿 → 第二次跳跃抓绳
+    second_jump = executor.step(intent, _snapshot(), now=2.95)
+    second_checked = executor.step(intent, _snapshot(), now=3.95)
+    exhausted = executor.step(intent, _snapshot(), now=4.85)
 
     assert arrived.desired_holds == frozenset()
     assert after_guard.desired_holds == frozenset({"up"})
-    assert stalled.desired_holds == frozenset({"up"})
-    assert any(key in ("left", "right") for key, _ms in stalled.pulses)
-    assert any(key in ("left", "right") for key, _ms in stalled_again.pulses)
+    # 站在绳下按上没反应：改为跳起抓绳（部分绳索底端高于站立可及高度）
+    # 起跳当帧必须先松开 up，否则实测抓不住绳索
+    assert stalled.desired_holds == frozenset()
+    assert any(key == "jump" for key, _ms in stalled.pulses)
+    assert jump_hold.desired_holds == frozenset({"up"})
+    assert not any(key == "jump" for key, _ms in jump_failed.pulses)
+    assert any(key == "jump" for key, _ms in second_jump.pulses)
+    assert not any(key == "jump" for key, _ms in second_checked.pulses)
     assert "F007_CLIMB_RETRY_EXHAUSTED" in executor.pop_fail_codes()
+
+
+def test_edge_rope_jumps_toward_rope_then_holds_up_and_releases_direction():
+    executor = _executor()
+    intent = _intent(
+        target_x=156.0,
+        debug={
+            "edge_action": "climb_up",
+            "rope_x": 230.0,
+            "jump_x": 196.0,
+            "jump_grab_dir": "right",
+            "rope_top_y": -100.0,
+            "dismount_dir": "left",
+        },
+    )
+    executor.step(intent, _snapshot((156.0, 0.0)), now=0.0)
+    runup = executor.step(intent, _snapshot((156.0, 0.0)), now=0.2)
+    # 先朝绳索方向助跑，未到起跳点不跳
+    assert runup.desired_holds == frozenset({"right"})
+    assert not any(key == "jump" for key, _ms in runup.pulses)
+
+    launched = executor.step(intent, _snapshot((196.0, 0.0), vx=120.0), now=0.4)
+    assert any(key == "jump" for key, _ms in launched.pulses)
+    assert launched.desired_holds == frozenset({"right"})
+
+    # 起跳后按住方向+上横移；靠近绳索 x 后松开方向、只按住上抓绳
+    airborne_far = executor.step(intent, _snapshot((200.0, -20.0), vy=-200.0), now=0.45)
+    assert airborne_far.desired_holds == frozenset({"right", "up"})
+    # 离绳还差一格（世界坐标落入 16px 容差内但尚未到绳）时不能提前松方向
+    airborne_almost = executor.step(intent, _snapshot((216.0, -25.0), vy=-190.0), now=0.5)
+    assert airborne_almost.desired_holds == frozenset({"right", "up"})
+    near_rope = executor.step(intent, _snapshot((222.0, -30.0), vy=-180.0), now=0.6)
+    assert near_rope.desired_holds == frozenset({"up"})
+
+    grabbed = executor.step(intent, _snapshot((230.0, -40.0), vy=-150.0), now=1.4)
+    assert grabbed.desired_holds == frozenset({"up"})
+    assert executor._climb_jump_at is None
+    assert executor._climb_jump_dir is None
+
+
+def test_climb_jump_grab_success_continues_rising_without_fail_code():
+    executor = _executor()
+    intent = _intent(target_x=100.0, debug={"edge_action": "climb_up"})
+
+    executor.step(intent, _snapshot(), now=0.0)
+    executor.step(intent, _snapshot(), now=0.2)
+    jump = executor.step(intent, _snapshot(), now=1.1)
+    assert any(key == "jump" for key, _ms in jump.pulses)
+    # 0.95s 检查窗结束后仍离地 >15px：判定已抓住绳索
+    in_window = executor.step(intent, _snapshot((100.0, -40.0)), now=1.8)
+    assert in_window.desired_holds == frozenset({"up"})
+    grabbed = executor.step(intent, _snapshot((100.0, -40.0)), now=2.1)
+    assert grabbed.desired_holds == frozenset({"up"})
+    climbing = executor.step(intent, _snapshot((100.0, -90.0)), now=2.2)
+    assert climbing.desired_holds == frozenset({"up"})
+    assert executor.pop_fail_codes() == ()
 
 
 def test_post_cast_conflict_emits_stable_fail_code():
@@ -371,7 +534,10 @@ def test_jump_up_steers_then_jumps_and_clears_after_landing_higher():
     assert not any(key == "jump" for key, _ms in rising.pulses)
     assert executor._edge_action == "jump_up", "还在空中时不得提前清掉跳跃状态"
 
-    landed = executor.step(intent, _snapshot(world=(200.0, 60.0), vy=0.0), now=0.75)
+    apex = executor.step(intent, _snapshot(world=(200.0, 60.0), vy=0.0), now=0.58)
+    assert executor._edge_action == "jump_up", "上升顶点 vy≈0 不得误判为落地"
+
+    landed = executor.step(intent, _snapshot(world=(200.0, 60.0), vy=0.0), now=0.85)
     assert not any(key == "jump" for key, _ms in landed.pulses)
     assert executor._edge_action is None
 
@@ -427,3 +593,22 @@ def test_emergency_still_preempts_pending_potion_and_atomic_action():
     assert executor._edge_action is None
     resumed = executor.step(_intent(target_x=100.0), _snapshot(), now=0.32)
     assert not any(key == "1" for key, _ms in resumed.pulses), "急停后不得补喝挂起的药"
+
+
+def test_portal_releases_direction_before_transition_and_never_steers_after():
+    """传送门进圈先松方向键再按 up；过图后冷却及等待期不得朝旧触发点反向走位。"""
+    executor = _executor()
+    portal = _intent(target_x=50.0, debug={"edge_action": "portal"})
+
+    near = executor.step(portal, _snapshot((40.0, 0.0)), now=1.0)
+    assert not any(key in ("left", "right") for key in near.desired_holds), "到门口必须先松方向键"
+    assert any(key == "up" for key, _ms in near.pulses)
+
+    # 已过图站到新平台（离旧触发点很远），冷却内必须停手
+    cooling = executor.step(portal, _snapshot((250.0, 0.0)), now=1.3)
+    assert not cooling.desired_holds and not cooling.pulses
+
+    # 冷却结束仍未切换动作：只原地补 up，绝不按左右走回旧触发点
+    waiting = executor.step(portal, _snapshot((250.0, 0.0)), now=2.0)
+    assert not any(key in ("left", "right") for key in waiting.desired_holds)
+    assert any(key == "up" for key, _ms in waiting.pulses)

@@ -9,13 +9,16 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from statistics import median
 from typing import Protocol
 
 from arbiter.arbiter import P0_EMERGENCY, P1_YIELD, Arbiter
@@ -28,24 +31,38 @@ from core.contracts import (
     WorldSnapshot,
 )
 from core.failcodes import FailCode, FailCodeAggregator
+from core.log_throttle import LogThrottle
 from executor.executor import Executor
 from hardware.backend import InputBackend
 from hardware.leonardo_serial import SerialLinkDown
 from perception.bars import read_bar_ratio
 from perception.kinematics_fusion import KinematicsFusionLocator
-from perception.minimap import MinimapScrollTracker
+from perception.minimap import DOT_HOLD_SOURCE, MinimapScrollTracker
 from perception.target_detector import PLAYER_LABELS
+from perception.vision_worker import (
+    FIRST_RESULT_TIMEOUT_SEC,
+    LatestVisionWorker,
+    VisionResult,
+)
 from runtime.blackbox import BlackboxRecorder
+from runtime.timing import begin_high_resolution_timer, end_high_resolution_timer
 from runtime.watchdog import MAX_POLL_INTERVAL_SEC, SafetyWatchdog
 from spatial.calibration import MinimapCalibrator
+from spatial.viewport import (
+    DEFAULT_SCROLL_MARGIN_PX,
+    estimate_player_from_vr_scroll,
+    scroll_search_bounds,
+    visible_world_rect,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_DUMP_COOLDOWN_SEC = 2.0
 DEFAULT_STALE_AFTER_SEC = 1.0
-DEFAULT_STEP_INTERVAL_SEC = 0.03
+DEFAULT_STEP_INTERVAL_SEC = 1.0 / 60.0
 SLOW_STEP_MS = 35.0
 DEFAULT_LOG_DEDUP_SEC = 5.0
+PORTAL_DOT_RESET_WINDOW_SEC = 2.5
 STATS_INTERVAL_SEC = 1.0
 DEFAULT_SUSTAINED_SLOW_SEC = 2.0
 #: 模板识别的玩家锚点是「角色名字标签」：名字在脚下、不随朝向翻转、不随动作变形，
@@ -61,8 +78,34 @@ PLAYER_HUD_EXCLUDE_Y_RATIO = 0.94
 CAMERA_ANCHOR_DEVIATION_WARN_PX = 80.0
 #: 玩家名字标签被遮挡时，最多沿用「上一次识别到的位置」多久（秒）。
 #: 超时必须显式失效并回退降级锚点，绝不无限期拿旧位置假装角色还在那里。
+#: 名字锚点与镜头预测「相对近期中位偏置」的最大允许突跳（像素）：超过即判定锁错目标。
+#: 镜头夹取模型本身有系统偏置（实测 90~105px，随地图位置漂移），传送/瞬移瞬间还会再
+#: 跳 150~190px；名字标签是直接观测（且已过字形身份校验），因此这里只当粗网兜底，
+#: 只拒绝「跳到画面另一处」的候选（怪物名/地名/NPC 名通常相距 200px 以上）。
+PLAYER_ANCHOR_MAX_DEVIATION_PX = 220.0
+#: 连续拒绝上限：镜头推算依赖世界坐标，一旦坐标本身错乱，真实候选会永远被判「突跳」，
+#: 锚点被钉死在错误的镜头推算位置（实测同一条拒绝日志可连续刷屏数十帧）。
+#: 连续这么多帧都判突跳时，改以画面识别为准重锚，并清空偏置统计重新标定。
+PLAYER_ANCHOR_REJECT_RESET_FRAMES = 20
+#: 用于估计系统偏置的滑窗长度与最少样本数（不足时只记录不判断，避免冷启动误杀）
+PLAYER_ANCHOR_BIAS_WINDOW = 60
+PLAYER_ANCHOR_BIAS_MIN_SAMPLES = 15
+#: 瞬移/大跳变重锚后冻结锚点判定的帧数：此时镜头模型滞后，名字锚点才是可信观测
+ANCHOR_REANCHOR_FREEZE_FRAMES = 8
+#: 镜头中心在线自标定的最大修正量（像素）：超过说明标定本身有问题，不允许无限拉偏
+CAMERA_CENTER_OFFSET_LIMIT_PX = 150.0
 PLAYER_ANCHOR_HOLD_SEC = 1.0
 DEFAULT_MAX_SLOW_INTERVAL_SCALE = 8.0
+#: 小地图换算探针打印间隔（秒）：用于复盘滚动配准/黄点量化导致的坐标偏差
+MINIMAP_PROBE_INTERVAL_SEC = 1.0
+#: 小地图观测连续落在"无平台区域"超过该时长，判定为地图缺段并改用观测值
+MINIMAP_OFFMAP_TOLERATE_SEC = 3.0
+#: 黄点距视口边缘小于该像素、且滚动已到上限时，判定为"贴边钳制"，纵轴观测不可信
+DOT_CLAMP_MARGIN_PX = 30.0
+#: 后台视觉结果的时间延迟告警阈值（秒）：超过即告警（帧号落差受抓屏帧率影响，只作参考）
+MAX_VISION_LAG_WARN_SEC = 0.08
+#: 后台视觉结果的最大年龄（秒）：超过即把本帧标记为「视觉陈旧」，绝不假装观测是新的
+MAX_VISION_AGE_SEC = 0.2
 STATS_MAX_SAMPLES = 2048
 LIE_EXIT_CONFIRM_SEC = 0.30
 LIE_EXIT_CONFIRM_FRAMES = 5
@@ -70,6 +113,33 @@ CRITICAL_DUMP_REASONS = frozenset(
     {"emergency_stop", "physical_estop", "serial_disconnect", "fatal_exception"}
 )
 _FAIL_CODE_VALUES = frozenset(code.value for code in FailCode)
+
+
+def format_minimap_probe(
+    frame_box: tuple[int, int, int, int],
+    scroll: tuple[int, int],
+    dot_local: tuple[float, float],
+    raw_world: tuple[float, float],
+    mode: str | None = None,
+    score: float | None = None,
+) -> str:
+    """把一帧小地图换算的关键量格式化成一行，供实机复盘配准/量化偏差。"""
+    x1, y1, x2, y2 = frame_box
+    view_w, view_h = max(0, x2 - x1), max(0, y2 - y1)
+    dot_x, dot_y = dot_local
+    canvas_x = scroll[0] + dot_x
+    canvas_y = scroll[1] + dot_y
+    extra = ""
+    if mode is not None:
+        extra += f" mode={mode}"
+    if score is not None:
+        extra += f" score={float(score):.3f}"
+    return (
+        f"frame_box=({x1},{y1},{x2},{y2}) view=({view_w}x{view_h}) "
+        f"scroll=({scroll[0]},{scroll[1]}) dot_local=({dot_x:.1f},{dot_y:.1f}) "
+        f"canvas=({canvas_x:.1f},{canvas_y:.1f}) "
+        f"raw_world=({raw_world[0]:.1f},{raw_world[1]:.1f})" + extra
+    )
 
 
 class _LieExitConfirmation:
@@ -129,9 +199,16 @@ class _StepStats:
         self._target_sum = 0
         self._target_max = 0
         self._intents: dict[str, int] = {}
+        self._parts_sum: dict[str, float] = {}
+        self._parts_max: dict[str, float] = {}
 
     def record(
-        self, now: float, step_ms: float, target_count: int, intent_type: str
+        self,
+        now: float,
+        step_ms: float,
+        target_count: int,
+        intent_type: str,
+        parts: dict[str, float] | None = None,
     ) -> str | None:
         """记录一帧；窗口满 1 秒时返回聚合摘要，否则返回 None。"""
         timestamp = float(now)
@@ -143,6 +220,9 @@ class _StepStats:
         self._target_sum += int(target_count)
         self._target_max = max(self._target_max, int(target_count))
         self._intents[intent_type] = self._intents.get(intent_type, 0) + 1
+        for name, value in (parts or {}).items():
+            self._parts_sum[name] = self._parts_sum.get(name, 0.0) + float(value)
+            self._parts_max[name] = max(self._parts_max.get(name, 0.0), float(value))
 
         elapsed = timestamp - self._window_start
         if elapsed < self._interval_sec:
@@ -160,10 +240,15 @@ class _StepStats:
         fps = frames / elapsed if elapsed > 0 else 0.0
         intents = ",".join(f"{key}={value}" for key, value in sorted(self._intents.items()))
         target_avg = self._target_sum / frames if frames else 0.0
+        parts = " ".join(
+            f"{name}={self._parts_sum[name] / frames:.1f}/{self._parts_max[name]:.0f}"
+            for name in sorted(self._parts_sum)
+        ) if frames else ""
         return (
             f"运行统计 {elapsed:.1f}s frames={frames} fps={fps:.1f} "
             f"step_ms(avg={avg:.1f} p95={p95:.1f} max={peak:.1f}) "
-            f"targets(avg={target_avg:.1f} max={self._target_max}) intents[{intents}]"
+            f"targets(avg={target_avg:.1f} max={self._target_max}) intents[{intents}] "
+            f"stage_ms(avg/max)[{parts}]"
         )
 
     def _reset(self, now: float) -> None:
@@ -173,6 +258,8 @@ class _StepStats:
         self._target_sum = 0
         self._target_max = 0
         self._intents.clear()
+        self._parts_sum.clear()
+        self._parts_max.clear()
 
 
 class DefaultPerceptionAdapter:
@@ -205,6 +292,8 @@ class DefaultPerceptionAdapter:
         map_bounds: tuple[float, float, float, float] | None = None,
         pixel_scale_x: float = 1.0,
         pixel_scale_y: float = 1.0,
+        stand_check: Callable[[float, float], bool] | None = None,
+        async_vision: bool = False,
     ) -> None:
         if stale_after_sec <= 0:
             raise ValueError(f"帧陈旧阈值必须为正：{stale_after_sec}")
@@ -250,12 +339,77 @@ class DefaultPerceptionAdapter:
         self._anchor_lost_logged = False
         self._bounds_anchor_logged = False
         self._anchor_deviation_logged = False
+        # 偏置恢复提示同样只发一次：避免阈值上下反复导致日志来回刷
+        self._anchor_bias_recovered_logged = False
+        # 名字锚点相对镜头预测的系统偏置滑窗（分轴，只统计镜头未被夹住的轴）
+        self._anchor_bias_x: deque[float] = deque(maxlen=PLAYER_ANCHOR_BIAS_WINDOW)
+        self._anchor_bias_y: deque[float] = deque(maxlen=PLAYER_ANCHOR_BIAS_WINDOW)
+        # 瞬移/换代标记：镜头模型在这些帧之后短暂失真，冻结锚点判定并重建偏置基线
+        self._anchor_jump_marker: tuple[int, int] | None = None
+        self._anchor_freeze_frames = 0
+        self._anchor_reject_streak = 0
+        self._vr_bounds_logged = False
+        self._vr_fallback_logged = False
+        self._probe_logged_at = 0.0
+        self._stand_check = stand_check
+        self._offmap_since: float | None = None
+        self._dot_clamped_prev = False
+        # 黄点宽限计数：感知层已标记陈旧的帧数，仅用于日志/复盘，不参与决策
+        self._dot_hold_frames = 0
+        # 追踪器是否支持背景位移形参：首次调用时探测一次，逐帧不做反射
+        self._tracker_bg_delta_support: bool | None = None
+        self._offmap_logged = False
+        self._stage_ms: dict[str, float] = {}
+        # 后台视觉线程：只由它访问 tracker/scroll_tracker（单属主），主线程只读最新结果。
+        # 关闭时保持为 None，走原来的同步路径，行为与改造前完全一致。
+        self._vision_worker: LatestVisionWorker | None = None
+        if async_vision:
+            self._vision_worker = LatestVisionWorker(
+                self._compute_vision,
+                reset_hook=self._reset_dot_tracking,
+                name="minimap-vision",
+            )
+        self._vision_degraded_logged = False
+        # 每帧路径上的告警一律节流：脱图/配准失败会持续几十帧，逐帧打印会淹掉真实告警
+        self._log = LogThrottle(DEFAULT_LOG_DEDUP_SEC)
+
+    def _log_throttled(
+        self,
+        level: int,
+        key: str,
+        message: str,
+        *args: object,
+        interval_sec: float = DEFAULT_LOG_DEDUP_SEC,
+    ) -> None:
+        """同一 key 在 interval_sec 内最多打印一次，供逐帧路径使用。
+
+        感知阶段每帧都会重试失败项（脱图时滚动配准会连续失败几十帧），
+        直接 `logger.warning` 会以帧率刷屏并拖慢主循环；这里只保留首个事件，
+        保证「现象出现的时刻」可见，同时不牺牲 60 帧预算。
+        """
+        self._log.log(logger, level, key, message, *args, interval_sec=interval_sec)
+
+    @property
+    def last_stage_ms(self) -> dict[str, float]:
+        """上一帧感知各阶段耗时（毫秒）：供主循环定位帧率瓶颈，只读。"""
+        return dict(self._stage_ms)
+
+    def close(self) -> None:
+        """关闭后台视觉线程；未启用时是空操作，可重复调用。"""
+        worker = self._vision_worker
+        if worker is not None:
+            worker.close()
+
+    def _timed(self, name: str, fn, *args, **kwargs):
+        """给感知关键阶段计时：只观测耗时，不改变任何数据或决策。"""
+        return self._time_into(self._stage_ms, name, fn, *args, **kwargs)
 
     def observe(
         self, frame: FramePacket | None, last_holds: frozenset[str], now: float
     ) -> WorldSnapshot:
         if frame is None:
             # 帧缺失：不做预测位移，只按原样输出降级快照并标记冻结，交由 Arbiter 保护
+            self._stage_ms = {}
             self._locator.update(0.0, last_holds)
             return self._build_snapshot(
                 0,
@@ -265,30 +419,76 @@ class DefaultPerceptionAdapter:
                 lie_detected=self._probe_lie(None, now),
             )
 
+        self._stage_ms = {}
+        vision = self._acquire_vision(frame)
+        self._stage_ms.update(vision.stage_ms_dict)
         dt = 0.0
         if self._last_captured_at is not None:
-            dt = max(0.0, float(frame.captured_at) - self._last_captured_at)
-        self._last_captured_at = float(frame.captured_at)
+            dt = max(0.0, float(vision.captured_at) - self._last_captured_at)
+        self._last_captured_at = float(vision.captured_at)
 
-        frame_box = self._locate_frame_box(frame)
-        dot = self._track_player_dot(frame, frame_box)
-        self._read_bars(frame)
+        frame_box = vision.frame_box
+        dot = vision.dot
+        self._apply_vitals(vision, frame)
 
         minimap_pos = None
         map_id = self._map_id
-        if isinstance(dot, DetectionBox):
+        clamped_y = False
+        force_reanchor = False
+        scroll = vision.scroll
+        visible_rect = vision.visible_rect
+        fallback_source: str | None = None
+        frame_meta: dict[str, object] = {}
+        if visible_rect is not None:
+            frame_meta["visible_world_rect"] = visible_rect
+            frame_meta["scroll_offset"] = scroll
+            if self._map_bounds is not None:
+                frame_meta["vr_bounds"] = tuple(self._map_bounds)
+        if self._vision_worker is not None:
+            frame_meta.update(self._vision_meta(frame, vision, float(now)))
+        if vision.bg_delta is not None:
+            frame_meta["bg_delta"] = vision.bg_delta
+        if vision.scroll_score is not None:
+            frame_meta["scroll_score"] = round(float(vision.scroll_score), 3)
+        if vision.scroll_mode is not None:
+            frame_meta["scroll_mode"] = vision.scroll_mode
+        if vision.dot_real_delta is not None:
+            # 真实位移 = Δ黄点 − Δ背景：上层判撞墙/脱困时的独立证据
+            frame_meta["dot_real_delta"] = (
+                round(float(vision.dot_real_delta[0]), 1),
+                round(float(vision.dot_real_delta[1]), 1),
+            )
+        if vision.visual_still is not None:
+            frame_meta["visual_still"] = bool(vision.visual_still)
+
+        dot_held = isinstance(dot, DetectionBox) and dot.source == DOT_HOLD_SOURCE
+        if dot_held:
+            # 黄点短时丢失的宽限期：感知层给的是"陈旧位置"，绝不能当新观测喂给融合层
+            # （会把角色钉在原处），改用运动学预测回灌——既不误入盲区急停，也不伪造观测；
+            # 感知层超限后立即返回 None，届时自动回落到 VR 回退/盲区保护。
+            self._dot_hold_frames += 1
+            frame_meta["dot_stale"] = True
+            frame_meta["dot_hold_frames"] = self._dot_hold_frames
+            if self._locator.initialized:
+                minimap_pos = (self._locator.world_x, self._locator.world_y)
+            else:
+                # 从未有过可信定位时没有"预测"可用，绝不拿 (0,0) 冒充观测
+                frame_meta["dot_hold_no_prior"] = True
+        elif isinstance(dot, DetectionBox):
+            self._dot_hold_frames = 0
             minimap_pos = ((dot.x1 + dot.x2) / 2.0, (dot.y1 + dot.y2) / 2.0)
             if self._calibrator is not None and isinstance(frame_box, DetectionBox):
                 offset_x = minimap_pos[0] - frame_box.x1
                 offset_y = minimap_pos[1] - frame_box.y1
                 if self._scroll_tracker is not None:
-                    viewport = frame.image[
-                        frame_box.y1:frame_box.y2, frame_box.x1:frame_box.x2
-                    ]
-                    scroll = self._scroll_tracker.locate(viewport)
                     if scroll is None:
-                        logger.warning("滚动小地图配准失败，本帧标记脱图")
-                        map_id = ""
+                        # 配准失败只代表「本帧无法定位」，不是「换图」：
+                        # 绝不能把 map_id 清空交给脱图急停（实测过图/遮挡时该窗口可连续 4s 以上，
+                        # 直接踢停整轮长跑）。交给盲区保护按 blind_timeout 统一处置。
+                        self._log_throttled(
+                            logging.WARNING, "minimap_scroll_fail", "滚动小地图配准失败，本帧标记失位"
+                        )
+                        frame_meta["minimap_blind"] = "scroll"
                         minimap_pos = None
                     else:
                         try:
@@ -298,10 +498,119 @@ class DefaultPerceptionAdapter:
                                 current_size=self._scroll_tracker.full_size,
                             )
                         except ValueError as exc:
-                            # 尺寸不符/越界：拒绝喂错误坐标，并把本帧标成脱图交给上层急停
-                            logger.warning("小地图标定失效（%s），本帧标记脱图", exc)
-                            map_id = ""
+                            # 尺寸不符/越界：拒绝喂错误坐标；同样只算失位，不算换图
+                            self._log_throttled(
+                                logging.WARNING,
+                                "minimap_calib_invalid",
+                                "小地图标定失效（%s），本帧标记失位",
+                                exc,
+                            )
+                            frame_meta["minimap_blind"] = "calib"
                             minimap_pos = None
+                        else:
+                            raw_world = minimap_pos
+                            clamped_y = self._is_dot_clamped_y(frame_box, scroll, offset_y)
+                            if clamped_y != self._dot_clamped_prev:
+                                # 钳制状态切换即观测基准换代：禁止跨基准累计"连续一致"证据
+                                self._locator.bump_epoch()
+                                self._dot_clamped_prev = clamped_y
+                                if clamped_y:
+                                    logger.warning(
+                                        "小地图黄点贴边钳制：纵轴观测不可信，改为仅横轴纠偏 "
+                                        "scroll=(%d,%d) dot_local_y=%.1f",
+                                        scroll[0],
+                                        scroll[1],
+                                        offset_y,
+                                    )
+                                else:
+                                    logger.info("小地图黄点离开钳制区：恢复纵轴观测")
+                            if clamped_y:
+                                # 钳制帧的 y 是 UI 假值（实测可偏 125px），只保留横轴
+                                frame_meta["dot_clamped_y"] = True
+                                minimap_pos = (raw_world[0], self._locator.world_y)
+                            elif self._stand_check is not None:
+                                obs_ok = bool(self._stand_check(raw_world[0], raw_world[1]))
+                                pred_ok = bool(
+                                    self._stand_check(
+                                        self._locator.world_x, self._locator.world_y
+                                    )
+                                )
+                                if pred_ok and not obs_ok:
+                                    # 预测在平台上、观测却落在无平台区域：小地图读数不可信
+                                    # （快速下落滚动滞后/黄点被视口边缘钳制），先拒绝该帧。
+                                    # 偏差过大时更可能是换图/真瞬移/地图缺段，不做拦截。
+                                    near_pred = (
+                                        abs(raw_world[0] - self._locator.world_x) <= 200.0
+                                        and abs(raw_world[1] - self._locator.world_y) <= 200.0
+                                    )
+                                    if not near_pred:
+                                        self._offmap_since = None
+                                        self._offmap_logged = False
+                                    elif self._offmap_since is None:
+                                        self._offmap_since = float(now)
+                                    if near_pred and self._offmap_since is not None:
+                                        offmap_sec = float(now) - self._offmap_since
+                                        if offmap_sec < MINIMAP_OFFMAP_TOLERATE_SEC:
+                                            frame_meta["minimap_rejected"] = "off_platform"
+                                            logger.debug(
+                                                "拒绝小地图观测：落在无平台区域 (%.1f, %.1f)，"
+                                                "预测 (%.1f, %.1f) 仍在平台上",
+                                                raw_world[0],
+                                                raw_world[1],
+                                                self._locator.world_x,
+                                                self._locator.world_y,
+                                            )
+                                            # 用预测值回灌，既忽略错误观测又不让定位进入盲区（避免急停）
+                                            minimap_pos = (
+                                                self._locator.world_x,
+                                                self._locator.world_y,
+                                            )
+                                        elif not self._offmap_logged:
+                                            self._offmap_logged = True
+                                            logger.warning(
+                                                "小地图观测连续 %.1fs 落在无平台区域（world=%.1f,%.1f）："
+                                                "疑似地图缺段，改用观测值并请核对地图几何",
+                                                offmap_sec,
+                                                raw_world[0],
+                                                raw_world[1],
+                                            )
+                                            # 已有独立证据（持续时长 + 观测一致），直接重锚，
+                                            # 否则运动学层会把这次大跳变当成可疑瞬跳继续拒绝
+                                            self._locator.reanchor(
+                                                raw_world[0], raw_world[1]
+                                            )
+                                else:
+                                    self._offmap_since = None
+                                    self._offmap_logged = False
+                                    # 观测落在合法平台上 = 独立证据，允许运动学层直接重锚
+                                    force_reanchor = obs_ok
+                            else:
+                                force_reanchor = True
+                            frame_meta["minimap_probe"] = {
+                                "frame_box": (frame_box.x1, frame_box.y1, frame_box.x2, frame_box.y2),
+                                "scroll": scroll,
+                                "dot_local": (round(offset_x, 1), round(offset_y, 1)),
+                                "raw_world": (round(raw_world[0], 1), round(raw_world[1], 1)),
+                                "scroll_mode": vision.scroll_mode,
+                            }
+                            if float(now) - self._probe_logged_at >= MINIMAP_PROBE_INTERVAL_SEC:
+                                self._probe_logged_at = float(now)
+                                logger.info(
+                                    "小地图探针 %s",
+                                    format_minimap_probe(
+                                        (
+                                            frame_box.x1,
+                                            frame_box.y1,
+                                            frame_box.x2,
+                                            frame_box.y2,
+                                        ),
+                                        scroll,
+                                        (offset_x, offset_y),
+                                        raw_world,
+                                        mode=vision.scroll_mode,
+                                        score=vision.scroll_score,
+                                    ),
+                                )
                 else:
                     current_size = (frame_box.x2 - frame_box.x1, frame_box.y2 - frame_box.y1)
                     try:
@@ -309,17 +618,100 @@ class DefaultPerceptionAdapter:
                             offset_x, offset_y, current_size=current_size
                         )
                     except ValueError as exc:
-                        # 尺寸不符/越界：拒绝喂错误坐标，并把本帧标成脱图交给上层急停
-                        logger.warning("小地图标定失效（%s），本帧标记脱图", exc)
-                        map_id = ""
+                        # 尺寸不符/越界：拒绝喂错误坐标；只算失位，不算换图
+                        self._log_throttled(
+                            logging.WARNING,
+                            "minimap_calib_invalid",
+                            "小地图标定失效（%s），本帧标记失位",
+                            exc,
+                        )
+                        frame_meta["minimap_blind"] = "calib"
                         minimap_pos = None
-        self._locator.update(dt, last_holds, minimap_world_pos=minimap_pos)
+        elif (
+            visible_rect is not None
+            and self._map_bounds is not None
+            and self._calibrator is not None
+        ):
+            self._dot_hold_frames = 0
+            # 黄点丢失：用 VR 镜头边界 + 滚动可见窗口做保守回退定位；
+            # 只有未顶到 VR 边界的轴标记为确定，夹边轴不得伪装精确坐标。
+            estimate = estimate_player_from_vr_scroll(
+                visible_rect,
+                tuple(self._map_bounds),
+                (self._locator.world_x, self._locator.world_y),
+                quantization_world=max(
+                    self._calibrator.profile.scale_x,
+                    self._calibrator.profile.scale_y,
+                ),
+            )
+            if estimate.determined_x or estimate.determined_y:
+                fallback_x = (
+                    estimate.x if estimate.determined_x else self._locator.world_x
+                )
+                fallback_y = (
+                    estimate.y if estimate.determined_y else self._locator.world_y
+                )
+                minimap_pos = (fallback_x, fallback_y)
+                fallback_source = estimate.source
+                # VR+滚动窗口回退含独立几何证据（镜头边界/可见窗口），允许直接重锚
+                force_reanchor = True
+                frame_meta["loc_fallback"] = estimate.source
+                frame_meta["vr_fallback_uncertainty"] = (
+                    estimate.uncertainty_x,
+                    estimate.uncertainty_y,
+                )
+                frame_meta["vr_camera_clamped"] = (
+                    estimate.camera_clamped_x,
+                    estimate.camera_clamped_y,
+                )
+                if not self._vr_fallback_logged:
+                    logger.warning(
+                        "黄点丢失，使用 VR+滚动窗口回退定位：x确定=%s y确定=%s "
+                        "不确定度=(%.1f,%.1f) 镜头夹边=(%s,%s)",
+                        estimate.determined_x,
+                        estimate.determined_y,
+                        estimate.uncertainty_x,
+                        estimate.uncertainty_y,
+                        estimate.camera_clamped_x,
+                        estimate.camera_clamped_y,
+                    )
+                    self._vr_fallback_logged = True
+            elif self._vr_fallback_logged:
+                logger.info("VR 回退定位不可用（镜头轴信息不足），恢复盲区保护")
+                self._vr_fallback_logged = False
+        if isinstance(dot, DetectionBox) and self._vr_fallback_logged:
+            self._vr_fallback_logged = False
+        self._timed(
+            "fusion",
+            self._locator.update,
+            dt,
+            last_holds,
+            minimap_world_pos=minimap_pos,
+            minimap_y_valid=not clamped_y,
+            minimap_force_reanchor=bool(force_reanchor and not clamped_y),
+        )
+
+        # L3：换代/大跳变重锚后镜头模型短暂失真，冻结锚点判定并重建偏置基线
+        jump_marker = (
+            int(getattr(self._locator, "observation_epoch", 0)),
+            int(getattr(self._locator, "reanchor_count", 0)),
+        )
+        if jump_marker != self._anchor_jump_marker:
+            if self._anchor_jump_marker is not None:
+                self._anchor_freeze_frames = ANCHOR_REANCHOR_FREEZE_FRAMES
+                self._anchor_bias_x.clear()
+                self._anchor_bias_y.clear()
+                logger.info(
+                    "定位换代或大跳变重锚：冻结锚点判定 %d 帧并重建偏置基线",
+                    ANCHOR_REANCHOR_FREEZE_FRAMES,
+                )
+            self._anchor_jump_marker = jump_marker
 
         stale = bool(frame.is_black) or (
             frame.captured_at > 0.0
             and (float(now) - float(frame.captured_at)) > self._stale_after_sec
         )
-        targets = self._detect_targets(frame)
+        targets = self._timed("targets", self._detect_targets, frame)
         return self._build_snapshot(
             frame.frame_seq,
             float(frame.captured_at),
@@ -328,10 +720,197 @@ class DefaultPerceptionAdapter:
             map_id=map_id,
             targets=targets,
             lie_detected=self._probe_lie(frame, now),
-            player_box=self._player_anchor(targets, frame, float(now)),
+            player_box=self._timed("anchor", self._player_anchor, targets, frame, float(now)),
+            meta_extra=frame_meta,
+            fallback_source=fallback_source,
+            extrapolate_sec=self._vision_extrapolate_sec(vision, float(now)),
+            last_holds=last_holds,
         )
 
+    # ---------------- 视觉取数：后台优先，同步兜底 ----------------
+
+    def _acquire_vision(self, frame: FramePacket) -> VisionResult:
+        """取本帧视觉结果：后台线程优先，不可用时同步计算（铁律 4：不静默沿用旧值）。
+
+        后台线程与同步路径**不会并发**：只有确认线程已报废（`error` 非空，线程已退出）
+        才回落到同步计算，避免两个线程同时改 tracker/scroll_tracker 的内部状态。
+        """
+        worker = self._vision_worker
+        if worker is None:
+            return self._compute_vision(frame)
+        worker.submit(frame)
+        result = worker.latest()
+        if result is None and not worker.is_degraded:
+            # 启动首帧：短暂等一次结果，保证第一帧就有完整观测
+            result = worker.wait_first(FIRST_RESULT_TIMEOUT_SEC)
+        if result is not None:
+            return result
+        if worker.is_degraded:
+            if not self._vision_degraded_logged:
+                logger.error(
+                    "后台视觉线程已失效（%s），本会话回退同步感知（主循环步长会变长）",
+                    worker.error,
+                )
+                self._vision_degraded_logged = True
+            return self._compute_vision(frame)
+        # 线程还活着但从未产出结果：显式标记视觉不可用，输出空观测进入盲区保护，
+        # 绝不拿上一次的旧结果假装还有本帧观测。
+        self._log_throttled(
+            logging.WARNING,
+            "vision_no_result",
+            "后台视觉尚无任何结果，本帧视觉观测置空（进入盲区保护）",
+        )
+        return VisionResult(
+            frame_seq=int(frame.frame_seq),
+            captured_at=float(frame.captured_at),
+            computed_at=time.monotonic(),
+        )
+
+    def _vision_meta(
+        self, frame: FramePacket, vision: VisionResult, now: float
+    ) -> dict[str, object]:
+        """记录后台视觉的延迟信息：既用于复盘帧率，也用于上层判断观测新鲜度。
+
+        判定只用时间延迟：`frame_seq` 由抓屏线程推进，抓屏快于主循环时帧号落差会被放大，
+        拿它做阈值会把正常延迟误判成异常。
+        """
+        lag_sec = max(0.0, now - float(vision.captured_at))
+        lag_frames = max(0, int(frame.frame_seq) - int(vision.frame_seq))
+        meta: dict[str, object] = {"perceive_lag_ms": round(lag_sec * 1000.0, 1)}
+        if lag_frames:
+            meta["vision_lag_frames"] = lag_frames
+        if lag_sec > MAX_VISION_AGE_SEC:
+            meta["vision_stale"] = True
+            self._log_vision_lag(lag_sec, lag_frames, vision)
+        elif lag_sec > MAX_VISION_LAG_WARN_SEC:
+            self._log_vision_lag(lag_sec, lag_frames, vision)
+        return meta
+
+    def _log_vision_lag(
+        self, lag_sec: float, lag_frames: int, vision: VisionResult
+    ) -> None:
+        self._log_throttled(
+            logging.WARNING,
+            "vision_lag",
+            "后台视觉落后 %d 帧 / %.0fms（结果帧 seq=%d，视觉耗时 %.1fms）："
+            "主循环仍按该结果推进，请检查视觉线程是否被抢占",
+            lag_frames,
+            lag_sec * 1000.0,
+            vision.frame_seq,
+            (vision.computed_at - vision.captured_at) * 1000.0,
+        )
+
+    def _vision_extrapolate_sec(self, vision: VisionResult, now: float) -> float:
+        """延迟补偿时长：只在启用后台视觉时生效，把坐标外推到 `now` 时刻。"""
+        if self._vision_worker is None:
+            return 0.0
+        return max(0.0, now - float(vision.captured_at))
+
+    def _compute_vision(self, frame: FramePacket) -> VisionResult:
+        """纯视觉计算：只读帧与标定，不读写任何跨帧判定状态。
+
+        既可在后台线程执行，也可在同步兜底路径执行；两条路共用同一份实现，
+        保证「并行」与「串行」产出的观测完全一致。
+        """
+        stage: dict[str, float] = {}
+        frame_box = self._time_into(stage, "mm_frame", self._locate_frame_box, frame)
+        # 背景位移是"上一帧"被采纳的结果：本帧的黄点鉴伪只能用已知证据，不能自证
+        bg_delta = self._background_delta()
+        dot = self._time_into(stage, "mm_dot", self._track_player_dot, frame, frame_box, bg_delta)
+        hp, mp = self._time_into(stage, "bars", self._read_bars_raw, frame)
+
+        view_size: tuple[int, int] | None = None
+        scroll: tuple[int, int] | None = None
+        visible_rect: tuple[float, float, float, float] | None = None
+        if (
+            self._calibrator is not None
+            and self._scroll_tracker is not None
+            and isinstance(frame_box, DetectionBox)
+        ):
+            viewport = frame.image[frame_box.y1:frame_box.y2, frame_box.x1:frame_box.x2]
+            if viewport.size:
+                view_size = (int(viewport.shape[1]), int(viewport.shape[0]))
+            search_bounds: tuple[int, int, int, int] | None = None
+            if view_size is not None and self._map_bounds is not None:
+                try:
+                    search_bounds = scroll_search_bounds(
+                        self._calibrator.profile,
+                        tuple(self._map_bounds),
+                        view_size,
+                        margin_px=DEFAULT_SCROLL_MARGIN_PX,
+                    )
+                except ValueError as exc:
+                    if not self._vr_bounds_logged:
+                        logger.warning("VR 约束滚动范围失败（%s），退回无约束配准", exc)
+                        self._vr_bounds_logged = True
+            scroll = self._time_into(
+                stage,
+                "mm_scroll",
+                self._scroll_tracker.locate,
+                viewport,
+                search_bounds=search_bounds,
+            )
+            if scroll is not None and view_size is not None:
+                try:
+                    visible_rect = self._calibrator.rect_pixel_to_world(
+                        scroll[0], scroll[1], view_size[0], view_size[1]
+                    )
+                except ValueError as exc:
+                    logger.warning("滚动小地图可见区域换算失败：%s", exc)
+                    visible_rect = None
+
+        return VisionResult(
+            frame_seq=int(frame.frame_seq),
+            captured_at=float(frame.captured_at),
+            computed_at=time.monotonic(),
+            frame_box=frame_box,
+            view_size=view_size,
+            scroll=scroll,
+            visible_rect=visible_rect,
+            dot=dot,
+            hp_ratio=hp,
+            mp_ratio=mp,
+            stage_ms=tuple(stage.items()),
+            bg_delta=bg_delta,
+            scroll_score=getattr(self._scroll_tracker, "last_match_score", None),
+            scroll_mode=getattr(self._scroll_tracker, "last_match_mode", None),
+            dot_real_delta=getattr(self._tracker, "last_real_delta", None),
+            visual_still=getattr(self._tracker, "last_visual_still", None),
+        )
+
+    def _background_delta(self) -> tuple[int, int] | None:
+        """上一帧被采纳的背景平移量（独立位移源）；无滚动配准器时为 None。"""
+        if self._scroll_tracker is None:
+            return None
+        delta = getattr(self._scroll_tracker, "displacement", None)
+        if not isinstance(delta, tuple) or len(delta) != 2:
+            return None
+        return (int(delta[0]), int(delta[1]))
+
+    @staticmethod
+    def _time_into(stage: dict[str, float], name: str, fn, *args, **kwargs):
+        """把阶段耗时写进调用方给的局部字典，避免后台线程改主线程的 stats 字典。"""
+        started = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            stage[name] = (time.perf_counter() - started) * 1000.0
+
     # ---------------- 感知串联 ----------------
+
+    def reset_minimap_dot_tracking(self) -> None:
+        """供传送门过图后调用：清空黄点旧模板，避免旧位置附近的黄色装饰把追踪器锁死。"""
+        worker = self._vision_worker
+        if worker is not None:
+            # 追踪器状态归后台线程所有：只能由它自己清，绝不能跨线程改
+            worker.request_reset()
+            return
+        self._reset_dot_tracking()
+
+    def _reset_dot_tracking(self) -> None:
+        reset = getattr(self._tracker, "reset_dot", None)
+        if callable(reset):
+            reset()
 
     def _locate_frame_box(self, frame: FramePacket) -> DetectionBox | None:
         detect = getattr(self._tracker, "detect", None)
@@ -340,11 +919,20 @@ class DefaultPerceptionAdapter:
         return detect(frame)
 
     def _track_player_dot(
-        self, frame: FramePacket, frame_box: DetectionBox | None
+        self,
+        frame: FramePacket,
+        frame_box: DetectionBox | None,
+        bg_delta: tuple[int, int] | None = None,
     ) -> DetectionBox | None:
+        """追踪玩家黄点；支持背景位移的追踪器会额外拿到独立位移证据。
+
+        `bg_delta` 只用于剔除"随背景滚动"的装饰物与解算真实位移，
+        追踪器不支持该参数时按原样调用，行为与改造前完全一致。
+        """
         update = getattr(self._tracker, "update", None)
         if not callable(update):
             return None
+        accepts_bg = self._tracker_accepts_bg_delta(update)
         if isinstance(frame_box, DetectionBox):
             roi = (
                 frame_box.x1,
@@ -352,42 +940,85 @@ class DefaultPerceptionAdapter:
                 frame_box.x2 - frame_box.x1,
                 frame_box.y2 - frame_box.y1,
             )
+            if accepts_bg:
+                return update(frame, roi=roi, bg_delta=bg_delta)
             return update(frame, roi=roi)
+        if accepts_bg:
+            return update(frame, bg_delta=bg_delta)
         return update(frame)
 
-    def _read_bars(self, frame: FramePacket) -> None:
-        """优先按 ROI + HSV 直读血蓝条；未配置时才走 bars.read(frame) 兼容路径。
+    def _tracker_accepts_bg_delta(self, update: object) -> bool:
+        """探测追踪器是否支持 bg_delta 形参（只探测一次，逐帧调用不做反射）。"""
+        supported = self._tracker_bg_delta_support
+        if supported is None:
+            try:
+                parameters = inspect.signature(update).parameters
+            except (TypeError, ValueError):
+                supported = False
+            else:
+                supported = "bg_delta" in parameters
+            self._tracker_bg_delta_support = supported
+        return supported
 
-        血条读不到一律显式标成「血量未知」并输出 -1.0，绝不沿用旧值假装满血。
+    def _is_dot_clamped_y(
+        self,
+        frame_box: DetectionBox,
+        scroll: tuple[int, int] | None,
+        dot_offset_y: float,
+    ) -> bool:
+        """判定黄点纵轴是否被小地图视口边缘钳制。
+
+        游戏在地图底部时不允许黄点跑出边框，会把它压在窗口顶部固定像素处；
+        此时纵轴读数恒定偏高（实测 125px），必须停用纵轴观测。
+        """
+        if scroll is None or self._scroll_tracker is None:
+            return False
+        full_h = int(self._scroll_tracker.full_size[1])
+        view_h = int(frame_box.y2 - frame_box.y1)
+        max_scroll_y = max(0, full_h - view_h)
+        return bool(
+            dot_offset_y <= DOT_CLAMP_MARGIN_PX and scroll[1] >= max_scroll_y - 1
+        )
+
+    def _read_bars_raw(
+        self, frame: FramePacket
+    ) -> tuple[float | None, float | None]:
+        """读出血蓝原始比例（纯函数，可在后台线程执行，不碰任何跨帧状态）。
+
+        优先按 ROI + HSV 直读；未配置时才走 `bars.read(frame)` 兼容路径。
+        读不到一律返回 None，由主线程显式标成「未知」，绝不返回猜测值。
         """
         configured = False
+        hp: float | None = None
+        mp: float | None = None
         if self._hp_roi is not None and self._hp_hsv_range is not None:
             configured = True
             hp = read_bar_ratio(frame, self._hp_roi, self._hp_hsv_range)
-            self._update_hp_state(hp, frame=frame)
         if self._mp_roi is not None and self._mp_hsv_range is not None:
             configured = True
             mp = read_bar_ratio(frame, self._mp_roi, self._mp_hsv_range)
-            if mp is None:
-                logger.debug("本帧蓝条读取失效，沿用上一帧 mp=%.2f", self._last_mp)
-            else:
-                self._last_mp = min(1.0, max(0.0, float(mp)))
         if configured:
-            return
+            return hp, mp
 
         reader = getattr(self._bars, "read", None)
         if not callable(reader):
             logger.debug("血蓝检测器缺少 read(frame) 接口，标记血量未知")
-            self._update_hp_state(None, frame=frame)
-            return
+            return None, None
         result = reader(frame)
         if result is None:
-            logger.debug("本帧血蓝读取失效，标记血量未知（上一帧 mp=%.2f）", self._last_mp)
-            self._update_hp_state(None, frame=frame)
-            return
-        hp, mp = float(result[0]), float(result[1])
-        self._update_hp_state(hp, frame=frame)
-        self._last_mp = min(1.0, max(0.0, mp))
+            return None, None
+        return float(result[0]), float(result[1])
+
+    def _apply_vitals(self, vision: VisionResult, frame: FramePacket) -> None:
+        """把视觉线程读到的血蓝应用到本层状态（跨帧状态只允许主线程改）。
+
+        血条读不到一律显式标成「血量未知」并输出 -1.0，绝不沿用旧值假装满血。
+        """
+        self._update_hp_state(vision.hp_ratio, frame=frame)
+        if vision.mp_ratio is None:
+            logger.debug("本帧蓝条读取失效，沿用上一帧 mp=%.2f", self._last_mp)
+        else:
+            self._last_mp = min(1.0, max(0.0, float(vision.mp_ratio)))
 
     def _update_hp_state(
         self, hp: float | None, frame: FramePacket | None = None
@@ -424,12 +1055,37 @@ class DefaultPerceptionAdapter:
         logger.debug("识别到目标数量 targets=%d", len(boxes))
         return boxes
 
-    def _predicted_player_center(self, frame: FramePacket) -> tuple[float, float] | None:
+    def _camera_center_offset(self) -> tuple[float, float]:
+        """镜头中心的在线自标定（L2）。
+
+        名字锚点是直接观测且已过字形校验，镜头夹取模型若与它长期存在稳定偏差，
+        说明模型的视口中心与实际渲染不一致（实测 dx≈82px）。这里把偏差中位数
+        作为模型修正量，让镜头预测贴合实测，而不是让正确的锚点去迁就模型。
+        """
+        offset_x = 0.0
+        offset_y = 0.0
+        if len(self._anchor_bias_x) >= PLAYER_ANCHOR_BIAS_MIN_SAMPLES:
+            offset_x = max(
+                -CAMERA_CENTER_OFFSET_LIMIT_PX,
+                min(CAMERA_CENTER_OFFSET_LIMIT_PX, median(self._anchor_bias_x)),
+            )
+        if len(self._anchor_bias_y) >= PLAYER_ANCHOR_BIAS_MIN_SAMPLES:
+            offset_y = max(
+                -CAMERA_CENTER_OFFSET_LIMIT_PX,
+                min(CAMERA_CENTER_OFFSET_LIMIT_PX, median(self._anchor_bias_y)),
+            )
+        return offset_x, offset_y
+
+    def _predicted_player_center(
+        self, frame: FramePacket, *, calibrated: bool = True
+    ) -> tuple[float, float] | None:
         """用地图边界 + 当前世界坐标推算角色在画面里的像素位置（镜头夹取模型）。
 
         镜头跟随角色，但到地图边缘会被夹住：镜头左/上边界 = clamp(角色世界坐标 - 半屏, 边界)。
         世界坐标来自小地图黄点 + 标定（或运动学融合），不依赖主画面角色识别。
         没有地图边界或帧尺寸非法时返回 None，由上层退回旧的降级路径。
+        calibrated=False 返回未加自标定修正的原始模型值：偏置统计必须以它为基准，
+        否则「校准 → 残差归零 → 校准回退」会自我振荡。
         """
         bounds = self._map_bounds
         if bounds is None:
@@ -454,9 +1110,47 @@ class DefaultPerceptionAdapter:
                 max(self._locator.world_y - screen_h / 2.0, min_y),
                 max_y - screen_h,
             )
-        screen_x = (self._locator.world_x - camera_left) / self._pixel_scale_x
-        screen_y = (self._locator.world_y - camera_top) / self._pixel_scale_y
+        offset_x, offset_y = self._camera_center_offset() if calibrated else (0.0, 0.0)
+        screen_x = (self._locator.world_x - camera_left) / self._pixel_scale_x + offset_x
+        screen_y = (self._locator.world_y - camera_top) / self._pixel_scale_y + offset_y
         return screen_x, screen_y
+
+    def _camera_follow_axes(self, frame: FramePacket) -> tuple[bool, bool]:
+        """返回镜头在该轴上是否「跟随角色」（未被地图边界夹住）。
+
+        只有未被夹住时，角色在画面里才真的位于视口中心，`_predicted_player_center`
+        的推算才可信；一旦夹住，游戏实际留边与地图边界并不一致，预测会整体偏上百像素，
+        此时该轴不能用来否决名字模板锚点。
+        """
+        bounds = self._map_bounds
+        if bounds is None:
+            return False, False
+        height, width = frame.image.shape[:2]
+        if width <= 0 or height <= 0:
+            return False, False
+        min_x, min_y, max_x, max_y = bounds
+        screen_w = width * self._pixel_scale_x
+        screen_h = height * self._pixel_scale_y
+        free_x = max_x - min_x > screen_w and (
+            min_x + screen_w / 2.0 <= self._locator.world_x <= max_x - screen_w / 2.0
+        )
+        free_y = max_y - min_y > screen_h and (
+            min_y + screen_h / 2.0 <= self._locator.world_y <= max_y - screen_h / 2.0
+        )
+        return free_x, free_y
+
+    @staticmethod
+    def _anchored_box(box: DetectionBox) -> DetectionBox:
+        """名字标签框按固定偏移换算成角色本体位置；非模板来源保持原样。"""
+        if not box.source.startswith("template"):
+            return box
+        return replace(
+            box,
+            x1=box.x1 + PLAYER_NAME_TAG_OFFSET_X,
+            x2=box.x2 + PLAYER_NAME_TAG_OFFSET_X,
+            y1=box.y1 + PLAYER_NAME_TAG_OFFSET_Y,
+            y2=box.y2 + PLAYER_NAME_TAG_OFFSET_Y,
+        )
 
     def _player_anchor(
         self, targets: tuple[DetectionBox, ...], frame: FramePacket, now: float
@@ -471,53 +1165,181 @@ class DefaultPerceptionAdapter:
         一个怪框都没有且没有缓存时返回 None，让上层放弃换算而不是猜坐标。
         """
         height, width = frame.image.shape[:2]
+        anchor = self._template_anchor(targets, frame, width, height)
+        if anchor is not None:
+            self._remember_anchor(anchor, now)
+            return anchor
+        return self._fallback_anchor(targets, frame, width, height, now)
+
+    def _template_anchor(
+        self,
+        targets: tuple[DetectionBox, ...],
+        frame: FramePacket,
+        width: int,
+        height: int,
+    ) -> DetectionBox | None:
+        """在模板识别结果中挑出玩家名字锚点；无候选或候选不可信时返回 None。"""
         players = [
             box
             for box in targets
             if box.label in PLAYER_LABELS
             and not self._is_hud_name_candidate(box, width, height)
         ]
-        if players:
-            box = max(players, key=lambda item: (item.x2 - item.x1) * (item.y2 - item.y1))
-            anchor = box
-            # template 是名字标签首帧识别，template_track 是后续局部续命，两者都还是「名字框」
-            if box.source.startswith("template"):
-                anchor = replace(
-                    box,
-                    x1=box.x1 + PLAYER_NAME_TAG_OFFSET_X,
-                    x2=box.x2 + PLAYER_NAME_TAG_OFFSET_X,
-                    y1=box.y1 + PLAYER_NAME_TAG_OFFSET_Y,
-                    y2=box.y2 + PLAYER_NAME_TAG_OFFSET_Y,
-                )
-            predicted = self._predicted_player_center(frame)
-            if predicted is not None:
-                anchor_cx = (anchor.x1 + anchor.x2) / 2.0
-                anchor_cy = (anchor.y1 + anchor.y2) / 2.0
-                deviation = math.hypot(anchor_cx - predicted[0], anchor_cy - predicted[1])
-                if deviation > CAMERA_ANCHOR_DEVIATION_WARN_PX:
-                    if not self._anchor_deviation_logged:
-                        logger.warning(
-                            "玩家锚点与地图边界预测偏差 %.0fpx（模板=(%.0f,%.0f) 预测=(%.0f,%.0f)）："
-                            "请检查小地图标定、地图边界或 pixel_scale 是否与游戏一致",
-                            deviation,
-                            anchor_cx,
-                            anchor_cy,
-                            predicted[0],
-                            predicted[1],
-                        )
-                        self._anchor_deviation_logged = True
-                elif self._anchor_deviation_logged:
-                    logger.info("玩家锚点与地图边界预测已重新对齐（偏差 %.0fpx）", deviation)
-                    self._anchor_deviation_logged = False
-            self._anchor_box = anchor
-            self._anchor_seen_at = float(now)
-            if self._anchor_hold_logged or self._anchor_lost_logged or self._bounds_anchor_logged:
-                logger.info("玩家锚点已恢复实时识别")
-            self._anchor_hold_logged = False
-            self._anchor_lost_logged = False
-            self._bounds_anchor_logged = False
-            return anchor
+        if not players:
+            return None
+        # 偏置统计必须以「未自标定」的原始镜头模型为基准，否则校准会自我振荡
+        predicted = self._predicted_player_center(frame, calibrated=False)
+        if predicted is None:
+            return self._anchored_box(players[0])
+        kept, has_prediction = self._filter_anchor_candidates(players, frame, predicted)
+        if not kept:
+            return None
+        if has_prediction:
+            self._warn_anchor_bias()
+        return self._anchored_box(kept[0])
 
+    def _filter_anchor_candidates(
+        self,
+        players: list[DetectionBox],
+        frame: FramePacket,
+        predicted: tuple[float, float],
+    ) -> tuple[list[DetectionBox], bool]:
+        """按「相对近期偏置的突跳」筛掉锁错的名字候选，返回保留候选与可信度。
+
+        镜头夹取模型本身带系统偏置（实测贴地图边时 90~105px，随位置缓慢漂移），
+        所以不能拿「候选与预测的绝对偏差」判锁错：先按可信轴统计中位偏置，
+        只有相对该偏置的突跳才说明模板跳到了别的名字标签上。
+        """
+        free_x, free_y = self._camera_follow_axes(frame)
+        frozen = self._anchor_freeze_frames > 0
+        if frozen:
+            self._anchor_freeze_frames -= 1
+        has_prediction = (free_x or free_y) and not frozen
+
+        def _anchor_delta(item: DetectionBox) -> tuple[float, float]:
+            cand = self._anchored_box(item)
+            dx = (cand.x1 + cand.x2) / 2.0 - predicted[0] if free_x else 0.0
+            dy = (cand.y1 + cand.y2) / 2.0 - predicted[1] if free_y else 0.0
+            return dx, dy
+
+        def _bias_residual(dx: float, dy: float) -> float:
+            if free_x and len(self._anchor_bias_x) >= PLAYER_ANCHOR_BIAS_MIN_SAMPLES:
+                dx -= median(self._anchor_bias_x)
+            if free_y and len(self._anchor_bias_y) >= PLAYER_ANCHOR_BIAS_MIN_SAMPLES:
+                dy -= median(self._anchor_bias_y)
+            return math.hypot(dx, dy) if has_prediction else 0.0
+
+        nearest = min(players, key=lambda item: _bias_residual(*_anchor_delta(item)))
+        dx, dy = _anchor_delta(nearest)
+        residual = _bias_residual(dx, dy)
+        if has_prediction and residual > PLAYER_ANCHOR_MAX_DEVIATION_PX:
+            self._anchor_reject_streak += 1
+            if self._anchor_reject_streak < PLAYER_ANCHOR_REJECT_RESET_FRAMES:
+                self._warn_anchor_jump(nearest, predicted, residual, free_x, free_y)
+                return [], has_prediction
+            # 连续拒绝：镜头推算是「世界坐标的函数」，坐标本身错乱时真实候选永远过不了门限，
+            # 锚点会被钉死在错误的推算位置。此时改以画面识别为准重锚，并清空偏置统计。
+            logger.warning(
+                "玩家锚点连续 %d 帧被判突跳（残差 %.0fpx）：改以画面识别为准重锚，"
+                "清空偏置统计重新标定 候选=(%.0f,%.0f) 预测=(%.0f,%.0f)",
+                self._anchor_reject_streak,
+                residual,
+                (self._anchored_box(nearest).x1 + self._anchored_box(nearest).x2) / 2.0,
+                (self._anchored_box(nearest).y1 + self._anchored_box(nearest).y2) / 2.0,
+                predicted[0],
+                predicted[1],
+            )
+            self._anchor_reject_streak = 0
+            self._anchor_bias_x.clear()
+            self._anchor_bias_y.clear()
+        else:
+            self._anchor_reject_streak = 0
+        if free_x:
+            self._anchor_bias_x.append(dx)
+        if free_y:
+            self._anchor_bias_y.append(dy)
+        return [nearest], has_prediction
+
+    def _warn_anchor_jump(
+        self,
+        nearest: DetectionBox,
+        predicted: tuple[float, float],
+        residual: float,
+        free_x: bool,
+        free_y: bool,
+    ) -> None:
+        """模板锚点相对近期偏置突跳时显式告警并说明放弃了哪个候选。"""
+        rejected = self._anchored_box(nearest)
+        logger.warning(
+            "玩家锚点候选相对近期偏置突跳 %.0fpx（阈值 %.0f，可信轴 x=%s y=%s），"
+            "拒绝该候选并改用镜头推算：候选=(%.0f,%.0f) 预测=(%.0f,%.0f) "
+            "原始框=(%.0f,%.0f,%.0f,%.0f)",
+            residual,
+            PLAYER_ANCHOR_MAX_DEVIATION_PX,
+            free_x,
+            free_y,
+            (rejected.x1 + rejected.x2) / 2.0,
+            (rejected.y1 + rejected.y2) / 2.0,
+            predicted[0],
+            predicted[1],
+            nearest.x1,
+            nearest.y1,
+            nearest.x2,
+            nearest.y2,
+        )
+
+    def _warn_anchor_bias(self) -> None:
+        """名字锚点与镜头预测的稳定偏置提示（每会话最多各一条，避免刷屏）。"""
+        bias_x = (
+            median(self._anchor_bias_x)
+            if len(self._anchor_bias_x) >= PLAYER_ANCHOR_BIAS_MIN_SAMPLES
+            else 0.0
+        )
+        bias_y = (
+            median(self._anchor_bias_y)
+            if len(self._anchor_bias_y) >= PLAYER_ANCHOR_BIAS_MIN_SAMPLES
+            else 0.0
+        )
+        if max(abs(bias_x), abs(bias_y)) > CAMERA_ANCHOR_DEVIATION_WARN_PX:
+            # 偏置会随地图位置缓慢漂移并反复跨过阈值；这里只做「每会话一次」的
+            # 标定提示，否则会变成每分钟数条的刷屏告警，把真正的问题淹掉。
+            if not self._anchor_deviation_logged:
+                logger.warning(
+                    "名字锚点与镜头预测存在稳定偏置 (dx=%.0f,dy=%.0f)px："
+                    "请检查地图边界/VR 夹取范围或 pixel_scale；"
+                    "已按偏置做相对判定，本会话不再重复提示",
+                    bias_x,
+                    bias_y,
+                )
+                self._anchor_deviation_logged = True
+        elif not self._anchor_bias_recovered_logged:
+            logger.info(
+                "名字锚点与镜头预测偏置处于可接受范围 (dx=%.0f,dy=%.0f)px，"
+                "本会话偏置提示已关闭",
+                bias_x,
+                bias_y,
+            )
+            self._anchor_bias_recovered_logged = True
+
+    def _remember_anchor(self, anchor: DetectionBox, now: float) -> None:
+        """记下本次可信锚点，并复位降级期的告警状态。"""
+        self._anchor_box = anchor
+        self._anchor_seen_at = float(now)
+        if self._anchor_hold_logged or self._anchor_lost_logged or self._bounds_anchor_logged:
+            logger.info("玩家锚点已恢复实时识别")
+        self._anchor_hold_logged = False
+        self._anchor_lost_logged = False
+        self._bounds_anchor_logged = False
+
+    def _fallback_anchor(
+        self,
+        targets: tuple[DetectionBox, ...],
+        frame: FramePacket,
+        width: int,
+        height: int,
+        now: float,
+    ) -> DetectionBox | None:
+        """名字锚点不可用时的降级链：镜头推算 → 惯性续接 → 画面中心。"""
         predicted = self._predicted_player_center(frame)
         if predicted is not None:
             if not targets:
@@ -620,25 +1442,37 @@ class DefaultPerceptionAdapter:
         targets: tuple[DetectionBox, ...] = (),
         lie_detected: bool = False,
         player_box: DetectionBox | None = None,
+        meta_extra: dict[str, object] | None = None,
+        fallback_source: str | None = None,
+        extrapolate_sec: float = 0.0,
+        last_holds: frozenset[str] = frozenset(),
     ) -> WorldSnapshot:
         locator = self._locator
-        if dot is not None:
+        if fallback_source is not None:
+            loc_source = fallback_source
+        elif dot is not None:
             loc_source = str(dot.source)
         elif locator.is_blind:
             loc_source = "blind"
         else:
             loc_source = "kinematics"
-        meta: dict[str, object] = {}
+        meta: dict[str, object] = dict(meta_extra) if meta_extra else {}
         if not self._hp_known:
             meta["hp_unknown"] = True
         if stale:
             meta["fail_code"] = FailCode.FRAME_STALE.value
+        # 感知结果来自 captured_at 时刻的帧，裁决发生在 now：把坐标按当前按键与速度外推到 now，
+        # 否则流水线延迟会直接变成裁决侧的坐标滞后（大步长/慢视觉时可达几十像素）。
+        world_x, world_y = float(locator.world_x), float(locator.world_y)
+        if extrapolate_sec > 0.0:
+            world_x, world_y = locator.preview_position(extrapolate_sec, last_holds)
+            meta["extrapolate_ms"] = round(float(extrapolate_sec) * 1000.0, 1)
         return WorldSnapshot(
             frame_seq=int(frame_seq),
             captured_at=float(captured_at),
             map_id=self._map_id if map_id is None else map_id,
-            world_x=float(locator.world_x),
-            world_y=float(locator.world_y),
+            world_x=float(world_x),
+            world_y=float(world_y),
             vx=float(locator.vx),
             vy=float(locator.vy),
             loc_source=loc_source,
@@ -683,17 +1517,21 @@ class BotRunner:
         slow_step_ms: float = SLOW_STEP_MS,
         sustained_slow_sec: float = DEFAULT_SUSTAINED_SLOW_SEC,
         max_slow_interval_scale: float = DEFAULT_MAX_SLOW_INTERVAL_SCALE,
+        target_step_interval_sec: float = DEFAULT_STEP_INTERVAL_SEC,
     ) -> None:
         if dump_cooldown_sec < 0:
             raise ValueError(f"黑匣子落盘冷却不得为负：{dump_cooldown_sec}")
         if slow_step_ms <= 0:
             raise ValueError(f"慢帧阈值必须为正：{slow_step_ms}")
+        if target_step_interval_sec <= 0:
+            raise ValueError(f"目标步长必须为正：{target_step_interval_sec}")
         if sustained_slow_sec <= 0:
             raise ValueError(f"持续慢帧判定时长必须为正：{sustained_slow_sec}")
         if max_slow_interval_scale < 1.0:
             raise ValueError(f"降频倍率上限不得小于 1：{max_slow_interval_scale}")
 
         self._frame_source = frame_source
+        self._target_step_interval_sec = float(target_step_interval_sec)
         self._arbiter = arbiter
         self._executor = executor
         self._backend = backend
@@ -720,7 +1558,7 @@ class BotRunner:
         )
         self._last_periodic_dump_at: float | None = None
         self._waiting_window = False
-        self._log_dedup_at: dict[str, float] = {}
+        self._log = LogThrottle(DEFAULT_LOG_DEDUP_SEC)
         self._map_id = map_id
         self._dump_cooldown_sec = float(dump_cooldown_sec)
 
@@ -731,7 +1569,13 @@ class BotRunner:
         self._emergency_active = False
         self._last_dump_at = float("-inf")
         self._last_snapshot: WorldSnapshot | None = None
+        self._last_intent: ActionIntent | None = None
         self._last_step_ms = 0.0
+        self._last_parts: dict[str, float] = {}
+        self._valid_location_seen = False
+        self._startup_blind_since: float | None = None
+        self._portal_trigger_at: float | None = None
+        self._portal_dot_reset_done = False
         self._failcodes = FailCodeAggregator()
         self._link_down_dumped = False
 
@@ -753,6 +1597,16 @@ class BotRunner:
     @property
     def is_running(self) -> bool:
         return not self._stop_event.is_set()
+
+    @property
+    def arbiter(self):
+        """只读裁决器引用，供长跑测试脚本读取巡游覆盖快照。"""
+        return self._arbiter
+
+    @property
+    def last_intent(self) -> ActionIntent | None:
+        """最近一帧裁决意图（只读），供测试监控脱图/断线等急停原因。"""
+        return self._last_intent
 
     @property
     def is_estopped(self) -> bool:
@@ -798,7 +1652,9 @@ class BotRunner:
 
         if quiet:
             # 窗口丢失等待期间：只喂狗，不刷帧日志、不再下发任何指令
+            self._last_intent = intent
             return snapshot, intent, cmd
+        self._last_intent = intent
 
         logger.debug(
             "帧处理完成 step_ms=%.2f targets=%d intent=%s reason=%s",
@@ -808,7 +1664,7 @@ class BotRunner:
             intent.reason,
         )
         summary = self._stats.record(
-            timestamp, step_ms, len(snapshot.targets), intent.intent_type
+            timestamp, step_ms, len(snapshot.targets), intent.intent_type, self._last_parts
         )
         if summary is not None:
             logger.info("%s", summary)
@@ -926,12 +1782,7 @@ class BotRunner:
         interval_sec: float = DEFAULT_LOG_DEDUP_SEC,
     ) -> None:
         """同一 key 在 interval_sec 内最多打印一次，避免等待期每帧刷屏。"""
-        now = time.monotonic()
-        last = self._log_dedup_at.get(key)
-        if last is not None and now - last < interval_sec:
-            return
-        self._log_dedup_at[key] = now
-        logger.log(level, message, *args)
+        self._log.log(logger, level, key, message, *args, interval_sec=interval_sec)
 
     def _handle_frame_outcome(
         self,
@@ -1042,6 +1893,7 @@ class BotRunner:
         self, now: float | None = None
     ) -> tuple[WorldSnapshot, ActionIntent, InputCommand, float, bool, bool]:
         timestamp = time.monotonic() if now is None else float(now)
+        self._last_parts = {}
 
         # 每帧只轮询一次热键：既驱动人工暂停，也保证急停锁存期 F10 退出仍生效。
         probe = self._manual_pause_probe
@@ -1066,6 +1918,7 @@ class BotRunner:
 
         snapshot = self._sleep_yield_snapshot(timestamp)
         if snapshot is not None:
+            snapshot = self._grace_startup_blind(snapshot, timestamp)
             self._last_snapshot = snapshot
             intent = self._arbiter.decide(snapshot, now=timestamp)
             intent, entered_lie = self._prepare_intent(
@@ -1076,10 +1929,13 @@ class BotRunner:
                 snapshot, intent, self._executor.pop_fail_codes(), timestamp
             )
             self._backend.apply_command(cmd)
+            self._maybe_reset_dot_after_portal(intent, timestamp)
             self._watchdog.feed_main_loop()
             return snapshot, intent, cmd, timestamp, entered_lie, False
 
+        core_started = time.perf_counter()
         frame = self._frame_source.read_frame()
+        capture_ms = (time.perf_counter() - core_started) * 1000.0
         if frame is None:
             return self._step_window_lost(timestamp)
 
@@ -1088,21 +1944,71 @@ class BotRunner:
             self._clear_transient_state(timestamp)
             logger.info("游戏窗口或画面已恢复，退出等待状态继续运行")
 
+        perceive_started = time.perf_counter()
         snapshot = self._perceiver.observe(frame, self._backend.held_keys, timestamp)
+        perceive_ms = (time.perf_counter() - perceive_started) * 1000.0
+        snapshot = self._grace_startup_blind(snapshot, timestamp)
         self._last_snapshot = snapshot
+        arbiter_started = time.perf_counter()
         intent = self._arbiter.decide(snapshot, now=timestamp)
+        arbiter_ms = (time.perf_counter() - arbiter_started) * 1000.0
         intent, entered_lie = self._prepare_intent(
             snapshot, intent, timestamp, frame_available=not snapshot.frame_stale
         )
 
+        executor_started = time.perf_counter()
         cmd = self._executor.step(intent, snapshot, now=timestamp)
+        executor_ms = (time.perf_counter() - executor_started) * 1000.0
+        self._last_parts = {
+            "capture": capture_ms,
+            "perceive": perceive_ms,
+            "arbiter": arbiter_ms,
+            "executor": executor_ms,
+            **getattr(self._perceiver, "last_stage_ms", {}),
+        }
+        self._consume_edge_events()
         intent = self._merge_fail_codes(
             snapshot, intent, self._executor.pop_fail_codes(), timestamp
         )
         self._backend.apply_command(cmd)
+        self._maybe_reset_dot_after_portal(intent, timestamp)
         self._watchdog.feed_main_loop()
 
         return snapshot, intent, cmd, timestamp, entered_lie, False
+
+    def _consume_edge_events(self) -> None:
+        """把裁决层上报的边执行结果写入地图经验，并据此降权/校准。
+
+        只消费事件做学习与寻路代价修正，不反向影响本帧决策，保持单向数据流。
+        """
+        pop = getattr(self._arbiter, "pop_edge_events", None)
+        if not callable(pop):
+            return
+        events = pop()
+        if not events:
+            return
+        memory = getattr(self, "_map_memory", None)
+        topology = getattr(self, "_map_topology", None)
+        for event in events:
+            if memory is not None:
+                memory.record_edge_event(event)
+            edge_id = str(event.get("edge_id", "") or "")
+            if topology is None or not edge_id:
+                continue
+            penalty = memory.edge_penalty(edge_id) if memory is not None else 0.0
+            topology.set_edge_penalty(edge_id, penalty)
+            # 同一边至少两次成功实测后才校准，避免一次巧合落点被当成真值
+            if (
+                memory is not None
+                and event.get("result") == "success"
+                and memory.edge_successes(edge_id) >= 2
+            ):
+                measured = memory.edge_measurement(edge_id)
+                topology.calibrate_edge(
+                    edge_id,
+                    land_x=measured.get("measured_land_x"),
+                    land_y=measured.get("measured_land_y"),
+                )
 
     def _prepare_intent(
         self,
@@ -1284,6 +2190,52 @@ class BotRunner:
         logger.debug("急停锁存中：保持让权，不输出键鼠")
         return snapshot, intent, cmd, timestamp, False, False
 
+    def _maybe_reset_dot_after_portal(self, intent: ActionIntent, now: float) -> None:
+        """传送门按下 up 后约 0.2s 过图，瞬移会改变黄点全局位置；此时清空旧模板重锁。"""
+        action = (intent.debug_meta or {}).get("edge_action")
+        if action != "portal":
+            self._portal_trigger_at = None
+            self._portal_dot_reset_done = False
+            return
+        if self._portal_trigger_at is None:
+            self._portal_trigger_at = float(now)
+            self._portal_dot_reset_done = False
+            return
+        elapsed = float(now) - self._portal_trigger_at
+        # 传送门触发时刻受走位/读条影响不确定：接近段到过图宽限结束前持续清模板，
+        # 保证过图后第一帧有效画面就全局重锁新位置的玩家黄点。
+        if 0.30 <= elapsed <= PORTAL_DOT_RESET_WINDOW_SEC:
+            reset = getattr(self._perceiver, "reset_minimap_dot_tracking", None)
+            if callable(reset):
+                reset()
+                if not self._portal_dot_reset_done:
+                    logger.info("传送门过图：持续清空小地图黄点旧模板，等待新位置重新锁定")
+            self._portal_dot_reset_done = True
+
+    def _grace_startup_blind(self, snapshot: WorldSnapshot, now: float) -> WorldSnapshot:
+        """启动首帧尚未锁定小地图时给短宽限，避免刚启动就误触发 P0 盲区急停。
+
+        仅在本次会话从未获得过有效定位时生效，且总宽限不超过 3 秒；之后仍盲区
+        则原样交给裁决层执行停手保护。
+        """
+        if not snapshot.is_blind:
+            self._valid_location_seen = True
+            self._startup_blind_since = None
+            return snapshot
+        if self._valid_location_seen:
+            return snapshot
+        if self._startup_blind_since is None:
+            self._startup_blind_since = float(now)
+            logger.warning("启动阶段尚未锁定小地图定位，进入最多 3.0s 的首帧定位宽限")
+        if float(now) - self._startup_blind_since < 3.0:
+            return replace(
+                snapshot,
+                is_blind=False,
+                blind_duration=0.0,
+                debug_meta={**snapshot.debug_meta, "startup_blind_grace": True},
+            )
+        return snapshot
+
     def _placeholder_snapshot(self, now: float) -> WorldSnapshot:
         locator = self._locator
         return WorldSnapshot(
@@ -1366,19 +2318,27 @@ class BotRunner:
     # ---------------- 主循环 ----------------
 
     def run(
-        self, max_steps: int | None = None, step_interval_sec: float = DEFAULT_STEP_INTERVAL_SEC
+        self, max_steps: int | None = None, step_interval_sec: float | None = None
     ) -> None:
-        """启动看门狗后循环推进；支持外部 stop() 或 max_steps 优雅退出。"""
+        """启动看门狗后循环推进；支持外部 stop() 或 max_steps 优雅退出。
+
+        `step_interval_sec` 为 None 时用构造时给定的目标步长（由配置页的 30/60 帧率档决定）。
+        """
         if max_steps is not None and max_steps <= 0:
             raise ValueError(f"max_steps 必须为正：{max_steps}")
+        if step_interval_sec is None:
+            step_interval_sec = self._target_step_interval_sec
         if step_interval_sec < 0:
             raise ValueError(f"step_interval_sec 不得为负：{step_interval_sec}")
 
         self._stop_event.clear()
         self._watchdog.start()
+        # Windows 默认定时器 15.6ms：不提高精度时 16.7ms 的目标步长会被睡成 31ms
+        begin_high_resolution_timer()
         steps = 0
         try:
             while not self._stop_event.is_set():
+                step_started = time.monotonic()
                 try:
                     self.step_once()
                 except SerialLinkDown:
@@ -1387,19 +2347,20 @@ class BotRunner:
                     steps += 1
                     if max_steps is not None and steps >= max_steps:
                         break
-                    self._wait_next(step_interval_sec)
+                    self._wait_next(step_interval_sec, step_started)
                     continue
                 steps += 1
                 if max_steps is not None and steps >= max_steps:
                     break
                 if self._stop_event.is_set():
                     break
-                self._wait_next(step_interval_sec)
+                self._wait_next(step_interval_sec, step_started)
         except BaseException as exc:  # 任何未捕获异常都必须保护性停机
             self._handle_fatal(exc)
             raise
         finally:
             self._watchdog.stop()
+            end_high_resolution_timer()
             if self._periodic_dump_interval_sec is not None and self._blackbox is not None:
                 try:
                     if self._blackbox.snapshot_records():
@@ -1414,6 +2375,10 @@ class BotRunner:
             self._backend.release_all()
             try:
                 self._frame_source.close()
+                # 感知自持的后台线程（如视觉线程）必须随主循环一起收尾，避免退出后仍在读帧
+                close_perceiver = getattr(self._perceiver, "close", None)
+                if callable(close_perceiver):
+                    close_perceiver()
             finally:
                 self._backend.close()
 
@@ -1454,13 +2419,16 @@ class BotRunner:
             logger.warning("本次重连未成功（可能处于节流间隔），下一轮继续尝试")
         return True
 
-    def _wait_next(self, step_interval_sec: float) -> None:
+    def _wait_next(self, step_interval_sec: float, started_at: float | None = None) -> None:
         """分段等待到下一帧截止时间，单次阻塞不超过 20ms（铁律 3）。
 
         慢帧分级降频在这里生效：慢帧期间按倍率拉长步间隔，优先保住主循环节流。
+        `started_at` 为本步开始时刻：步长按「目标周期」补齐，而不是在已耗时之外
+        再加一个整周期——否则 40ms 的步长上再睡 30ms，把 25fps 硬压成 14fps。
         """
         interval = max(0.0, float(step_interval_sec)) * self._slow_interval_scale
-        deadline = time.monotonic() + interval
+        base = time.monotonic() if started_at is None else float(started_at)
+        deadline = base + interval
         while not self._stop_event.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:

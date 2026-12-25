@@ -7,6 +7,7 @@ ROI 血条直读、MinimapCalibrator 尺寸失配脱图、测谎省算力休眠�
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import random
@@ -15,7 +16,7 @@ import time
 import numpy as np
 import pytest
 
-from arbiter.arbiter import Arbiter, ArbiterContext
+from arbiter.arbiter import PORTAL_TRANSITION_GRACE_SEC, Arbiter, ArbiterContext
 from capture.source import FrameSource, MockFrameSource
 from config.bot_config import BotConfig
 from config.skill_profile import AttackKind, AttackSkillSpec, JobSkillProfile
@@ -30,13 +31,15 @@ from executor.executor import Executor
 from hardware.backend import InputBackend, MockInputBackend
 from hardware.leonardo_serial import SerialLinkDown
 from perception.kinematics_fusion import KinematicsFusionLocator
-from perception.minimap import MinimapScrollTracker
+from perception.minimap import DOT_HOLD_SOURCE, MinimapScrollTracker
+from perception.vision_worker import VisionResult
 from runtime.blackbox import BlackboxRecorder
 from runtime.runner import (
     PLAYER_NAME_TAG_OFFSET_X,
     PLAYER_NAME_TAG_OFFSET_Y,
     BotRunner,
     DefaultPerceptionAdapter,
+    _StepStats,
 )
 from runtime.watchdog import SafetyWatchdog
 from spatial.calibration import CalibrationProfile, MinimapCalibrator
@@ -214,6 +217,52 @@ class _StaticMinimapTracker:
 
     def update(self, frame: FramePacket, roi=None) -> DetectionBox:
         return self._dot
+
+
+class _SequencedDotTracker:
+    """按调用次序返回黄点/陈旧框/None 的假追踪器，用于验证黄点丢失的分级处理。"""
+
+    def __init__(self, frame_box: DetectionBox, dots: list[DetectionBox | None]) -> None:
+        self._frame_box = frame_box
+        self._dots = list(dots)
+        self.calls = 0
+
+    def detect(self, frame: FramePacket) -> DetectionBox:
+        return self._frame_box
+
+    def update(self, frame: FramePacket, roi=None) -> DetectionBox | None:
+        index = min(self.calls, len(self._dots) - 1)
+        self.calls += 1
+        return self._dots[index]
+
+
+class _BgAwareDotTracker:
+    """记录传入的背景位移，并暴露真实位移/视觉静止信号的假追踪器。"""
+
+    def __init__(self) -> None:
+        self.bg_args: list[tuple[int, int] | None] = []
+        self.last_real_delta: tuple[float, float] | None = (6.0, 0.0)
+        self.last_visual_still: bool | None = False
+
+    def detect(self, frame: FramePacket) -> DetectionBox:
+        return DetectionBox("minimap_frame", 10, 10, 90, 70, 0.95, "white_frame")
+
+    def update(
+        self, frame: FramePacket, roi=None, bg_delta: tuple[int, int] | None = None
+    ) -> DetectionBox:
+        self.bg_args.append(bg_delta)
+        return DetectionBox("yellow_dot", 40, 35, 44, 39, 0.9, "minimap_dot")
+
+
+class _StaticScrollTracker:
+    """固定位移的滚动配准桩：只验证"独立位移源"是否被正确读取。"""
+
+    full_size = (100, 80)
+    displacement: tuple[int, int] | None = (-4, 2)
+    last_match_score: float | None = 0.93
+
+    def locate(self, viewport, search_bounds=None):
+        return (0, 0)
 
 
 class _FlakyBackend(MockInputBackend):
@@ -558,12 +607,151 @@ def test_player_anchor_falls_back_to_map_bounds_camera_offset_when_name_missing(
     assert (anchor.y1 + anchor.y2) / 2.0 == pytest.approx(30.0, abs=1.0)
 
 
-def test_player_anchor_warns_when_name_tag_and_map_bounds_disagree(caplog):
-    """名字模板与地图边界预测偏差过大时必须显式告警，不能静默用错坐标。"""
-    name_tag = DetectionBox("player", 160, 376, 230, 402, 0.99, "template")
-    monster = DetectionBox("monster", 150, 20, 170, 60, 0.9, "test")
+def test_camera_center_self_calibrates_from_nameplate_bias():
+    """L2：镜头中心按名字锚点自标定，校准值贴合实测，原始模型值保持不变。"""
     locator = KinematicsFusionLocator()
-    locator.reanchor(50.0, 30.0)
+    locator.reanchor(1000.0, 500.0)
+    # 名字框中心 (735,402) → 锚点 (722,360)，比原始镜头预测 (640,360) 偏 82px
+    name_tag = DetectionBox("player", 694, 394, 776, 410, 0.99, "template")
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=locator,
+        map_id=MAP_ID,
+        target_detector=lambda _frame: (
+            DetectionBox("monster", 150, 20, 170, 60, 0.9, "test"),
+            name_tag,
+        ),
+        map_bounds=(0.0, 0.0, 2000.0, 1000.0),
+    )
+    image = np.zeros((720, 1280, 3), dtype=np.uint8)
+    frame = FramePacket(1, 100.0, image, 1280, 720, False)
+    for index in range(20):
+        adapter.observe(
+            FramePacket(index, 100.0 + 0.05 * index, image, 1280, 720, False),
+            frozenset(),
+            100.0 + 0.05 * index,
+        )
+
+    raw = adapter._predicted_player_center(frame, calibrated=False)
+    calibrated = adapter._predicted_player_center(frame)
+
+    assert raw == pytest.approx((640.0, 360.0)), "原始模型不得被校准回路改写"
+    assert calibrated[0] == pytest.approx(722.0, abs=1.0), "校准后预测应贴合名字锚点实测"
+    assert calibrated[1] == pytest.approx(360.0, abs=1.0)
+
+
+def test_anchor_judgement_frozen_after_observation_epoch_bump():
+    """L3：观测换代后镜头模型短暂失真，冻结期内不得把名字锚点当锁错目标拒绝。"""
+    locator = KinematicsFusionLocator()
+    locator.reanchor(1000.0, 500.0)
+    good = DetectionBox("player", 631, 394, 672, 410, 0.99, "template")
+    wrong = DetectionBox("player", 160, 376, 230, 402, 0.99, "template")
+    current = [good]
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=locator,
+        map_id=MAP_ID,
+        target_detector=lambda _frame: (
+            DetectionBox("monster", 150, 20, 170, 60, 0.9, "test"),
+            current[0],
+        ),
+        map_bounds=(0.0, 0.0, 2000.0, 1000.0),
+    )
+    image = np.zeros((720, 1280, 3), dtype=np.uint8)
+    for index in range(20):
+        adapter.observe(
+            FramePacket(index, 100.0 + 0.05 * index, image, 1280, 720, False),
+            frozenset(),
+            100.0 + 0.05 * index,
+        )
+
+    locator.bump_epoch()
+    current[0] = wrong
+    anchor = adapter.observe(
+        FramePacket(99, 101.0, image, 1280, 720, False), frozenset(), 101.0
+    ).player_box
+
+    assert anchor is not None
+    assert anchor.source == "template", "换代冻结期内应保留直接观测的名字锚点"
+
+
+def test_perception_adapter_records_stage_timings():
+    """感知各阶段必须计时：用于定位主循环 40ms 步长的瓶颈，不改变快照内容。"""
+    frame_box = DetectionBox("minimap", 0, 0, 10, 10, 1.0, "test")
+    dot = DetectionBox("dot", 2, 2, 4, 4, 1.0, "test")
+    adapter = DefaultPerceptionAdapter(
+        tracker=_StaticMinimapTracker(frame_box, dot),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+    )
+    image = np.zeros((16, 16, 3), dtype=np.uint8)
+    frame = FramePacket(1, 100.0, image, 16, 16, False)
+
+    adapter.observe(frame, frozenset(), 100.0)
+    stages = adapter.last_stage_ms
+
+    assert {"mm_frame", "mm_dot", "fusion", "targets", "anchor", "bars"} <= set(stages)
+    assert all(value >= 0.0 for value in stages.values())
+
+
+def test_step_stats_reports_stage_breakdown():
+    stats = _StepStats(interval_sec=1.0)
+    assert stats.record(0.0, 40.0, 2, "navigate", {"capture": 3.0, "mm_scroll": 20.0}) is None
+
+    summary = stats.record(1.1, 40.0, 2, "navigate", {"capture": 5.0, "mm_scroll": 10.0})
+
+    assert summary is not None
+    assert "stage_ms" in summary
+    assert "capture=4.0/5" in summary
+    assert "mm_scroll=15.0/20" in summary
+
+
+def test_player_anchor_rejects_name_tag_that_jumps_away_from_recent_bias(caplog):
+    """名字模板突然跳到画面别处（锁到怪物名/地名）时必须拒绝，改用镜头推算。"""
+    locator = KinematicsFusionLocator()
+    # 站在地图中部：镜头横纵轴都跟随角色，推算位置可信（预测 = 画面中心 640,360）
+    locator.reanchor(1000.0, 500.0)
+    good = DetectionBox("player", 631, 394, 672, 410, 0.99, "template")
+    wrong = DetectionBox("player", 160, 376, 230, 402, 0.99, "template")
+    current = [good]
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=locator,
+        map_id=MAP_ID,
+        target_detector=lambda _frame: (
+            DetectionBox("monster", 150, 20, 170, 60, 0.9, "test"),
+            current[0],
+        ),
+        map_bounds=(0.0, 0.0, 2000.0, 1000.0),
+    )
+    image = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    # 先用稳定正确的名字热身，建立「镜头模型系统偏置」基线
+    for index in range(20):
+        now = 100.0 + 0.05 * index
+        adapter.observe(FramePacket(index, now, image, 1280, 720, False), frozenset(), now)
+
+    current[0] = wrong
+    with caplog.at_level(logging.WARNING, logger="runtime.runner"):
+        anchor = adapter.observe(
+            FramePacket(99, 101.0, image, 1280, 720, False), frozenset(), 101.0
+        ).player_box
+
+    assert anchor is not None
+    assert anchor.source == "camera_bounds", "突跳的模板候选不得作为锚点"
+    assert any("相对近期偏置突跳" in rec.message for rec in caplog.records)
+
+
+def test_player_anchor_keeps_name_tag_when_camera_is_clamped_on_that_axis():
+    """镜头被地图边界的夹住的那条轴，预测本身会偏上百像素，不得用它否决名字锚点。"""
+    locator = KinematicsFusionLocator()
+    # 贴地图底边：纵轴镜头已被夹住，横轴仍在跟随
+    locator.reanchor(1000.0, 980.0)
+    name_tag = DetectionBox("player", 585, 476, 720, 512, 0.99, "template")
+    monster = DetectionBox("monster", 150, 20, 170, 60, 0.9, "test")
     adapter = DefaultPerceptionAdapter(
         tracker=object(),
         bars=None,
@@ -575,12 +763,12 @@ def test_player_anchor_warns_when_name_tag_and_map_bounds_disagree(caplog):
     image = np.zeros((720, 1280, 3), dtype=np.uint8)
     frame = FramePacket(1, 100.0, image, 1280, 720, False)
 
-    with caplog.at_level(logging.WARNING, logger="runtime.runner"):
-        anchor = adapter.observe(frame, frozenset(), 100.0).player_box
+    anchor = adapter.observe(frame, frozenset(), 100.0).player_box
 
     assert anchor is not None
-    assert anchor.source == "template"
-    assert any("玩家锚点与地图边界预测偏差" in rec.message for rec in caplog.records)
+    assert anchor.source == "template", "纵轴不可信时不能因为纵轴偏差拒绝名字锚点"
+    assert (anchor.x1 + anchor.x2) / 2.0 == pytest.approx(639.5, abs=1.0)
+    assert (anchor.y1 + anchor.y2) / 2.0 == pytest.approx(452.0, abs=1.0)
 
 
 def test_player_anchor_ignores_name_text_in_bottom_left_hud():
@@ -708,7 +896,8 @@ def test_minimap_calibration_size_mismatch_marks_map_empty_and_emergency():
 
     snapshot = adapter.observe(frame, frozenset(), 100.0)
 
-    assert snapshot.map_id == "", "标定尺寸不符必须显式置空 map_id 触发脱图保护"
+    assert snapshot.map_id == MAP_ID, "标定尺寸不符只是本帧失位，不得当成换图清空地图 ID"
+    assert snapshot.is_blind is True, "标定尺寸不符必须显式标记失位（交给盲区保护）"
     assert snapshot.targets == (dot,)
     assert snapshot.lie_detect_triggered is True
 
@@ -723,8 +912,89 @@ def test_minimap_calibration_size_mismatch_marks_map_empty_and_emergency():
     )
     intent = arbiter.decide(snapshot, now=100.0)
 
-    assert intent.intent_type == "emergency_stop"
-    assert "脱图" in intent.reason
+    assert "脱图" not in intent.reason, (
+        "单帧失位不得立即判脱图（否则每次过传送门/被遮挡都会踢停长跑）"
+    )
+
+    behind = dataclasses.replace(snapshot, blind_duration=1.0)
+    stopped = arbiter.decide(behind, now=100.0 + PORTAL_TRANSITION_GRACE_SEC + 0.1)
+    assert stopped.intent_type == "emergency_stop"
+    assert "定位丢失" in stopped.reason, "失位超过盲区容忍仍必须急停"
+
+
+def test_dot_hold_keeps_locator_out_of_blind_and_marks_stale():
+    frame_box = DetectionBox("minimap_frame", 10, 10, 90, 70, 0.95, "white_frame")
+    dot = DetectionBox("yellow_dot", 40, 35, 44, 39, 0.9, "minimap_dot")
+    held = DetectionBox("yellow_dot", 40, 35, 44, 39, 0.5, DOT_HOLD_SOURCE)
+    tracker = _SequencedDotTracker(frame_box, [dot, held, held, None])
+    locator = KinematicsFusionLocator()
+    adapter = DefaultPerceptionAdapter(
+        tracker=tracker, bars=None, locator=locator, map_id=MAP_ID
+    )
+    image = np.full((100, 120, 3), 60, dtype=np.uint8)
+
+    def observe(seq: int) -> WorldSnapshot:
+        captured_at = 100.0 + seq * 0.02
+        return adapter.observe(
+            FramePacket(seq, captured_at, image, 120, 100, False), frozenset(), captured_at
+        )
+
+    fresh = observe(1)
+    assert fresh.is_blind is False
+    assert fresh.loc_source == "minimap_dot"
+    assert fresh.debug_meta.get("dot_stale") is None
+
+    # 宽限期：感知层给的是陈旧位置，绝不能当新观测（否则角色被钉在原处），
+    # 但也绝不能因为没有观测就掉进盲区急停
+    for seq in (2, 3):
+        stale = observe(seq)
+        assert stale.is_blind is False, "宽限期内不得触发盲区急停"
+        assert stale.loc_source == DOT_HOLD_SOURCE, "陈旧观测必须在 loc_source 上显式标记"
+        assert stale.debug_meta["dot_stale"] is True
+        assert stale.debug_meta["dot_hold_frames"] == seq - 1
+        assert stale.world_x == pytest.approx(fresh.world_x)
+        assert stale.world_y == pytest.approx(fresh.world_y)
+
+    # 感知层超出宽限后返回 None：必须立刻进入盲区保护，绝不续接旧位置
+    expired = observe(4)
+    assert expired.is_blind is True
+    assert expired.loc_source == "blind"
+    assert expired.debug_meta.get("dot_stale") is None
+    assert expired.blind_duration > 0.0
+
+
+def test_adapter_forwards_background_displacement_as_independent_evidence():
+    frame_box = DetectionBox("minimap_frame", 10, 10, 90, 70, 0.95, "white_frame")
+    image = np.full((100, 120, 3), 60, dtype=np.uint8)
+    frame = FramePacket(1, 100.0, image, 120, 100, False)
+
+    tracker = _BgAwareDotTracker()
+    adapter = DefaultPerceptionAdapter(
+        tracker=tracker,
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        scroll_tracker=_StaticScrollTracker(),
+    )
+
+    snapshot = adapter.observe(frame, frozenset(), 100.0)
+
+    assert tracker.bg_args == [(-4, 2)], "背景位移必须作为独立证据喂给黄点追踪器"
+    assert snapshot.debug_meta["bg_delta"] == (-4, 2)
+    assert snapshot.debug_meta["dot_real_delta"] == (6.0, 0.0)
+    assert snapshot.debug_meta["visual_still"] is False
+
+    # 不支持 bg_delta 形参的旧追踪器必须照常工作（逐帧反射探测只在首次发生）
+    legacy = DefaultPerceptionAdapter(
+        tracker=_StaticMinimapTracker(frame_box, DetectionBox("yellow_dot", 40, 35, 44, 39, 0.9, "minimap_dot")),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        scroll_tracker=_StaticScrollTracker(),
+    )
+    legacy_snapshot = legacy.observe(FramePacket(2, 100.0, image, 120, 100, False), frozenset(), 100.0)
+    assert legacy_snapshot.loc_source == "minimap_dot"
+    assert "dot_real_delta" not in legacy_snapshot.debug_meta
 
 
 def test_runner_yield_sleep_skips_heavy_perception_and_resets_on_exit(tmp_path):
@@ -1059,7 +1329,154 @@ def test_adapter_scroll_tracker_outputs_full_world_position():
     frame2 = FramePacket(frame_seq=2, captured_at=1.1, image=blocked, width=200, height=200)
     snapshot2 = adapter.observe(frame2, frozenset(), now=1.1)
 
-    assert snapshot2.map_id == "", "配准失败必须标记脱图"
+    assert snapshot2.map_id == MAP_ID, "配准失败只算失位，不得当成换图"
+    assert snapshot2.is_blind is True, "配准失败必须显式标记失位"
+
+
+def test_perception_warnings_are_throttled_on_repeated_scroll_failure(caplog):
+    """脱图时滚动配准会连续失败几十帧，告警必须节流，不能按帧刷屏。"""
+    rng = np.random.default_rng(11)
+    full = rng.integers(0, 255, (200, 200, 3), dtype=np.uint8)
+    calibrator = MinimapCalibrator(
+        CalibrationProfile(
+            map_id=MAP_ID,
+            content_width=200,
+            content_height=200,
+            origin_x=0.0,
+            origin_y=0.0,
+            scale_x=1.0,
+            scale_y=1.0,
+            bounds=(0.0, 0.0, 200.0, 200.0),
+        )
+    )
+    frame_box = DetectionBox("minimap_frame", 10, 10, 50, 50, 0.95, "white_frame")
+    dot = DetectionBox("player_dot", 20, 20, 26, 26, 0.9, "yellow_dot")
+    adapter = DefaultPerceptionAdapter(
+        tracker=_StaticMinimapTracker(frame_box, dot),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        calibrator=calibrator,
+        scroll_tracker=MinimapScrollTracker(full),
+    )
+
+    # 纯色视口既无地形信息也无法配准：每帧都会走「配准失败 → 本帧失位」分支
+    blank = np.full((200, 200, 3), 50, np.uint8)
+    with caplog.at_level(logging.WARNING, logger="runtime.runner"):
+        for seq in range(1, 21):
+            frame = FramePacket(
+                frame_seq=seq, captured_at=float(seq), image=blank.copy(), width=200, height=200
+            )
+            snapshot = adapter.observe(frame, frozenset(), now=float(seq))
+            assert snapshot.map_id == MAP_ID, "配准失败只是失位，不得当成换图清空地图 ID"
+            assert snapshot.is_blind is True, "配准失败必须显式标记失位，交给盲区保护"
+
+    failures = [rec for rec in caplog.records if "滚动小地图配准失败" in rec.getMessage()]
+    assert len(failures) == 1, f"同一节流窗口内只允许 1 条告警，实际 {len(failures)} 条"
+
+
+def test_perception_log_throttle_reopens_after_interval(caplog):
+    """节流窗口过期后必须放行新事件，不能把后续故障永久静音。"""
+    adapter = DefaultPerceptionAdapter(
+        tracker=_StaticMinimapTracker(
+            DetectionBox("minimap_frame", 0, 0, 10, 10, 0.9, "white_frame"),
+            DetectionBox("player_dot", 1, 1, 3, 3, 0.9, "yellow_dot"),
+        ),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+    )
+    with caplog.at_level(logging.WARNING, logger="runtime.runner"):
+        adapter._log_throttled(logging.WARNING, "k", "第一条")
+        adapter._log_throttled(logging.WARNING, "k", "第二条")
+        adapter._log_throttled(logging.WARNING, "k", "第三条", interval_sec=0.0)
+
+    assert [rec.getMessage() for rec in caplog.records] == ["第一条", "第三条"]
+
+
+def test_adapter_uses_vr_scroll_fallback_when_yellow_dot_missing():
+    rng = np.random.default_rng(31)
+    full = rng.integers(0, 255, (200, 200, 3), dtype=np.uint8)
+    scroll = MinimapScrollTracker(full)
+    calibrator = MinimapCalibrator(
+        CalibrationProfile(
+            map_id=MAP_ID,
+            content_width=200,
+            content_height=200,
+            origin_x=0.0,
+            origin_y=0.0,
+            scale_x=1.0,
+            scale_y=1.0,
+            bounds=(0.0, 0.0, 200.0, 200.0),
+        )
+    )
+    image = np.full((200, 200, 3), 50, np.uint8)
+    # 视口 100x100 取自完整小地图 (60,80)，VR 镜头范围 (10,10,190,190)
+    image[10:110, 10:110] = full[80:180, 60:160]
+    frame_box = DetectionBox("minimap_frame", 10, 10, 110, 110, 0.95, "white_frame")
+    adapter = DefaultPerceptionAdapter(
+        tracker=_StaticMinimapTracker(frame_box, None),  # type: ignore[arg-type]
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        calibrator=calibrator,
+        scroll_tracker=scroll,
+        map_bounds=(10.0, 10.0, 190.0, 190.0),
+    )
+
+    frame = FramePacket(frame_seq=1, captured_at=1.0, image=image, width=200, height=200)
+    snapshot = adapter.observe(frame, frozenset(), now=1.0)
+
+    assert snapshot.map_id == MAP_ID
+    assert snapshot.loc_source == "vr_scroll"
+    assert snapshot.is_blind is False
+    # 可见区域 [60,80,160,180] 中心即镜头未夹边时的角色位置 (110,130)
+    assert snapshot.world_x == pytest.approx(110.0, abs=0.5)
+    assert snapshot.world_y == pytest.approx(130.0, abs=0.5)
+    assert snapshot.debug_meta["visible_world_rect"] == pytest.approx(
+        (60.0, 80.0, 160.0, 180.0)
+    )
+    assert snapshot.debug_meta["scroll_offset"] == (60, 80)
+    assert snapshot.debug_meta["loc_fallback"] == "vr_scroll"
+    assert snapshot.debug_meta["vr_bounds"] == (10.0, 10.0, 190.0, 190.0)
+
+
+def test_adapter_keeps_blind_when_vr_fallback_axis_is_undetermined():
+    rng = np.random.default_rng(32)
+    full = rng.integers(0, 255, (200, 200, 3), dtype=np.uint8)
+    scroll = MinimapScrollTracker(full)
+    calibrator = MinimapCalibrator(
+        CalibrationProfile(
+            map_id=MAP_ID,
+            content_width=200,
+            content_height=200,
+            origin_x=0.0,
+            origin_y=0.0,
+            scale_x=1.0,
+            scale_y=1.0,
+            bounds=(0.0, 0.0, 200.0, 200.0),
+        )
+    )
+    image = np.full((200, 200, 3), 50, np.uint8)
+    # 滚动到最左下：镜头顶到 VR 边界，无法仅靠镜头确定角色坐标
+    image[10:110, 10:110] = full[10:110, 10:110]
+    frame_box = DetectionBox("minimap_frame", 10, 10, 110, 110, 0.95, "white_frame")
+    adapter = DefaultPerceptionAdapter(
+        tracker=_StaticMinimapTracker(frame_box, None),  # type: ignore[arg-type]
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        calibrator=calibrator,
+        scroll_tracker=scroll,
+        map_bounds=(10.0, 10.0, 190.0, 190.0),
+    )
+
+    frame = FramePacket(frame_seq=1, captured_at=1.0, image=image, width=200, height=200)
+    snapshot = adapter.observe(frame, frozenset(), now=1.0)
+
+    assert snapshot.loc_source == "blind"
+    assert snapshot.is_blind is True
+    assert "visible_world_rect" in snapshot.debug_meta
 
 
 # ---------------- 串口断链容忍与重连 ----------------
@@ -1381,4 +1798,448 @@ def test_frame_logs_are_debug_and_info_is_aggregated(tmp_path, caplog):
     ]
     assert len(per_frame) == 11
     assert all(record.levelno == logging.DEBUG for record in per_frame)
+
+
+def test_adapter_rejects_minimap_observation_off_platform():
+    """预测仍在平台上、小地图观测却落在无平台区域时必须拒绝该帧观测。"""
+    rng = np.random.default_rng(41)
+    full = rng.integers(0, 255, (200, 200, 3), dtype=np.uint8)
+    scroll = MinimapScrollTracker(full)
+    calibrator = MinimapCalibrator(
+        CalibrationProfile(
+            map_id=MAP_ID,
+            content_width=200,
+            content_height=200,
+            origin_x=0.0,
+            origin_y=0.0,
+            scale_x=1.0,
+            scale_y=1.0,
+            bounds=(0.0, 0.0, 200.0, 200.0),
+        )
+    )
+    image = np.full((200, 200, 3), 50, np.uint8)
+    image[0:100, 0:100] = full[0:100, 0:100]
+    frame_box = DetectionBox("minimap_frame", 0, 0, 100, 100, 0.95, "white_frame")
+    dot = DetectionBox("dot", 5, 5, 9, 9, 0.9, "yellow_dot")
+    locator = KinematicsFusionLocator()
+    locator.reanchor(100.0, 100.0)
+    adapter = DefaultPerceptionAdapter(
+        tracker=_StaticMinimapTracker(frame_box, dot),  # type: ignore[arg-type]
+        bars=None,
+        locator=locator,
+        map_id=MAP_ID,
+        calibrator=calibrator,
+        scroll_tracker=scroll,
+        map_bounds=(0.0, 0.0, 200.0, 200.0),
+        stand_check=lambda x, y: 90.0 <= y <= 110.0,
+    )
+    frame = FramePacket(frame_seq=1, captured_at=1.0, image=image, width=200, height=200)
+
+    snapshot = adapter.observe(frame, frozenset(), now=1.0)
+    assert snapshot.debug_meta.get("minimap_rejected") == "off_platform"
+    # 观测约 (7,7) 被拒绝，坐标仍保持在平台上的预测值
+    assert snapshot.world_y == pytest.approx(100.0, abs=1.0)
+
+    # 连续超过容忍时长仍落在无平台区域 → 判定为地图缺段，改用观测值
+    later = adapter.observe(frame, frozenset(), now=5.0)
+    assert later.world_y < 20.0
+
+
+def test_dot_clamped_y_flagged_only_at_viewport_top_and_max_scroll():
+    full = np.zeros((322, 179, 3), np.uint8)
+    scroll = MinimapScrollTracker(full)
+    adapter = DefaultPerceptionAdapter(
+        tracker=_StaticMinimapTracker(
+            DetectionBox("minimap_frame", 0, 0, 179, 112, 0.9, "white_frame"), None
+        ),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        calibrator=None,
+        scroll_tracker=scroll,
+    )
+    frame_box = DetectionBox("minimap_frame", 0, 0, 179, 112, 0.9, "white_frame")
+
+    # 视口 112 高、底图 322 高 → 最大滚动 210；贴顶 + 滚动到界才算钳制
+    assert adapter._is_dot_clamped_y(frame_box, (0, 210), 28.0) is True
+    assert adapter._is_dot_clamped_y(frame_box, (0, 209), 28.0) is True
+    # 黄点不在顶部 → 不是钳制
+    assert adapter._is_dot_clamped_y(frame_box, (0, 210), 60.0) is False
+    # 滚动未到上限 → 黄点可以继续上移，不是钳制
+    assert adapter._is_dot_clamped_y(frame_box, (0, 150), 28.0) is False
+    # 配准失败（None）不得误判
+    assert adapter._is_dot_clamped_y(frame_box, None, 28.0) is False
+
+
+def test_anchor_bias_warning_is_emitted_once_per_session(caplog):
+    """偏置随位置漂移会反复跨阈值：只允许每会话提示一次，不能变成刷屏告警。"""
+    locator = KinematicsFusionLocator()
+    locator.reanchor(1000.0, 500.0)
+    # 偏置 120px：超过 80px 的标定提示阈值，但不至于触发候选拒绝（阈值 220px）
+    tag = [DetectionBox("player", 694, 394, 776, 410, 0.99, "template")]
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=locator,
+        map_id=MAP_ID,
+        target_detector=lambda _frame: (
+            DetectionBox("monster", 150, 20, 170, 60, 0.9, "test"),
+            tag[0],
+        ),
+        map_bounds=(0.0, 0.0, 2000.0, 1000.0),
+    )
+    image = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    with caplog.at_level(logging.WARNING, logger="runtime.runner"):
+        for index in range(80):
+            now = 100.0 + 0.05 * index
+            adapter.observe(FramePacket(index, now, image, 1280, 720, False), frozenset(), now)
+
+    warnings = [rec for rec in caplog.records if "稳定偏置" in rec.getMessage()]
+    assert len(warnings) == 1, f"偏置提示应只出现一次，实际 {len(warnings)} 次"
+
+
+def test_wait_next_does_not_add_extra_interval_on_slow_steps(tmp_path):
+    """步长按目标周期补齐：慢帧时不得再额外睡满一个周期（40ms 步被压成 70ms 的元凶）。"""
+    runner, _backend, watchdog, _recorder = _runner(tmp_path, ScriptedPerceiver([{}]))
+    try:
+        started = time.monotonic() - 0.05  # 本步已耗时 50ms，超过 30ms 目标周期
+        begin = time.monotonic()
+        runner._wait_next(0.03, started)
+        waited = time.monotonic() - begin
+
+        assert waited < 0.01, f"已超周期时不得再睡，实际等了 {waited * 1000:.1f}ms"
+    finally:
+        runner.stop()
+        watchdog.stop()
+
+
+def test_wait_next_fills_remaining_cycle_time(tmp_path):
+    runner, _backend, watchdog, _recorder = _runner(tmp_path, ScriptedPerceiver([{}]))
+    try:
+        started = time.monotonic()
+        begin = time.monotonic()
+        runner._wait_next(0.03, started)
+        waited = time.monotonic() - begin
+
+        assert 0.02 <= waited <= 0.09, f"不足周期时应补齐到 30ms，实际 {waited * 1000:.1f}ms"
+    finally:
+        runner.stop()
+        watchdog.stop()
+
+
+def test_run_honours_short_target_step(tmp_path):
+    """60fps 档必须真的跑到 60fps 附近：Windows 默认 15.6ms 定时器会把 16.7ms 睡成 31ms。"""
+    runner, _backend, watchdog, _recorder = _runner(
+        tmp_path, ScriptedPerceiver([{}] * 40)
+    )
+    try:
+        runner._stop_event.clear()
+        started = time.monotonic()
+        runner.run(max_steps=20, step_interval_sec=0.0167)
+        cycles = 20
+        per_step = (time.monotonic() - started) / cycles
+
+        assert per_step < 0.024, f"20 步平均 {per_step * 1000:.1f}ms，60fps 档未生效"
+    finally:
+        runner.stop()
+        watchdog.stop()
+
+
+# ---------------- 后台视觉（三级流水 + 延迟补偿） ----------------
+
+class _CountingTracker:
+    """记录 detect/update/reset_dot 调用的假追踪器，用于判定调用归属与回退路径。"""
+
+    def __init__(self, frame_box: DetectionBox, dot: DetectionBox) -> None:
+        self._frame_box = frame_box
+        self._dot = dot
+        self.detects = 0
+        self.updates = 0
+        self.resets = 0
+
+    def detect(self, frame: FramePacket) -> DetectionBox:
+        self.detects += 1
+        return self._frame_box
+
+    def update(self, frame: FramePacket, roi=None) -> DetectionBox:
+        self.updates += 1
+        return self._dot
+
+    def reset_dot(self) -> None:
+        self.resets += 1
+
+
+class _StubVisionWorker:
+    """视觉线程替身：直接给出指定结果/错误，避免测试依赖真实线程调度。"""
+
+    def __init__(self, result=None, error: str | None = None) -> None:
+        self._result = result
+        self._error = error
+        self.submitted: list[int] = []
+        self.wait_calls = 0
+        self.resets = 0
+        self.closed = False
+
+    @property
+    def error(self) -> str | None:
+        return self._error
+
+    @property
+    def is_degraded(self) -> bool:
+        return self._error is not None
+
+    def submit(self, frame) -> None:
+        if frame is not None:
+            self.submitted.append(frame.frame_seq)
+
+    def latest(self):
+        return self._result
+
+    def wait_first(self, timeout_sec: float = 0.0):
+        self.wait_calls += 1
+        return self._result
+
+    def request_reset(self) -> None:
+        self.resets += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _vision_result(
+    frame_seq: int,
+    captured_at: float,
+    *,
+    dot: DetectionBox | None = None,
+    frame_box: DetectionBox | None = None,
+) -> VisionResult:
+    return VisionResult(
+        frame_seq=frame_seq,
+        captured_at=captured_at,
+        computed_at=time.monotonic(),
+        frame_box=frame_box,
+        dot=dot,
+        stage_ms=(("mm_frame", 0.4),),
+    )
+
+
+def test_async_vision_produces_same_snapshot_as_sync_path():
+    """并行与串行必须产出同样的观测：同一帧、同一秒时延补偿为 0。"""
+    frame_box = DetectionBox("minimap", 0, 0, 10, 10, 1.0, "test")
+    dot = DetectionBox("dot", 2, 2, 4, 4, 1.0, "test")
+    image = np.zeros((16, 16, 3), dtype=np.uint8)
+    frame = FramePacket(1, 100.0, image, 16, 16, False)
+
+    sync_adapter = DefaultPerceptionAdapter(
+        tracker=_StaticMinimapTracker(frame_box, dot),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+    )
+    async_adapter = DefaultPerceptionAdapter(
+        tracker=_StaticMinimapTracker(frame_box, dot),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        async_vision=True,
+    )
+    try:
+        sync_snapshot = sync_adapter.observe(frame, frozenset(), 100.0)
+        async_snapshot = async_adapter.observe(frame, frozenset(), 100.0)
+
+        assert async_snapshot.frame_seq == sync_snapshot.frame_seq
+        assert async_snapshot.world_x == pytest.approx(sync_snapshot.world_x)
+        assert async_snapshot.world_y == pytest.approx(sync_snapshot.world_y)
+        assert async_snapshot.loc_source == sync_snapshot.loc_source
+        assert async_adapter.last_stage_ms["mm_frame"] >= 0.0
+    finally:
+        sync_adapter.close()
+        async_adapter.close()
+
+
+def test_async_vision_records_frame_lag_without_losing_observation():
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        async_vision=True,
+    )
+    dot = DetectionBox("dot", 2, 2, 4, 4, 1.0, "test")
+    worker = _StubVisionWorker(
+        _vision_result(3, 99.95, dot=dot, frame_box=DetectionBox("minimap", 0, 0, 10, 10, 1.0, "t"))
+    )
+    adapter._vision_worker = worker
+    try:
+        snapshot = adapter.observe(
+            FramePacket(5, 100.0, np.zeros((16, 16, 3), dtype=np.uint8), 16, 16, False),
+            frozenset(),
+            100.0,
+        )
+
+        assert worker.submitted == [5], "主循环必须把本帧投递给后台视觉"
+        assert snapshot.debug_meta["vision_lag_frames"] == 2
+        assert snapshot.debug_meta["perceive_lag_ms"] == pytest.approx(50.0, abs=1.0)
+        assert "vision_stale" not in snapshot.debug_meta, "50ms 仍在容忍范围内"
+    finally:
+        adapter.close()
+
+
+def test_async_vision_marks_stale_when_result_too_old(caplog):
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        async_vision=True,
+    )
+    adapter._vision_worker = _StubVisionWorker(_vision_result(1, 99.0))
+    try:
+        with caplog.at_level(logging.WARNING, logger="runtime.runner"):
+            snapshot = adapter.observe(
+                FramePacket(9, 100.0, np.zeros((16, 16, 3), dtype=np.uint8), 16, 16, False),
+                frozenset(),
+                100.0,
+            )
+
+        assert snapshot.debug_meta["vision_stale"] is True
+        assert any("后台视觉落后" in rec.getMessage() for rec in caplog.records)
+    finally:
+        adapter.close()
+
+
+def test_async_vision_falls_back_to_sync_when_worker_dead(caplog):
+    """线程报废后必须回退同步计算，并显式告警一次（绝不静默沿用旧结果）。"""
+    frame_box = DetectionBox("minimap", 0, 0, 10, 10, 1.0, "test")
+    dot = DetectionBox("dot", 2, 2, 4, 4, 1.0, "test")
+    tracker = _CountingTracker(frame_box, dot)
+    adapter = DefaultPerceptionAdapter(
+        tracker=tracker,
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        async_vision=True,
+    )
+    adapter._vision_worker = _StubVisionWorker(None, error="RuntimeError: 视觉线程崩溃")
+    try:
+        with caplog.at_level(logging.ERROR, logger="runtime.runner"):
+            snapshot = adapter.observe(
+                FramePacket(1, 100.0, np.zeros((16, 16, 3), dtype=np.uint8), 16, 16, False),
+                frozenset(),
+                100.0,
+            )
+
+        assert tracker.detects == 1 and tracker.updates == 1, "必须回退到同步视觉"
+        assert snapshot.world_x == pytest.approx(3.0), "同步路径仍要给出黄点观测"
+        errors = [rec for rec in caplog.records if "回退同步感知" in rec.getMessage()]
+        assert len(errors) == 1
+    finally:
+        adapter.close()
+
+
+def test_async_vision_without_any_result_degrades_to_blind():
+    """线程活着但从未产出结果：显式输出空观测进入盲区，不伪造观测。"""
+    tracker = _CountingTracker(
+        DetectionBox("minimap", 0, 0, 10, 10, 1.0, "test"),
+        DetectionBox("dot", 2, 2, 4, 4, 1.0, "test"),
+    )
+    adapter = DefaultPerceptionAdapter(
+        tracker=tracker,
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        async_vision=True,
+    )
+    adapter._vision_worker = _StubVisionWorker(None)
+    try:
+        snapshot = adapter.observe(
+            FramePacket(1, 100.0, np.zeros((16, 16, 3), dtype=np.uint8), 16, 16, False),
+            frozenset(),
+            100.0,
+        )
+
+        assert tracker.detects == 0, "线程还活着时不得并发跑同步视觉"
+        assert snapshot.is_blind is True
+        assert snapshot.player_box is None
+        assert not {"mm_frame", "mm_dot", "bars"} & set(adapter.last_stage_ms)
+    finally:
+        adapter.close()
+
+
+def test_delay_compensation_extrapolates_to_observation_time():
+    """感知结果晚到 50ms 时，坐标必须按当前按键外推到 now，而不是停在旧坐标。"""
+    locator = KinematicsFusionLocator()
+    locator.reanchor(100.0, 50.0)
+    adapter = DefaultPerceptionAdapter(
+        tracker=object(),
+        bars=None,
+        locator=locator,
+        map_id=MAP_ID,
+        async_vision=True,
+    )
+    adapter._vision_worker = _StubVisionWorker(_vision_result(1, 99.95))
+    try:
+        snapshot = adapter.observe(
+            FramePacket(4, 100.0, np.zeros((16, 16, 3), dtype=np.uint8), 16, 16, False),
+            frozenset({"right"}),
+            100.0,
+        )
+
+        assert snapshot.world_x > locator.world_x, "按住右键时必须外推到更靠前的位置"
+        assert snapshot.world_y == pytest.approx(locator.world_y)
+        assert locator.world_x == pytest.approx(100.0), "外推不得改写真实定位状态"
+        assert snapshot.debug_meta["extrapolate_ms"] == pytest.approx(50.0, abs=1.0)
+    finally:
+        adapter.close()
+
+
+def test_portal_dot_reset_is_routed_through_worker_thread():
+    """追踪器状态归后台线程：主线程只能发重置请求，不能直接改。"""
+    tracker = _CountingTracker(
+        DetectionBox("minimap", 0, 0, 10, 10, 1.0, "test"),
+        DetectionBox("dot", 2, 2, 4, 4, 1.0, "test"),
+    )
+    adapter = DefaultPerceptionAdapter(
+        tracker=tracker,
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        async_vision=True,
+    )
+    worker = _StubVisionWorker(_vision_result(1, 100.0))
+    adapter._vision_worker = worker
+    try:
+        adapter.reset_minimap_dot_tracking()
+        assert worker.resets == 1
+        assert tracker.resets == 0, "主线程不得直接清后台线程持有的追踪器"
+    finally:
+        adapter.close()
+
+
+def test_adapter_close_stops_async_vision_thread():
+    adapter = DefaultPerceptionAdapter(
+        tracker=_StaticMinimapTracker(
+            DetectionBox("minimap", 0, 0, 10, 10, 1.0, "test"),
+            DetectionBox("dot", 2, 2, 4, 4, 1.0, "test"),
+        ),
+        bars=None,
+        locator=KinematicsFusionLocator(),
+        map_id=MAP_ID,
+        async_vision=True,
+    )
+    adapter.observe(
+        FramePacket(1, 100.0, np.zeros((16, 16, 3), dtype=np.uint8), 16, 16, False),
+        frozenset(),
+        100.0,
+    )
+    thread = adapter._vision_worker._thread
+    assert thread is not None and thread.is_alive()
+
+    adapter.close()
+
+    assert not thread.is_alive(), "close 必须真正停掉后台视觉线程"
+    adapter.close()
+
+
 

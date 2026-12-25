@@ -20,20 +20,42 @@ FACTOR_MIN = 0.60
 FACTOR_MAX = 1.80
 NEUTRAL_ENERGY = 0.70
 FACTOR_SPAN = 0.80
+#: 精力连续影响刷怪效率：满精力 1.0，空精力降到该下限
+EFFICIENCY_MIN = 0.55
+#: 精力低于该值后逐步出现失误，越低失误概率越高
+MISTAKE_ONSET_ENERGY = 0.85
 
 
 @dataclass(frozen=True, slots=True)
 class FatigueFactors:
-    """一帧的疲劳系数快照（只读，随 debug_meta 跨层传递）。"""
+    """一帧的疲劳系数快照（只读，随 debug_meta 跨层传递）。
+
+    - efficiency：刷怪效率倍率，随精力线性下降（0.55~1.0）；
+    - mistake_risk：失误风险 0~1，精力低于 onset 后逐步升高；
+    - k_prob / k_dur：走神概率与时长系数。
+    """
 
     k_prob: float
     k_dur: float
     energy: float
+    efficiency: float = 1.0
+    mistake_risk: float = 0.0
 
 
 def fatigue_factors(energy: float) -> FatigueFactors:
-    """把精力映射为拟人化系数：0.0 → 1.56，0.7 → 1.00，1.0 → 0.76。"""
+    """把精力映射为连续系数：越累效率越低、失误风险越高、走神越久。"""
     level = min(1.0, max(0.0, float(energy)))
     raw = 1.0 + (NEUTRAL_ENERGY - level) * FACTOR_SPAN
     factor = min(FACTOR_MAX, max(FACTOR_MIN, raw))
-    return FatigueFactors(k_prob=factor, k_dur=factor, energy=level)
+    efficiency = EFFICIENCY_MIN + (1.0 - EFFICIENCY_MIN) * level
+    mistake_risk = max(
+        0.0, (MISTAKE_ONSET_ENERGY - level) / MISTAKE_ONSET_ENERGY
+    )
+    mistake_risk = min(1.0, mistake_risk)
+    return FatigueFactors(
+        k_prob=factor,
+        k_dur=factor,
+        energy=level,
+        efficiency=efficiency,
+        mistake_risk=mistake_risk,
+    )

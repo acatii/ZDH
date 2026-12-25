@@ -11,10 +11,12 @@ from config.bot_config import FatigueTuning
 
 
 class FatigueMode(Enum):
-    """精力三态：高效专注 / 佛系巡逻 / 安全回神。"""
+    """精力只分活动/休息；效率与失误由连续精力值驱动，不再做三档行为切换。"""
 
-    FOCUSED = "focused"
-    PATROL = "patrol"
+    ACTIVE = "active"
+    # 旧名称保留为别名，避免外部日志/旧测试按旧枚举名引用时崩溃
+    FOCUSED = "active"
+    PATROL = "active"
     RESTING = "resting"
 
 
@@ -28,12 +30,17 @@ class ArbiterState:
 
     def __init__(self, initial_energy: float = 1.0) -> None:
         self.energy = min(1.0, max(0.0, float(initial_energy)))
-        self.mode = FatigueMode.FOCUSED
+        self.mode = FatigueMode.ACTIVE
         self.rest_spot: tuple[str, float, float] | None = None
+        self.rest_destination: tuple[str, float, float] | None = None
         self.rest_started_at: float | None = None
         self.rest_entry_energy: float | None = None
+        self.rest_target_sec: float | None = None
         self.rest_interrupts = 0
         self.rest_completions = 0
+        self.short_rest_until = 0.0
+        self.next_short_rest_at: float | None = None
+        self.short_rest_completions = 0
         self.rest_reentry_cooldown_until = 0.0
         self.last_rest_exit_reason = ""
         self.energy_gap_total = 0.0
@@ -69,6 +76,7 @@ class ArbiterState:
         self._idle_probe_at: float | None = None
         self._last_nudge_at: float | None = None
         self._last_sweep_at: float | None = None
+        self._attack_fatigue_ready_at = 0.0
 
     # ---------------- 精力 ----------------
 
@@ -101,7 +109,10 @@ class ArbiterState:
         rate = max(0.0, fatigue.energy_gain_per_sec)
         if self.rest_started_at is None or self.rest_entry_energy is None:
             return rate
-        span = max(1e-6, float(fatigue.min_rest_sec))
+        span = self.rest_target_sec
+        if span is None:
+            span = fatigue.min_rest_sec
+        span = max(1e-6, float(span))
         needed = max(0.0, fatigue.recover_energy_threshold - self.rest_entry_energy)
         return min(rate, needed / span)
 
@@ -141,18 +152,26 @@ class ArbiterState:
         self._last_energy_time = None
         self._last_activity = None
         self._energy_frozen = False
+        self._attack_fatigue_ready_at = 0.0
 
-    def enter_rest(self, spot: tuple[str, float, float] | None, now: float) -> None:
+    def enter_rest(
+        self,
+        spot: tuple[str, float, float] | None,
+        now: float,
+        target_sec: float | None = None,
+    ) -> None:
         self.mode = FatigueMode.RESTING
         self.rest_spot = spot
         self.rest_started_at = now
         self.rest_entry_energy = self.energy
+        self.rest_target_sec = None if target_sec is None else max(1e-6, float(target_sec))
 
     def exit_rest(self) -> None:
-        self.mode = FatigueMode.FOCUSED
+        self.mode = FatigueMode.ACTIVE
         self.rest_spot = None
         self.rest_started_at = None
         self.rest_entry_energy = None
+        self.rest_target_sec = None
 
     def set_mode(self, mode: FatigueMode) -> None:
         self.mode = mode
@@ -160,6 +179,23 @@ class ArbiterState:
             self.rest_spot = None
             self.rest_started_at = None
             self.rest_entry_energy = None
+            self.rest_target_sec = None
+
+    def clear_rest_destination(self) -> None:
+        self.rest_destination = None
+
+    def attack_fatigue_blocked(self, now: float) -> bool:
+        return float(now) < self._attack_fatigue_ready_at
+
+    def apply_attack_fatigue(
+        self, now: float, efficiency: float, fatigue: FatigueTuning
+    ) -> float:
+        """精力越低攻击后额外间隔越长，体现刷怪效率连续下降。"""
+        delay = max(0.0, 1.0 - min(1.0, max(0.0, float(efficiency)))) * max(
+            0.0, float(fatigue.attack_interval_penalty_sec)
+        )
+        self._attack_fatigue_ready_at = float(now) + delay
+        return delay
 
     # ---------------- 就地休息：补回 / 冷却 / 指标 ----------------
 
@@ -175,7 +211,8 @@ class ArbiterState:
         因此不会出现"刚睡醒又要睡"的随机抖动。
         """
         elapsed = self.rest_elapsed(now)
-        ratio = min(1.0, elapsed / max(1e-6, float(fatigue.min_rest_sec)))
+        span = self.rest_target_sec if self.rest_target_sec is not None else fatigue.min_rest_sec
+        ratio = min(1.0, elapsed / max(1e-6, float(span)))
         entry = self.energy if self.rest_entry_energy is None else self.rest_entry_energy
         target = entry + max(0.0, fatigue.recover_energy_threshold - entry) * ratio
         self.energy = min(fatigue.rest_recover_cap, max(self.energy, target))

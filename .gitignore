@@ -17,3 +17,7 @@ maps/ws/minimap/*
 # 打包产物（exe 留到最后构建，不入库）
 build/
 dist/
+# 实机长跑产物：黑匣子/日志/经验记忆体量很大，不入库
+blackbox/
+data/
+reports/tour_101000000_*

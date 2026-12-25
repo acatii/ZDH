@@ -416,6 +416,68 @@ def test_async_detector_drops_expired_result():
         async_detector.close()
 
 
+def test_async_detector_extends_ttl_when_scan_is_slower_than_window(caplog):
+    """扫描耗时超过保鲜窗时，必须按实测耗时放宽，否则结果刚产出就被丢弃。"""
+    import logging as _logging
+
+    async_detector = AsyncTargetDetector(
+        lambda image: (DetectionBox("monster", 0, 0, 10, 10, 0.9, "fake"),),
+        result_ttl_sec=0.05,
+    )
+    try:
+        # 白盒设置：模拟一次 0.40s 的扫描，结果已存在 0.30s（超过 0.05s 窗，但在 1.5×0.40 内）
+        async_detector._last_compute_sec = 0.40
+        async_detector._result = (DetectionBox("monster", 0, 0, 10, 10, 0.9, "fake"),)
+        async_detector._result_at = time.monotonic() - 0.30
+
+        with caplog.at_level(_logging.WARNING, logger="perception.target_detector"):
+            boxes = async_detector(_frame(np.zeros((16, 16, 3), dtype=np.uint8)))
+
+        assert len(boxes) == 1, "放宽后的有效期必须覆盖一次扫描耗时，结果不能被丢弃"
+        assert async_detector.effective_ttl_sec == pytest.approx(0.60, abs=1e-6)
+        assert any("超过保鲜窗" in rec.getMessage() for rec in caplog.records), "必须显式告知放宽原因"
+    finally:
+        async_detector.close()
+
+
+def test_async_detector_still_drops_results_older_than_extended_window():
+    """放宽后仍要有上限：明显超过 1.5 倍扫描耗时的结果必须继续按无目标处理。"""
+    async_detector = AsyncTargetDetector(
+        lambda image: (DetectionBox("monster", 0, 0, 10, 10, 0.9, "fake"),),
+        result_ttl_sec=0.05,
+    )
+    try:
+        async_detector._last_compute_sec = 0.10
+        async_detector._result = (DetectionBox("monster", 0, 0, 10, 10, 0.9, "fake"),)
+        async_detector._result_at = time.monotonic() - 0.60
+
+        assert async_detector(_frame(np.zeros((16, 16, 3), dtype=np.uint8))) == ()
+    finally:
+        async_detector.close()
+
+
+def test_async_detector_records_compute_duration():
+    """后台线程必须记录单次扫描耗时，供上层判断信息新鲜度上限。"""
+    release = threading.Event()
+
+    def slow_infer(image: np.ndarray) -> tuple[DetectionBox, ...]:
+        release.wait(0.5)
+        return (DetectionBox("monster", 0, 0, 10, 10, 0.9, "fake"),)
+
+    async_detector = AsyncTargetDetector(slow_infer)
+    image = np.zeros((16, 16, 3), dtype=np.uint8)
+    try:
+        async_detector(_frame(image))
+        time.sleep(0.12)
+        release.set()
+        deadline = time.monotonic() + 1.0
+        while async_detector.last_compute_sec < 0.1 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert async_detector.last_compute_sec >= 0.1, "必须记录真实扫描耗时"
+    finally:
+        async_detector.close()
+
+
 def test_async_detector_reports_worker_failure_instead_of_returning_stale_boxes():
     """后台识别抛异常时必须显式失效并清空结果，绝不返回旧框。"""
 

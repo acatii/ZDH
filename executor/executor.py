@@ -23,7 +23,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RNG_SEED = 20240101
 PREEMPT_INTENT_TYPES = frozenset({"emergency_stop", "yield"})
-EDGE_ACTIONS = frozenset({"drop_down", "climb_up", "portal", "jump_up", "jump_step"})
+EDGE_ACTIONS = frozenset(
+    {"drop_down", "climb_up", "portal", "jump_up", "jump_across", "jump_step", "rope_release"}
+)
 
 ARRIVE_DEADBAND = 3.0
 BRAKE_GAIN_SEC = 0.12
@@ -39,8 +41,29 @@ DROP_PRESS_SEC = 0.10
 DROP_POST_JUMP_SEC = 0.08
 DROP_JUMP_MS = 60
 CLIMB_GUARD_SEC = 0.15
-CLIMB_TRIGGER_DEADBAND = 6.0
+#: 黄点每像素约16世界px，绳 x 往往落在两列中点：死区须≥半格(8px)否则永远无法判定对齐；
+#: 实测横向偏差≤10px 时可稳定抓住绳索
+CLIMB_TRIGGER_DEADBAND = 8.0
+#: 爬绳起手前必须先把横向速度压到此值以下，避免惯性冲过绳索位置后悬空按上
+CLIMB_ALIGN_MAX_SPEED = 20.0
 CLIMB_STALL_SEC = 0.80
+#: 一些绳索底端高于角色站立可及高度，需要起跳抓绳；起跳后等待该时长再判断是否抓住
+CLIMB_JUMP_CHECK_SEC = 0.95
+CLIMB_TOP_DISMOUNT_TRIGGER_TOL = 36.0
+CLIMB_JUMP_GRAB_MIN_RISE = 15.0
+#: 起跳抓绳：接近绳索 x 该容差（一格）内后松开方向、只按住上抓绳
+CLIMB_EDGE_GRAB_X_TOL = 16.0
+#: 跳起后提前判定抓绳成功：过 0.70s 仍高出起跳点 30px 说明已挂在绳上继续上升
+CLIMB_EARLY_GRAB_CHECK_SEC = 0.70
+CLIMB_EARLY_GRAB_RISE = 30.0
+#: 未拿到边数据里的 jump_x 时，按距绳该距离起跳兜底
+CLIMB_RUNUP_TRIGGER_DIST = 34.0
+#: 起跳瞬间不能按着 up（实测同时按会抓不住），下一帧（约0.07s）立即按住 up；延迟过久会错过绳底
+CLIMB_JUMP_UP_DELAY_SEC = 0.03
+#: 起跳提前量：观测/量化滞后会让实际位置比预测更靠近平台边缘，
+#: 越界绳索需提前起跳；同时限制总横向跨度不超过安全跳跃距离
+CLIMB_EARLY_TAKEOFF_MAX = 12.0
+CLIMB_JUMP_SAFE_REACH = 58.0
 CLIMB_RISE_EPS = 2.0
 MAX_CLIMB_RETRIES = 2
 JUMP_TRIGGER_DEADBAND = 10.0
@@ -51,8 +74,11 @@ JUMP_MAX_AIR_SEC = 0.95
 JUMP_LAND_RISE_EPS = 8.0
 JUMP_LAND_VY_EPS = 30.0
 JUMP_STEP_HOLD_SEC = 0.45
+JUMP_ACROSS_MAX_AIR_SEC = 1.80
+EDGE_MISTAKE_SHORT_HOLD_SEC = 0.12
 MAX_JUMP_RETRIES = 2
-PORTAL_COOLDOWN_SEC = 0.60
+PORTAL_COOLDOWN_SEC = 0.80
+PORTAL_APPROACH_DEADBAND = 12.0
 BREATH_RELEASE_SEC = 0.08
 BREATH_HOLD_MIN_SEC = 2.5
 BREATH_HOLD_MAX_SEC = 3.5
@@ -92,6 +118,14 @@ class Executor:
         self._edge_started_at = 0.0
         self._edge_retries = 0
         self._edge_anchor_y: float | None = None
+        self._climb_jump_at: float | None = None
+        self._climb_jump_dir: str | None = None
+        self._climb_grab_up_latched = False
+        self._climb_runup_done = False
+        self._across_launched = False
+        self._edge_mistake = False
+        self._edge_mistake_done = False
+        self._edge_mistake_until = 0.0
         self._portal_cooldown_until = 0.0
         # 原子动作边界内挂起的旁路动作（如喝药）与上一帧持键
         self._pending_side: list[str] = []
@@ -375,6 +409,28 @@ class Executor:
             self._edge_phase_at = now
             self._edge_retries = 0
             self._edge_anchor_y = None
+            self._climb_jump_at = None
+            self._climb_jump_dir = None
+            self._climb_grab_up_latched = False
+            self._climb_runup_done = False
+            self._across_launched = False
+            self._edge_mistake = False
+            self._edge_mistake_done = False
+            self._edge_mistake_until = 0.0
+            raw_risk = intent.debug_meta.get("mistake_risk", 0.0)
+            risk = float(raw_risk) if isinstance(raw_risk, (int, float)) else 0.0
+            if risk > 0.0 and action in ("climb_up", "jump_up", "jump_across"):
+                probability = min(
+                    1.0, risk * float(self._config.fatigue.edge_mistake_prob_max)
+                )
+                if probability > 0.0 and self._rng.random() < probability:
+                    self._edge_mistake = True
+                    logger.info(
+                        "精力不足触发边动作失误：%s（风险 %.2f，概率 %.2f）",
+                        action,
+                        risk,
+                        probability,
+                    )
 
         if action == "drop_down":
             return self._edge_drop_down(now)
@@ -388,8 +444,35 @@ class Executor:
         if action == "jump_up":
             return self._edge_jump_up(intent, snapshot, now)
 
+        if action == "jump_across":
+            return self._edge_jump_across(intent, snapshot, now)
+
         if action == "jump_step":
             return self._edge_jump_step(intent, snapshot, now)
+
+        if action == "rope_release":
+            # 挂在绳索中间时先按住 down 顺着绳索爬回下方平台；若仍悬空则跳+方向同时输入跳离，
+            # 每轮交替左右方向，避免卡在单侧死角
+            if self._edge_phase == 0:
+                if now - self._edge_phase_at < 2.8:
+                    holds.add("down")
+                    return holds, pulses
+                self._edge_phase = 1
+                self._edge_phase_at = now
+                release_dir = getattr(self, "_rope_release_dir", "right")
+                holds.add(release_dir)
+                pulses.append(("jump", JUMP_PULSE_MS))
+                return holds, pulses
+            if self._edge_phase == 1:
+                release_dir = getattr(self, "_rope_release_dir", "right")
+                if now - self._edge_phase_at < 0.6:
+                    holds.add(release_dir)
+                    return holds, pulses
+                self._rope_release_dir = "left" if release_dir == "right" else "right"
+                self._edge_phase = 0
+                self._edge_phase_at = now
+                self._edge_action = None
+            return holds, pulses
 
         return holds, pulses
 
@@ -424,12 +507,24 @@ class Executor:
         pulses: list[tuple[str, int]] = []
         predicted_x = snapshot.world_x + snapshot.vx * self._obs_lag_sec
         target_x = intent.target_x
+        raw_rope_x = intent.debug_meta.get("rope_x")
+        rope_x = float(raw_rope_x) if isinstance(raw_rope_x, (int, float)) else None
+        raw_jump_dir = intent.debug_meta.get("jump_grab_dir")
+        jump_grab_dir = raw_jump_dir if raw_jump_dir in ("left", "right") else None
+        raw_jump_x = intent.debug_meta.get("jump_x")
+        jump_x = float(raw_jump_x) if isinstance(raw_jump_x, (int, float)) else None
 
         if self._edge_phase == 0:
-            if target_x is not None and abs(target_x - predicted_x) > CLIMB_TRIGGER_DEADBAND:
-                holds |= self._steer(intent, snapshot, now)
-                return holds, pulses
-            # 到达触发点：刹停进入起跳保护窗
+            if target_x is not None:
+                aligned = (
+                    abs(target_x - snapshot.world_x) <= CLIMB_TRIGGER_DEADBAND
+                    and abs(target_x - predicted_x) <= CLIMB_TRIGGER_DEADBAND
+                    and abs(snapshot.vx) <= CLIMB_ALIGN_MAX_SPEED
+                )
+                if not aligned:
+                    holds |= self._steer(intent, snapshot, now)
+                    return holds, pulses
+            # 到达触发点且横向速度已压住：刹停进入起手保护窗
             self._edge_phase = 1
             self._edge_phase_at = now
             self._edge_anchor_y = snapshot.world_y
@@ -440,8 +535,109 @@ class Executor:
                 return holds, pulses
             self._edge_phase = 2
             self._edge_phase_at = now
+            self._climb_runup_done = False
             if self._edge_anchor_y is None:
                 self._edge_anchor_y = snapshot.world_y
+
+        if self._edge_mistake and not self._edge_mistake_done:
+            # 疲劳失误：爬绳起手误跳一次（松开 up 跳起），由正常重试流程纠正
+            self._edge_mistake_done = True
+            self._edge_phase_at = now
+            pulses.append(("jump", JUMP_PULSE_MS))
+            return holds, pulses
+
+        # 上爬绳索采用「助跑起跳抓绳」：从助跑起点朝绳方向跑，到起跳点按跳并继续按住方向+上
+        if (
+            jump_grab_dir is not None
+            and self._climb_jump_at is None
+            and not self._climb_runup_done
+        ):
+            sign = 1.0 if jump_grab_dir == "right" else -1.0
+            if jump_x is None and rope_x is not None:
+                jump_x = rope_x - sign * CLIMB_RUNUP_TRIGGER_DIST
+            reached = False
+            if jump_x is not None:
+                early = CLIMB_EARLY_TAKEOFF_MAX
+                if rope_x is not None:
+                    early = min(
+                        CLIMB_EARLY_TAKEOFF_MAX,
+                        max(0.0, CLIMB_JUMP_SAFE_REACH - abs(jump_x - rope_x)),
+                    )
+                reached = (
+                    predicted_x >= jump_x - early
+                    if sign > 0
+                    else predicted_x <= jump_x + early
+                )
+            if not reached:
+                holds.add(jump_grab_dir)
+                return holds, pulses
+            self._climb_runup_done = True
+            self._climb_jump_at = now
+            self._climb_jump_dir = jump_grab_dir
+            self._climb_grab_up_latched = False
+            pulses.append(("jump", JUMP_PULSE_MS))
+            holds.add(jump_grab_dir)
+            return holds, pulses
+
+        # 跳跃抓绳窗口：起跳瞬间不能按着 up，离地后按住方向+上抓绳；接近绳索 x 后锁定只按上
+        if self._climb_jump_at is not None:
+            jump_elapsed = now - self._climb_jump_at
+            jump_dir = self._climb_jump_dir
+            predicted_x = snapshot.world_x + snapshot.vx * self._obs_lag_sec
+            if rope_x is not None and jump_elapsed >= 0.08:
+                if jump_dir == "left":
+                    reached_rope = predicted_x <= rope_x + CLIMB_EDGE_GRAB_X_TOL * 0.5
+                elif jump_dir == "right":
+                    reached_rope = predicted_x >= rope_x - CLIMB_EDGE_GRAB_X_TOL * 0.5
+                else:
+                    reached_rope = abs(predicted_x - rope_x) <= CLIMB_EDGE_GRAB_X_TOL
+                if reached_rope:
+                    # 到达绳索 x 后才锁存「只按上」：提前锁存会松方向，导致差一格抓不到绳
+                    # 而掉下平台；锁存后不会因量化读数回跳又补按方向把角色推离绳
+                    self._climb_grab_up_latched = True
+            if jump_dir is not None and not self._climb_grab_up_latched:
+                holds.add(jump_dir)
+            if jump_elapsed >= CLIMB_JUMP_UP_DELAY_SEC:
+                holds.add("up")
+            anchor_y = (
+                self._edge_anchor_y if self._edge_anchor_y is not None else snapshot.world_y
+            )
+            early_grab = (
+                jump_elapsed >= CLIMB_EARLY_GRAB_CHECK_SEC
+                and snapshot.world_y < anchor_y - CLIMB_EARLY_GRAB_RISE
+            )
+            if jump_elapsed < CLIMB_JUMP_CHECK_SEC and not early_grab:
+                return holds, pulses
+            if snapshot.world_y < anchor_y - CLIMB_JUMP_GRAB_MIN_RISE:
+                logger.info("爬绳跳起抓绳成功：离地 %.1fpx", anchor_y - snapshot.world_y)
+                self._climb_jump_at = None
+                self._climb_jump_dir = None
+                self._climb_grab_up_latched = False
+                self._edge_anchor_y = snapshot.world_y
+                self._edge_phase_at = now
+                self._edge_retries = 0
+                holds.clear()
+                holds.add("up")
+            else:
+                self._climb_jump_at = None
+                self._climb_jump_dir = None
+                self._climb_grab_up_latched = False
+                self._edge_anchor_y = anchor_y
+                self._edge_phase_at = now
+            return holds, pulses
+
+        # 绳顶翻越：接近绳顶必须继续按住 up + 朝平台内侧方向跨上平台，
+        # 只按 up 会挂在绳顶，只按左右不会离开绳索。
+        raw_top_y = intent.debug_meta.get("rope_top_y")
+        dismount_dir = intent.debug_meta.get("dismount_dir")
+        if (
+            isinstance(raw_top_y, (int, float))
+            and dismount_dir in ("left", "right")
+            and snapshot.world_y <= float(raw_top_y) + CLIMB_TOP_DISMOUNT_TRIGGER_TOL
+        ):
+            holds.add("up")
+            holds.add(str(dismount_dir))
+            return holds, pulses
 
         # 持续按住 up 爬绳
         holds.add("up")
@@ -456,14 +652,44 @@ class Executor:
             if self._edge_retries < MAX_CLIMB_RETRIES:
                 self._edge_retries += 1
                 self._edge_phase_at = now
-                side = "left" if self._edge_retries % 2 == 1 else "right"
-                logger.info("爬绳 %s 秒未上升，第 %d 次微挪重试", CLIMB_STALL_SEC, self._edge_retries)
-                pulses.append((side, self._pulse_ms()))
+                if target_x is not None and abs(target_x - snapshot.world_x) > CLIMB_TRIGGER_DEADBAND:
+                    # 站在绳索旁边但没抓住：回到起手阶段重新对准绳索 x，而不是原地盲按上
+                    self._edge_phase = 0
+                    self._climb_runup_done = False
+                    logger.info(
+                        "爬绳 %s 秒未上升且横向偏差 %.1fpx，第 %d 次重新对齐触发点",
+                        CLIMB_STALL_SEC,
+                        abs(target_x - snapshot.world_x),
+                        self._edge_retries,
+                    )
+                else:
+                    # 站得准却上不去：跳起抓绳（有助跑方向则朝绳索方向跑跳）
+                    self._climb_jump_at = now
+                    self._climb_jump_dir = jump_grab_dir
+                    self._climb_grab_up_latched = False
+                    self._climb_runup_done = True
+                    logger.info(
+                        "爬绳 %s 秒未上升，%s，第 %d 次跳跃抓绳",
+                        CLIMB_STALL_SEC,
+                        (
+                            f"朝 {jump_grab_dir} 跑跳抓绳"
+                            if jump_grab_dir is not None
+                            else "绳索底端高于站立可及范围"
+                        ),
+                        self._edge_retries,
+                    )
+                    pulses.append(("jump", JUMP_PULSE_MS))
+                    # 起跳当帧先松开 up，等离地后再按住上抓绳
+                    holds.discard("up")
+                    return holds, pulses
             else:
                 logger.warning("爬绳重试已达上限，交回上层重新规划")
                 self._mark_fail(FailCode.CLIMB_RETRY_EXHAUSTED)
                 self._edge_action = None
                 self._edge_phase = 0
+                self._climb_jump_at = None
+                self._climb_jump_dir = None
+                self._climb_runup_done = False
         return holds, pulses
 
     def _edge_jump_up(
@@ -479,6 +705,10 @@ class Executor:
             if target_x is not None and abs(target_x - predicted_x) > JUMP_TRIGGER_DEADBAND:
                 holds |= self._steer(intent, snapshot, now)
                 return holds, pulses
+            # 到位但仍在滑动：先反向点刹，避免惯性把角色带出平台边缘
+            if abs(snapshot.vx) > JUMP_LAUNCH_SETTLE_SPEED:
+                holds.add("left" if snapshot.vx > 0.0 else "right")
+                return holds, pulses
             self._edge_phase = 1
             self._edge_phase_at = now
             self._edge_anchor_y = snapshot.world_y
@@ -490,6 +720,13 @@ class Executor:
             if elapsed < JUMP_LAUNCH_GUARD_SEC or (
                 abs(snapshot.vx) > JUMP_LAUNCH_SETTLE_SPEED and elapsed < 0.35
             ):
+                if abs(snapshot.vx) > JUMP_LAUNCH_SETTLE_SPEED:
+                    holds.add("left" if snapshot.vx > 0.0 else "right")
+                return holds, pulses
+            if self._edge_mistake and not self._edge_mistake_done:
+                # 疲劳失误：上跳时机慢一拍，本帧漏发起跳，后续仍由正常重试完成
+                self._edge_mistake_done = True
+                self._edge_phase_at = now
                 return holds, pulses
             pulses.append(("jump", JUMP_PULSE_MS))
             self._edge_phase = 2
@@ -498,7 +735,13 @@ class Executor:
             return holds, pulses
 
         anchor_y = self._edge_anchor_y if self._edge_anchor_y is not None else snapshot.world_y
-        if snapshot.world_y <= anchor_y - JUMP_LAND_RISE_EPS and abs(snapshot.vy) <= JUMP_LAND_VY_EPS:
+        air_elapsed = now - self._edge_phase_at
+        # 上升途中 vy 也会经过 0，必须等过顶点后再按 vy≈0 判稳；否则会把顶点当成落地
+        if (
+            air_elapsed >= 0.45
+            and snapshot.world_y <= anchor_y - JUMP_LAND_RISE_EPS
+            and abs(snapshot.vy) <= JUMP_LAND_VY_EPS
+        ):
             self._edge_phase = 0
             self._edge_action = None
             return holds, pulses
@@ -511,6 +754,82 @@ class Executor:
                 logger.warning("跳跃上台阶重试已达上限，交回上层重新规划")
                 self._edge_action = None
                 self._edge_phase = 0
+        return holds, pulses
+
+    def _edge_jump_across(
+        self, intent: ActionIntent, snapshot: WorldSnapshot, now: float
+    ) -> tuple[set[str], list[tuple[str, int]]]:
+        """横向跨空隙跳跃：走到起跳点刹停，起跳并持续按住方向，落地或超时结束。"""
+        holds: set[str] = set()
+        pulses: list[tuple[str, int]] = []
+        direction = intent.debug_meta.get("jump_dir")
+        if direction not in ("left", "right"):
+            target_x = intent.target_x
+            direction = "right" if (target_x is None or target_x >= snapshot.world_x) else "left"
+        predicted_x = snapshot.world_x + snapshot.vx * self._obs_lag_sec
+        target_x = intent.target_x
+        raw_takeoff_x = intent.debug_meta.get("takeoff_x")
+        takeoff_x = float(raw_takeoff_x) if isinstance(raw_takeoff_x, (int, float)) else None
+
+        if self._edge_phase == 0:
+            if target_x is not None and abs(target_x - predicted_x) > JUMP_TRIGGER_DEADBAND:
+                holds |= self._steer(intent, snapshot, now)
+                return holds, pulses
+            # 已到助跑起点附近但还在滑动：先反向点刹稳住，避免惯性把角色带出平台边缘
+            if abs(snapshot.vx) > JUMP_LAUNCH_SETTLE_SPEED:
+                holds.add("left" if snapshot.vx > 0.0 else "right")
+                return holds, pulses
+            self._edge_phase = 1
+            self._edge_phase_at = now
+            self._edge_anchor_y = snapshot.world_y
+            return holds, pulses
+
+        if self._edge_phase == 1:
+            elapsed = now - self._edge_phase_at
+            if elapsed < JUMP_LAUNCH_GUARD_SEC or (
+                abs(snapshot.vx) > JUMP_LAUNCH_SETTLE_SPEED and elapsed < 0.35
+            ):
+                return holds, pulses
+            self._edge_phase = 2
+            self._across_launched = False
+            self._edge_phase_at = now
+            self._edge_anchor_y = snapshot.world_y
+            # 不立即返回：继续走下面的助跑/起跳逻辑
+
+        if not self._across_launched:
+            # 助跑：从助跑起点朝起跳点跑，到达起跳点（或助跑超时）时按跳
+            if takeoff_x is not None:
+                reached = (
+                    predicted_x >= takeoff_x
+                    if direction == "right"
+                    else predicted_x <= takeoff_x
+                )
+                if not reached and now - self._edge_phase_at < 1.2:
+                    holds.add(direction)
+                    return holds, pulses
+            self._across_launched = True
+            pulses.append(("jump", JUMP_PULSE_MS))
+            self._edge_phase_at = now
+            self._edge_anchor_y = snapshot.world_y
+            if self._edge_mistake and not self._edge_mistake_done:
+                # 疲劳失误：起跳瞬间慢按方向，导致跳跃距离偏短
+                self._edge_mistake_done = True
+                self._edge_mistake_until = now + EDGE_MISTAKE_SHORT_HOLD_SEC
+                return holds, pulses
+            holds.add(direction)
+            return holds, pulses
+
+        elapsed = now - self._edge_phase_at
+        # 上升最高点（约 0.28s）vy 也接近 0；世界坐标有 16px 量化，必须过顶点（>=0.45s）才认落地，
+        # 否则上升途中 y 读数跳一格就会被误判为已落地，提前松开方向键掉进空隙。
+        landed = elapsed >= 0.45 and abs(snapshot.vy) <= JUMP_LAND_VY_EPS
+        if landed or elapsed >= JUMP_ACROSS_MAX_AIR_SEC:
+            self._edge_phase = 0
+            self._edge_action = None
+            return holds, pulses
+        if self._edge_mistake and now < self._edge_mistake_until:
+            return holds, pulses
+        holds.add(direction)
         return holds, pulses
 
     def _edge_jump_step(
@@ -549,19 +868,20 @@ class Executor:
         target_x = intent.target_x
 
         if self._edge_phase == 0:
-            if target_x is not None and abs(target_x - predicted_x) > ARRIVE_DEADBAND:
+            if target_x is not None and abs(target_x - predicted_x) > PORTAL_APPROACH_DEADBAND:
                 holds |= self._steer(intent, snapshot, now)
                 return holds, pulses
+            # 到门口先松开方向键再按上：传送到达后若还按着左右键，会直接走下小平台坠落
             pulses.append(("up", self._pulse_ms()))
             self._edge_phase = 1
             self._portal_cooldown_until = now + PORTAL_COOLDOWN_SEC
             return holds, pulses
 
-        # 防回传冷却：冷却内不按旧坐标反向走位
+        # 过图等待：冷却内不按方向键；冷却结束仍未切换动作则原地补一次 up，绝不朝旧触发点反向走位
         if now < self._portal_cooldown_until:
             return holds, pulses
-        self._edge_phase = 0
-        self._edge_action = None
+        pulses.append(("up", self._pulse_ms()))
+        self._portal_cooldown_until = now + PORTAL_COOLDOWN_SEC
         return holds, pulses
 
     # ---------------- 工具 ----------------

@@ -23,6 +23,9 @@ class CalibrationProfile:
     scale_y: float
     flip_y: bool = False
     bounds: tuple[float, float, float, float] | None = None
+    #: 小地图黄点标记本身相对角色实际碰撞脚底点的世界坐标偏移（解包地图实测）
+    marker_offset_x: float = 0.0
+    marker_offset_y: float = 0.0
 
     def __post_init__(self) -> None:
         if self.content_width <= 0 or self.content_height <= 0:
@@ -76,16 +79,50 @@ class MinimapCalibrator:
             raise ValueError(f"小地图尺寸不匹配：标定 {expected}，当前 {size}（禁止硬套错误标定）")
 
         sign = -1.0 if self._profile.flip_y else 1.0
-        world_x = self._profile.origin_x + px * self._profile.scale_x
-        world_y = self._profile.origin_y + sign * py * self._profile.scale_y
+        world_x = (
+            self._profile.origin_x + px * self._profile.scale_x + self._profile.marker_offset_x
+        )
+        world_y = (
+            self._profile.origin_y + sign * py * self._profile.scale_y + self._profile.marker_offset_y
+        )
         self._check_bounds(world_x, world_y, clamp_tolerance)
         return world_x, world_y
 
+    def rect_pixel_to_world(
+        self, px: float, py: float, width: float, height: float
+    ) -> tuple[float, float, float, float]:
+        """小地图矩形区域 → 世界区域 (left, top, right, bottom)。
+
+        与 pixel_to_world 不同：这里不叠加玩家黄点 marker_offset，也不裁切校验 bounds，
+        因为滚动视口描述的是地图可见区域，允许包含小地图美术留白。
+        """
+        if width <= 0 or height <= 0:
+            raise ValueError(f"小地图区域宽高必须为正：{width}x{height}")
+        p = self._profile
+        if (
+            px < -1e-6
+            or py < -1e-6
+            or px + width > p.content_width + 1e-6
+            or py + height > p.content_height + 1e-6
+        ):
+            raise ValueError(
+                f"小地图区域越界：({px},{py},{width},{height}) "
+                f"超出完整画布 {p.content_width}x{p.content_height}"
+            )
+        sign = -1.0 if p.flip_y else 1.0
+        x1 = p.origin_x + px * p.scale_x
+        x2 = p.origin_x + (px + width) * p.scale_x
+        y1 = p.origin_y + sign * py * p.scale_y
+        y2 = p.origin_y + sign * (py + height) * p.scale_y
+        return (x1, min(y1, y2), x2, max(y1, y2))
+
     def world_to_pixel(self, wx: float, wy: float) -> tuple[float, float]:
         """世界坐标 → 小地图像素（逆算）。"""
-        px = (wx - self._profile.origin_x) / self._profile.scale_x
+        px = (wx - self._profile.marker_offset_x - self._profile.origin_x) / self._profile.scale_x
         sign = -1.0 if self._profile.flip_y else 1.0
-        py = (wy - self._profile.origin_y) / (sign * self._profile.scale_y)
+        py = (
+            wy - self._profile.marker_offset_y - self._profile.origin_y
+        ) / (sign * self._profile.scale_y)
         return px, py
 
     def _check_bounds(self, world_x: float, world_y: float, clamp_tolerance: float) -> None:

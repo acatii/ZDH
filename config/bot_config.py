@@ -9,11 +9,17 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
 from config.skill_profile import JobSkillProfile
+
+logger = logging.getLogger(__name__)
+
+#: 支持的目标帧率档位（UI 只给这两个按钮）
+SUPPORTED_TARGET_FPS = (30, 60)
 
 # 安全护栏下限（改崩也能被夹回来）
 EDGE_MARGIN_FLOOR = 10.0
@@ -33,7 +39,7 @@ REST_RECOVER_CAP_CEIL = 0.85
 REST_INTERRUPT_COOLDOWN_CEIL_SEC = 600.0
 REST_WAKE_JITTER_CEIL = 0.10
 
-_TUNING_GROUPS = ("combat", "fatigue", "humanize", "safety")
+_TUNING_GROUPS = ("combat", "fatigue", "humanize", "safety", "performance")
 
 
 class ConfigMode(Enum):
@@ -61,13 +67,19 @@ class CombatTuning:
 class FatigueTuning:
     """精力与疲劳：消耗/恢复速率、三档阈值、就地休息与打断冷却。"""
 
-    energy_drain_per_sec: float = 1.5
+    # 完整精力周期 1~2 小时：默认按活跃 80 分钟从 1.0 消耗到休息阈值 0.25，
+    # 再加安全区随机休息 3~10 分钟，总周期约 83~90 分钟。
+    energy_drain_per_sec: float = 0.00015625
     energy_gain_per_sec: float = 4.0
     patrol_energy_threshold: float = 0.65
     rest_energy_threshold: float = 0.25
     recover_energy_threshold: float = 0.90
-    min_rest_sec: float = 8.0
-    max_rest_sec: float = 25.0
+    # 安全区休息时长随机区间：3~10 分钟
+    min_rest_sec: float = 180.0
+    max_rest_sec: float = 600.0
+    # 怪物刷新间隙的短休息：1~10 秒，随机间隔触发
+    short_rest_sec: tuple[float, float] = (1.0, 10.0)
+    short_rest_interval_sec: tuple[float, float] = (300.0, 900.0)
     # 就地休息被打断时，按已休息时长比例补回的精力上限（低于 recover 阈值，
     # 保证"没睡够"不会被误当成"睡饱了"）
     rest_recover_cap: float = 0.85
@@ -75,6 +87,10 @@ class FatigueTuning:
     rest_interrupt_cooldown: tuple[float, float] = (45.0, 60.0)
     # 自然睡醒时的额外随机抖动；下限恒为 recover_energy_threshold，绝不低于它
     rest_wake_jitter: float = 0.0
+    # 精力连续影响刷怪效率与失误：精力 0 时的额外攻击间隔与失误概率上限
+    attack_interval_penalty_sec: float = 0.65
+    attack_miss_prob_max: float = 0.30
+    edge_mistake_prob_max: float = 0.30
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +128,21 @@ class SafetyTuning:
 
 
 @dataclass(frozen=True, slots=True)
+class PerformanceTuning:
+    """性能档：决定主循环目标帧率（好机器用 60，差机器用 30）。"""
+
+    #: 目标 FPS：只允许 30 或 60，其他值按最近档位归一。
+    #: 默认 60：采集与感知都跑在后台线程，主循环实测 <1ms/帧，
+    #: 跑 30 帧等于把抓到的另一半画面白扔（信息获取速度被主循环浪费掉）。
+    target_fps: int = 60
+
+    @property
+    def step_interval_sec(self) -> float:
+        """主循环目标步长（秒）。"""
+        return 1.0 / float(self.target_fps)
+
+
+@dataclass(frozen=True, slots=True)
 class BotConfig:
     """一份完整的机器人运行配置。"""
 
@@ -122,6 +153,7 @@ class BotConfig:
     fatigue: FatigueTuning = field(default_factory=FatigueTuning)
     humanize: HumanizeTuning = field(default_factory=HumanizeTuning)
     safety: SafetyTuning = field(default_factory=SafetyTuning)
+    performance: PerformanceTuning = field(default_factory=PerformanceTuning)
 
     def __post_init__(self) -> None:
         if not self.map_id:
@@ -130,6 +162,15 @@ class BotConfig:
         self._clamp_humanize()
         self._clamp_combat()
         self._clamp_fatigue()
+        self._clamp_performance()
+
+    def _clamp_performance(self) -> None:
+        raw = int(self.performance.target_fps)
+        # 只保留两个实测档位：选错了就归到更稳的一档，不引入未验证的中间值
+        target = min(SUPPORTED_TARGET_FPS, key=lambda fps: abs(fps - raw))
+        if target != raw:
+            logger.warning("目标帧率 %d 不在支持档位 %s，已归一为 %d", raw, SUPPORTED_TARGET_FPS, target)
+        object.__setattr__(self, "performance", replace(self.performance, target_fps=target))
 
     def _clamp_safety(self) -> None:
         safety = self.safety
@@ -213,6 +254,12 @@ class BotConfig:
         cooldown_high = min(
             REST_INTERRUPT_COOLDOWN_CEIL_SEC, max(cooldown_low, float(cooldown_high))
         )
+        min_rest = max(0.0, float(fatigue.min_rest_sec))
+        max_rest = max(min_rest, float(fatigue.max_rest_sec))
+        short_low = min(10.0, max(0.0, float(fatigue.short_rest_sec[0])))
+        short_high = min(10.0, max(short_low, float(fatigue.short_rest_sec[1])))
+        interval_low = max(0.0, float(fatigue.short_rest_interval_sec[0]))
+        interval_high = max(interval_low, float(fatigue.short_rest_interval_sec[1]))
         object.__setattr__(
             self,
             "fatigue",
@@ -222,9 +269,22 @@ class BotConfig:
                 patrol_energy_threshold=patrol,
                 recover_energy_threshold=recover,
                 rest_recover_cap=cap,
+                min_rest_sec=min_rest,
+                max_rest_sec=max_rest,
+                short_rest_sec=(short_low, short_high),
+                short_rest_interval_sec=(interval_low, interval_high),
                 rest_interrupt_cooldown=(cooldown_low, cooldown_high),
                 rest_wake_jitter=min(
                     REST_WAKE_JITTER_CEIL, max(0.0, float(fatigue.rest_wake_jitter))
+                ),
+                attack_interval_penalty_sec=min(
+                    5.0, max(0.0, float(fatigue.attack_interval_penalty_sec))
+                ),
+                attack_miss_prob_max=min(
+                    1.0, max(0.0, float(fatigue.attack_miss_prob_max))
+                ),
+                edge_mistake_prob_max=min(
+                    1.0, max(0.0, float(fatigue.edge_mistake_prob_max))
                 ),
             ),
         )

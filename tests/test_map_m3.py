@@ -460,7 +460,8 @@ def test_override_applies_disable_before_patch_before_add(caplog):
     topology = MapTopology.from_dict(merged)
     assert topology.validate_connectivity().ok is True
     assert topology.node("p2") is None
-    assert topology.min_cost("p0", "p3") == pytest.approx(1.0)
+    # 补边耗时按真实距离计算：0.2s 起步刹停 + |320-190|/125px/s
+    assert topology.min_cost("p0", "p3") == pytest.approx(1.24)
 
 
 def test_override_is_deterministic():

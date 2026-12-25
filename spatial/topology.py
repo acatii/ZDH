@@ -6,18 +6,43 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import heapq
 import itertools
 import json
 import logging
+import math
 import time
 from collections.abc import Mapping, Sequence, Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 PATH_LOCK_DURATION_SEC = 0.6
+
+#: 巡游路线串联时，边动作耗时折算成等效步行像素：与水平速度同量纲，
+#: 这样「爬 3 秒长绳」才会正确地比「走 100px」更贵。
+TOUR_EDGE_HOP_COST_PX = 125.0
+#: 已经站在当前平台上时，优先把这块平台的端点走完再离开：
+#: 否则为了几十像素的触发点优势先爬走，回头还要再横穿一次这块平台。
+TOUR_CURRENT_PLATFORM_BONUS_PX = 128.0
+#: 当前平台到候选平台不可达时加在代价上的惩罚，保证仍能选出下一步而不是死锁。
+TOUR_UNREACHABLE_COST_PX = 1.0e9
+
+# ---- 寻路耗时模型（MAC v83 实测物理参数，与跳跃图一致）----
+WALK_SPEED_PX_S = 125.0
+CLIMB_SPEED_PX_S = 110.0
+JUMP_LAUNCH_SPEED_PX_S = 555.0
+GRAVITY_PX_S2 = 2000.0
+FALL_TERMINAL_SPEED_PX_S = 670.0
+#: 走位起步/刹停、跳跃停稳起跳、爬绳抓绳翻越、下跳按键等固定开销（秒）
+WALK_EDGE_OVERHEAD_SEC = 0.2
+JUMP_EDGE_OVERHEAD_SEC = 0.5
+CLIMB_EDGE_OVERHEAD_SEC = 0.8
+DROP_EDGE_OVERHEAD_SEC = 0.3
+PORTAL_EDGE_TIME_SEC = 1.0
+DEFAULT_EDGE_TIME_SEC = 1.0
 
 # 历史地图/标定工具把爬绳动作写成 "climb"，而执行器只认 "climb_up"；
 # 在加载边界统一归一化，避免爬绳边被当成普通走位而永远上不去。
@@ -217,6 +242,8 @@ class TopologyEdge:
     land_y: float | None = None
     y_min: float | None = None
     y_max: float | None = None
+    disabled: bool = False
+    disabled_reason: str = ""
 
     def __post_init__(self) -> None:
         if self.trigger_x_max < self.trigger_x_min:
@@ -257,12 +284,16 @@ class TopologyEdge:
 
 @dataclass(frozen=True, slots=True)
 class TourWaypoint:
-    """全图巡游航点：平台两端各取一个点，按平台高度从低到高排列。"""
+    """全图巡游航点：按「当前位置出发代价最小」串联，一个平台只顺路走一遍。
+
+    edge_id 非空时表示「边覆盖任务」：必须实际经过该边（绳索/同图传送门）才算完成。
+    """
 
     node_id: str
     x: float
     y: float
     label: str
+    edge_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -588,8 +619,148 @@ class MapTopology:
             self._edges[edge.edge_id] = edge
             self._outgoing[edge.from_node].append(edge)
 
+        # 每条边的估计耗时（秒）：A* 与全点对最小代价统一按真实耗时选路
+        self._edge_time_cost: dict[str, float] = {
+            edge.edge_id: self._estimate_edge_time(edge) for edge in self._edges.values()
+        }
+        # 经验惩罚（秒）：反复失败的边降权而不是一刀切拉黑，由运行时按实测成功率更新
+        self._edge_penalties: dict[str, float] = {}
         # 静态全点对最小代价：Floyd-Warshall 一次算好，供选点做 O(1) 路程评估
         self._all_pairs_cost: dict[tuple[str, str], float] = self._build_all_pairs_cost()
+
+    def tour_fingerprint(self) -> str:
+        """地图内容指纹：节点/边几何与开关决定巡游路线，任何变化都应使缓存失效。
+
+        实测校准（calibrate_edge）会改变 land_x/land_y，因此也会正确触发缓存重建。
+        """
+        payload = {
+            "nodes": [
+                {
+                    "id": node.node_id,
+                    "x": [node.x_min, node.x_max],
+                    "y": node.y,
+                    "segments": node.segments,
+                    "pass_through": node.pass_through,
+                    "decoration": node.decoration,
+                }
+                for node in sorted(self._nodes.values(), key=lambda item: item.node_id)
+            ],
+            "edges": [
+                {
+                    "id": edge.edge_id,
+                    "from": edge.from_node,
+                    "to": edge.to_node,
+                    "action": edge.action,
+                    "trigger": [edge.trigger_x_min, edge.trigger_x_max],
+                    "target": edge.target_x,
+                    "takeoff": edge.takeoff_x,
+                    "land": [edge.land_x, edge.land_y],
+                    "exit": edge.exit_y,
+                    "disabled": edge.disabled,
+                }
+                for edge in sorted(self._edges.values(), key=lambda item: item.edge_id)
+            ],
+        }
+        return hashlib.sha1(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def set_edge_penalty(self, edge_id: str, penalty_sec: float) -> None:
+        """给边加经验耗时惩罚（秒）；<=0 表示清除。只影响 A* 选路，不改地图数据。"""
+        if penalty_sec <= 0.0:
+            self._edge_penalties.pop(edge_id, None)
+        else:
+            self._edge_penalties[edge_id] = float(penalty_sec)
+
+    def edge_penalty(self, edge_id: str) -> float:
+        return self._edge_penalties.get(edge_id, 0.0)
+
+    def calibrate_edge(
+        self,
+        edge_id: str,
+        *,
+        land_x: float | None = None,
+        land_y: float | None = None,
+    ) -> bool:
+        """用实测落点/绳顶覆盖解包估计值（仅内存对象，不改地图文件）。
+
+        解包换算的 land_y 与真实坡道落点常差十几像素，直接导致跳成功被判失败；
+        用多次成功实测的 EMA 值校准后，落地判定与耗时估计都会贴合实际。
+        """
+        edge = self._edges.get(edge_id)
+        if edge is None:
+            return False
+        updates: dict[str, float] = {}
+        if land_x is not None and (edge.land_x is None or abs(edge.land_x - land_x) > 1.0):
+            updates["land_x"] = float(land_x)
+        if land_y is not None and (edge.land_y is None or abs(edge.land_y - land_y) > 1.0):
+            updates["land_y"] = float(land_y)
+        if not updates:
+            return False
+        calibrated = replace(edge, **updates)
+        self._edges[edge_id] = calibrated
+        self._edge_time_cost[edge_id] = self._estimate_edge_time(calibrated)
+        # 全点对缓存按旧值算过，校准后必须重算，否则巡游串联仍用旧耗时
+        self._all_pairs_cost = self._build_all_pairs_cost()
+        logger.info("边 %s 已用实测值校准：%s", edge_id, updates)
+        return True
+
+    @staticmethod
+    def _fall_time(drop: float) -> float:
+        """自由落体耗时：先加速到终端速度，之后匀速（与角色下落物理一致）。"""
+        if drop <= 0.0:
+            return 0.0
+        accel_sec = FALL_TERMINAL_SPEED_PX_S / GRAVITY_PX_S2
+        accel_drop = 0.5 * GRAVITY_PX_S2 * accel_sec * accel_sec
+        if drop <= accel_drop:
+            return math.sqrt(2.0 * drop / GRAVITY_PX_S2)
+        return accel_sec + (drop - accel_drop) / FALL_TERMINAL_SPEED_PX_S
+
+    def _estimate_edge_time(self, edge: TopologyEdge) -> float:
+        """把一条边折算成估计耗时（秒），用于 A* 选路。
+
+        base_cost 是旧地图格式的兼容字段（walk 0.5 / drop 1.2 / jump 1.25 / climb 1.0），
+        与距离无关：爬 300px 长绳和 50px 短绳同价，导致寻路偏好「便宜但实际很慢」的方案。
+        这里统一改成「固定动作开销 + 距离/速度」，地图文件本身不需要改。
+        """
+        trigger_x = (edge.trigger_x_min + edge.trigger_x_max) / 2.0
+        target_x = edge.target_x if edge.target_x is not None else trigger_x
+        run_x = abs(target_x - trigger_x)
+        if edge.action == "jump_across" and edge.land_x is not None and edge.takeoff_x is not None:
+            # 横向跳跃的耗时取决于「助跑 + 空中推进」整段，而不是触发点那一小段
+            run_x = max(run_x, abs(edge.land_x - edge.takeoff_x))
+        exit_y = edge.exit_y
+        land_y = edge.land_y
+        if land_y is None:
+            node = self._nodes.get(edge.to_node)
+            land_y = node.y if node is not None else exit_y
+        drop = 0.0
+        if exit_y is not None and land_y is not None:
+            drop = land_y - exit_y
+        elif exit_y is None and land_y is not None:
+            node = self._nodes.get(edge.from_node)
+            if node is not None:
+                drop = land_y - node.y
+
+        if edge.action == "walk":
+            return WALK_EDGE_OVERHEAD_SEC + run_x / WALK_SPEED_PX_S
+        if edge.action in ("climb_up", "climb_down", "rope_to_rope"):
+            return CLIMB_EDGE_OVERHEAD_SEC + abs(drop) / CLIMB_SPEED_PX_S
+        if edge.action in ("drop_down", "walk_off"):
+            return (
+                DROP_EDGE_OVERHEAD_SEC
+                + self._fall_time(max(0.0, drop))
+                + run_x / WALK_SPEED_PX_S
+            )
+        if edge.action == "jump_up":
+            return (
+                JUMP_EDGE_OVERHEAD_SEC
+                + 2.0 * JUMP_LAUNCH_SPEED_PX_S / GRAVITY_PX_S2
+                + run_x / WALK_SPEED_PX_S
+            )
+        if edge.action == "jump_across":
+            return JUMP_EDGE_OVERHEAD_SEC + run_x / WALK_SPEED_PX_S
+        if edge.action == "portal":
+            return PORTAL_EDGE_TIME_SEC
+        return DEFAULT_EDGE_TIME_SEC
 
     def _build_all_pairs_cost(self) -> dict[tuple[str, str], float]:
         node_ids = tuple(self._nodes)
@@ -600,9 +771,12 @@ class MapTopology:
         for node_id in node_ids:
             dist[(node_id, node_id)] = 0.0
         for edge in self._edges.values():
+            if edge.disabled:
+                continue
             key = (edge.from_node, edge.to_node)
-            if edge.base_cost < dist[key]:
-                dist[key] = edge.base_cost
+            cost = self._edge_time_cost[edge.edge_id]
+            if cost < dist[key]:
+                dist[key] = cost
 
         for mid in node_ids:
             for src in node_ids:
@@ -664,6 +838,8 @@ class MapTopology:
                     land_y=_optional_float(item, "land_y"),
                     y_min=_optional_float(item, "y_min"),
                     y_max=_optional_float(item, "y_max"),
+                    disabled=bool(item.get("disabled", False)),
+                    disabled_reason=str(item.get("disabled_reason") or ""),
                 )
                 for item in data.get("edges", [])
             ]
@@ -716,51 +892,209 @@ class MapTopology:
     def node(self, node_id: str) -> PlatformNode | None:
         return self._nodes.get(node_id)
 
+    def edge(self, edge_id: str) -> TopologyEdge | None:
+        return self._edges.get(edge_id)
+
     def min_cost(self, from_node_id: str, to_node_id: str) -> float | None:
-        """静态全点对最小代价；同平台 0.0，未知平台或不可达返回 None。"""
+        """静态全点对最小代价（估计耗时，单位秒）；同平台 0.0，未知平台或不可达返回 None。"""
         if from_node_id not in self._nodes or to_node_id not in self._nodes:
             return None
         if from_node_id == to_node_id:
             return 0.0
         return self._all_pairs_cost.get((from_node_id, to_node_id))
 
-    def build_full_map_tour(self, margin: float = 40.0) -> tuple[TourWaypoint, ...]:
-        """生成覆盖所有非装饰平台的全图巡游航点。
+    def tour_required_edges(self) -> tuple[TopologyEdge, ...]:
+        """巡游必须实际经过的边：所有可爬绳索（climb_up）与同图传送门（portal）。"""
+        return tuple(
+            sorted(
+                (
+                    edge
+                    for edge in self._edges.values()
+                    if edge.action in ("climb_up", "portal") and not edge.disabled
+                ),
+                key=lambda edge: edge.edge_id,
+            )
+        )
 
-        每个平台取左右两端（窄平台退化为中点），按代表高度从低到高排序；
-        相邻平台之间的移动交给 plan_path，因此会自然经过爬绳/跳跃/下跳边。
+    def build_full_map_tour(
+        self,
+        margin: float = 64.0,
+        start_xy: tuple[float, float] | None = None,
+        start_node_id: str | None = None,
+    ) -> tuple[TourWaypoint, ...]:
+        """生成覆盖所有非装饰平台 + 所有绳索 + 所有同图传送门的**单条长路线**。
+
+        与旧「按平台高度逐层横扫」不同：这里把「一个平台的两端」和「一条必须边」
+        各看成一个待办单元，从 `start_xy` 所在平台出发，每一步都选「从当前位置出发
+        代价最小」的单元，因此不会走完一个平台就横跨全图回头找下一个：
+
+        - 平台单元按进入方向先走近端再穿到远端，一个平台只在顺路方向走一遍；
+        - 边单元到达触发点即执行，执行完的落点平台直接成为下一步起点；
+        - 代价 = 步行像素 + `TOUR_EDGE_HOP_COST_PX` × 边跳数，避免为省几十像素绕一次爬绳。
+
+        传入 `start_xy` 时路线从该点所在平台续接，于是「上一次巡游的终点」天然成为
+        「下一次巡游的起点」，且不要求先回到出生点。上层已吸附好平台时可直接传
+        `start_node_id`，避免小地图纵向量化误差让起点重复吸附失败而退回最低平台。
         """
         if margin < 0.0:
             raise ValueError(f"巡游边距不得为负：{margin}")
-        ordered = sorted(
-            (node for node in self._nodes.values() if not node.decoration),
-            key=lambda node: (-node.y, node.node_id),
-        )
+        nodes = {node.node_id: node for node in self._nodes.values() if not node.decoration}
+        if not nodes:
+            return ()
+        endpoints = {
+            node_id: self._tour_endpoints(node, margin) for node_id, node in nodes.items()
+        }
+
+        start_node = self._nodes.get(start_node_id) if start_node_id is not None else None
+        if start_node is None and start_xy is not None:
+            start_node = self.locate_node(start_xy[0], start_xy[1])
+        if start_xy is not None:
+            cur_x, cur_y = float(start_xy[0]), float(start_xy[1])
+        else:
+            if start_node is None:
+                start_node = min(
+                    (node for node in nodes.values() if not node.decoration),
+                    key=lambda node: (-node.y, node.node_id),
+                )
+            cur_x = (start_node.x_min + start_node.x_max) / 2.0
+            cur_y = start_node.y
+        cur_node_id = start_node.node_id if start_node is not None else None
+
+        remaining_nodes = list(nodes)
+        remaining_edges = list(self.tour_required_edges())
         waypoints: list[TourWaypoint] = []
-        for node in ordered:
-            inner = min(float(margin), (node.x_max - node.x_min) / 4.0)
-            left = node.x_min + inner
-            right = node.x_max - inner
-            left_y = node.height_at(left)
-            right_y = node.height_at(right)
-            waypoints.append(
-                TourWaypoint(
-                    node.node_id,
-                    round(left, 2),
-                    round(node.y if left_y is None else left_y, 2),
-                    f"{node.node_id} 左端",
+        while remaining_nodes or remaining_edges:
+            best: tuple[float, int, str, str, tuple[float, float]] | None = None
+            for node_id in remaining_nodes:
+                entry_x, entry_y, _ = min(
+                    endpoints[node_id],
+                    key=lambda item: math.hypot(item[0] - cur_x, item[1] - cur_y),
                 )
-            )
-            if right - left > 1.0:
-                waypoints.append(
-                    TourWaypoint(
-                        node.node_id,
-                        round(right, 2),
-                        round(node.y if right_y is None else right_y, 2),
-                        f"{node.node_id} 右端",
-                    )
+                cost = self._tour_step_cost(
+                    cur_node_id,
+                    node_id,
+                    math.hypot(entry_x - cur_x, entry_y - cur_y),
+                    current_platform=True,
                 )
+                candidate = (cost, 0, node_id, "", (entry_x, entry_y))
+                if best is None or candidate[:3] < best[:3]:
+                    best = candidate
+            for edge in remaining_edges:
+                approach_x, approach_y = self._tour_edge_approach(edge)
+                cost = self._tour_step_cost(
+                    cur_node_id,
+                    edge.from_node,
+                    math.hypot(approach_x - cur_x, approach_y - cur_y),
+                )
+                candidate = (cost, 1, edge.edge_id, "", (approach_x, approach_y))
+                if best is None or candidate[:3] < best[:3]:
+                    best = candidate
+
+            if best is None:
+                break
+            _, kind, ident, _, entry = best
+            if kind == 0:
+                remaining_nodes.remove(ident)
+                block = self._tour_platform_block(nodes[ident], endpoints[ident], entry)
+                waypoints.extend(block)
+                cur_x, cur_y = block[-1].x, block[-1].y
+                cur_node_id = ident
+            else:
+                edge = next(item for item in remaining_edges if item.edge_id == ident)
+                remaining_edges.remove(edge)
+                waypoints.append(self._tour_edge_waypoint(edge, entry))
+                cur_x, cur_y = self._tour_edge_landing(edge, entry)
+                cur_node_id = edge.to_node
         return tuple(waypoints)
+
+    def _tour_endpoints(
+        self, node: PlatformNode, margin: float
+    ) -> tuple[tuple[float, float, str], ...]:
+        """平台两端航点（x 升序）；窄平台只留中央一点，避免两端来回走位被量化误差带出边缘。"""
+        width = node.x_max - node.x_min
+        if width < margin * 2.0:
+            center = (node.x_min + node.x_max) / 2.0
+            local_y = node.height_at(center)
+            return ((center, node.y if local_y is None else local_y, "中央"),)
+        inner = min(float(margin), width / 4.0)
+        left = node.x_min + inner
+        right = node.x_max - inner
+        left_y = node.height_at(left)
+        right_y = node.height_at(right)
+        points = [(left, node.y if left_y is None else left_y, "左端")]
+        if right - left > 1.0:
+            points.append((right, node.y if right_y is None else right_y, "右端"))
+        return tuple(points)
+
+    def _tour_step_cost(
+        self,
+        from_node_id: str | None,
+        to_node_id: str,
+        distance: float,
+        *,
+        current_platform: bool = False,
+    ) -> float:
+        """从当前平台到目标平台的估计代价：步行像素 + 边耗时×水平速度（量纲统一为像素）。"""
+        if from_node_id is None or from_node_id == to_node_id:
+            bonus = TOUR_CURRENT_PLATFORM_BONUS_PX if current_platform else 0.0
+            return distance - bonus
+        hops = self.min_cost(from_node_id, to_node_id)
+        if hops is None:
+            return distance + TOUR_UNREACHABLE_COST_PX
+        return distance + TOUR_EDGE_HOP_COST_PX * hops
+
+    def _tour_edge_approach(self, edge: TopologyEdge) -> tuple[float, float]:
+        """边任务的执行点：把触发段中心夹到源平台范围内，取该处真实高度。"""
+        node = self._nodes.get(edge.from_node)
+        trigger_x = (edge.trigger_x_min + edge.trigger_x_max) / 2.0
+        if node is None:
+            return trigger_x, 0.0
+        trigger_x = min(max(trigger_x, node.x_min), node.x_max)
+        local_y = node.height_at(trigger_x)
+        return trigger_x, node.y if local_y is None else local_y
+
+    def _tour_edge_landing(
+        self, edge: TopologyEdge, approach: tuple[float, float]
+    ) -> tuple[float, float]:
+        """边执行完的落点：优先用边声明的 land_x/land_y，缺失时退回目标平台高度。"""
+        node = self._nodes.get(edge.to_node)
+        land_x = edge.land_x if edge.land_x is not None else edge.target_x
+        if land_x is None:
+            land_x = approach[0]
+        if edge.land_y is not None:
+            return land_x, edge.land_y
+        if node is None:
+            return land_x, approach[1]
+        local_y = node.height_at(land_x)
+        return land_x, node.y if local_y is None else local_y
+
+    def _tour_platform_block(
+        self,
+        node: PlatformNode,
+        points: tuple[tuple[float, float, str], ...],
+        entry: tuple[float, float],
+    ) -> list[TourWaypoint]:
+        """把一个平台的航点按「进入方向」排好：先走近端，再顺路穿到远端。"""
+        entry_x = entry[0]
+        if len(points) > 1 and abs(entry_x - points[-1][0]) < abs(entry_x - points[0][0]):
+            ordered = tuple(reversed(points))
+        else:
+            ordered = points
+        return [
+            TourWaypoint(node.node_id, round(x, 2), round(y, 2), f"{node.node_id} {suffix}")
+            for x, y, suffix in ordered
+        ]
+
+    def _tour_edge_waypoint(
+        self, edge: TopologyEdge, approach: tuple[float, float]
+    ) -> TourWaypoint:
+        return TourWaypoint(
+            edge.from_node,
+            round(approach[0], 2),
+            round(approach[1], 2),
+            f"边 {edge.edge_id}（{edge.action}：{edge.from_node}→{edge.to_node}）",
+            edge_id=edge.edge_id,
+        )
 
     # ---------------- 连通性自检 ----------------
 
@@ -785,6 +1119,8 @@ class MapTopology:
         adjacency = {node_id: [] for node_id in node_ids}
         reverse: dict[str, list[str]] = {node_id: [] for node_id in node_ids}
         for edge in self._edges.values():
+            if edge.disabled:
+                continue
             if edge.to_node not in adjacency[edge.from_node]:
                 adjacency[edge.from_node].append(edge.to_node)
             if edge.from_node not in reverse[edge.to_node]:
@@ -980,6 +1316,84 @@ class MapTopology:
         derived.sort(key=lambda edge: edge.edge_id)
         return derived
 
+    def floor_height(
+        self,
+        x: float,
+        y: float,
+        y_tolerance: float = 60.0,
+        x_tolerance: float = 10.0,
+    ) -> float | None:
+        """返回 x 处最接近 y 的真实地面高度；附近没有地面段返回 None。
+
+        小地图黄点纵轴存在数十像素偏差（点精灵底边对齐脚底 + 量化），
+        直接拿观测 y 去探空会把「读数偏低」误判成「前方是空隙」；
+        先用本方法取到脚下真实地面高度，再用它作为探空基准。
+        """
+        best: float | None = None
+        for node in self._nodes.values():
+            if x < node.x_min - x_tolerance or x > node.x_max + x_tolerance:
+                continue
+            for height in node.local_heights_near(x, radius=x_tolerance):
+                distance = abs(height - y)
+                if distance > y_tolerance:
+                    continue
+                if best is None or distance < abs(best - y):
+                    best = height
+        return best
+
+    def has_floor(
+        self,
+        x: float,
+        y: float,
+        y_tolerance: float = 32.0,
+        x_tolerance: float = 10.0,
+    ) -> bool:
+        """探空：坐标正下方是否有**真实地面段**（按原始段几何，不看节点 x 区间）。
+
+        一个平台节点可能由多段地面拼成，节点 x 区间覆盖到的地方不一定有地面：
+        多段节点内部存在空隙时，`locate_node` 会因节点高度区间命中而误判「脚下有地」，
+        于是按目标 x 一路走进空隙掉到下层。走位前必须用本方法逐段探空。
+        """
+        for node in self._nodes.values():
+            if x < node.x_min - x_tolerance or x > node.x_max + x_tolerance:
+                continue
+            for height in node.local_heights_near(x, radius=x_tolerance):
+                if abs(height - y) <= y_tolerance:
+                    return True
+        return False
+
+    def shares_surface(
+        self,
+        node_a: str,
+        node_b: str,
+        y_tolerance: float = 24.0,
+        min_overlap_x: float = 16.0,
+    ) -> bool:
+        """两块平台是否其实是**同一块地面**（x 重叠且重叠处高度差在容差内）。
+
+        解包数据里存在 p39/p43、p66/p68、p75/p77 这类上下重叠、高度只差几像素的
+        重复平台：吸附时根本不可区分（y 读数差 16px 就能在两者间翻转），
+        于是「到达对侧平台」永远判不出来。巡游到达判定按本方法把它们视为同一块地面。
+        """
+        if node_a == node_b:
+            return False
+        a = self._nodes.get(node_a)
+        b = self._nodes.get(node_b)
+        if a is None or b is None:
+            return False
+        lo = max(a.x_min, b.x_min)
+        hi = min(a.x_max, b.x_max)
+        if hi - lo < min_overlap_x:
+            return False
+        probe_x = (lo + hi) / 2.0
+        height_a = a.height_at(probe_x)
+        height_b = b.height_at(probe_x)
+        if height_a is None:
+            height_a = a.y
+        if height_b is None:
+            height_b = b.y
+        return abs(height_a - height_b) <= y_tolerance
+
     def locate_node(
         self,
         x: float,
@@ -1061,9 +1475,11 @@ class MapTopology:
                 return self._reconstruct(came_from, node_id)
 
             for edge in self._outgoing.get(node_id, ()):
-                if edge.edge_id in blocked_edges:
+                if edge.disabled or edge.edge_id in blocked_edges:
                     continue
-                tentative = g_score[node_id] + edge.base_cost
+                tentative = g_score[node_id] + self._edge_time_cost.get(
+                    edge.edge_id, edge.base_cost
+                ) + self._edge_penalties.get(edge.edge_id, 0.0)
                 if tentative < g_score.get(edge.to_node, float("inf")):
                     g_score[edge.to_node] = tentative
                     came_from[edge.to_node] = edge

@@ -152,6 +152,19 @@ def _enter_rest(arbiter: Arbiter, ctx: ArbiterContext, now: float = 0.0) -> Acti
 
 # ---------------- 就地休息 ----------------
 
+def test_energy_efficiency_and_mistake_risk_change_continuously():
+    full = fatigue_factors(1.0)
+    half = fatigue_factors(0.5)
+    empty = fatigue_factors(0.0)
+
+    assert full.efficiency == pytest.approx(1.0)
+    assert full.mistake_risk == pytest.approx(0.0)
+    assert empty.efficiency == pytest.approx(0.55)
+    assert empty.mistake_risk == pytest.approx(1.0)
+    assert empty.efficiency < half.efficiency < full.efficiency
+    assert 0.0 < half.mistake_risk < 1.0
+
+
 def test_rest_is_in_place_without_safe_spot_walk():
     memory = MapExperienceMemory()
     for index in range(4):
@@ -167,17 +180,21 @@ def test_rest_is_in_place_without_safe_spot_walk():
 def test_rest_gate_blocks_when_monster_speed_or_ground_is_unsafe():
     ctx = _context(_rest_config())
     moving = Arbiter(initial_energy=0.1).decide(_snapshot(vx=50.0), now=0.0, context=ctx)
-    airborne = Arbiter(initial_energy=0.1).decide(_snapshot(vy=60.0), now=0.0, context=ctx)
-    on_rope = Arbiter(initial_energy=0.1).decide(
-        _snapshot(on_rope=True), now=0.0, context=ctx
+    airborne = Arbiter(initial_energy=0.1).decide(
+        _snapshot(airborne=True), now=0.0, context=ctx
     )
     monster = Arbiter(initial_energy=0.1).decide(
         _snapshot(monsters=((40.0, 0.0),)), now=0.0, context=ctx
     )
+    # 挂绳可算安全点：即使地面平台不安全也允许休息
+    on_rope = Arbiter(initial_energy=0.1).decide(
+        _snapshot(on_rope=True), now=0.0, context=ctx
+    )
 
-    for intent in (moving, airborne, on_rope):
+    for intent in (moving, airborne):
         assert intent.intent_type != "rest"
     assert monster.intent_type == "attack"
+    assert on_rope.intent_type == "rest"
 
 
 def test_rest_exits_on_low_hp_and_drinks():
@@ -285,6 +302,7 @@ def test_natural_wake_energy_floor_is_recover_threshold():
         **{
             "fatigue.rest_wake_jitter": 0.08,
             "fatigue.min_rest_sec": 1.0,
+            "fatigue.max_rest_sec": 1.0,
             "fatigue.energy_gain_per_sec": 12.0,
         }
     )
@@ -309,6 +327,99 @@ def test_natural_wake_energy_floor_is_recover_threshold():
     assert arbiter.state.mode is not FatigueMode.RESTING
     assert arbiter.state.energy >= fatigue.recover_energy_threshold
     assert intent.intent_type != "rest"
+
+
+def test_default_energy_cycle_with_safe_rest_is_one_to_two_hours():
+    config = BotConfig.standard(MAP_ID, _skills())
+    fatigue = config.fatigue
+    active = (1.0 - fatigue.rest_energy_threshold) / fatigue.energy_drain_per_sec
+    assert 3600.0 <= active + fatigue.min_rest_sec <= 7200.0
+    assert 3600.0 <= active + fatigue.max_rest_sec <= 7200.0
+    # 安全区休息为 3~10 分钟、间隙短休息不超过 10 秒
+    assert (fatigue.min_rest_sec, fatigue.max_rest_sec) == (180.0, 600.0)
+    assert 0.0 < fatigue.short_rest_sec[0] <= fatigue.short_rest_sec[1] <= 10.0
+
+
+def test_safe_rest_random_duration_is_between_3_and_10_minutes():
+    ctx = _context(_rest_config())
+    arbiter = Arbiter(initial_energy=0.1)
+    intent = arbiter.decide(_snapshot(), now=0.0, context=ctx)
+    assert intent.intent_type == "rest"
+    target = arbiter.state.rest_target_sec
+    assert target is not None and 180.0 <= target <= 600.0
+
+    still = arbiter.decide(_snapshot(), now=target - 1.0, context=ctx)
+    assert still.intent_type == "rest"
+    awake = arbiter.decide(_snapshot(), now=target + 0.1, context=ctx)
+    assert awake.intent_type != "rest"
+    assert arbiter.state.mode is FatigueMode.FOCUSED
+    assert arbiter.state.energy >= ctx.config.fatigue.recover_energy_threshold
+
+
+def test_short_rest_in_monster_gap_lasts_within_10s_without_energy_drain():
+    cfg = _rest_config(
+        **{
+            "fatigue.energy_drain_per_sec": 1.0,
+            "fatigue.short_rest_sec": (1.0, 3.0),
+            "fatigue.short_rest_interval_sec": (0.0, 0.0),
+        }
+    )
+    ctx = _context(cfg)
+    arbiter = Arbiter(initial_energy=1.0)
+    arbiter.decide(_snapshot(), now=0.0, context=ctx)
+    started = arbiter.decide(_snapshot(), now=0.1, context=ctx)
+    assert started.intent_type == "hold"
+    assert started.debug_meta.get("short_rest") is True
+    until = arbiter.state.short_rest_until
+    assert 0.1 + 1.0 <= until <= 0.1 + 3.0
+    energy_before = arbiter.state.energy
+
+    during = arbiter.decide(_snapshot(), now=0.5, context=ctx)
+    assert during.intent_type == "hold"
+    assert arbiter.state.energy == pytest.approx(energy_before), "短休息不消耗也不回复精力"
+
+    # 怪物进入判定半径：短休息立即被打断
+    interrupted = arbiter.decide(_snapshot(monsters=((40.0, 0.0),)), now=0.6, context=ctx)
+    assert interrupted.intent_type != "hold"
+    assert arbiter.state.short_rest_until == 0.0
+
+
+def test_rope_is_safe_point_for_short_rest_even_with_ground_monster():
+    cfg = _rest_config(
+        **{
+            "fatigue.short_rest_sec": (1.0, 2.0),
+            "fatigue.short_rest_interval_sec": (0.0, 0.0),
+        }
+    )
+    ctx = _context(cfg)
+    arbiter = Arbiter(initial_energy=0.8)
+    rope_with_monster = _snapshot(on_rope=True, monsters=((40.0, 0.0),))
+    arbiter.decide(rope_with_monster, now=0.0, context=ctx)
+    started = arbiter.decide(rope_with_monster, now=0.1, context=ctx)
+    assert started.intent_type == "hold"
+    assert started.debug_meta.get("short_rest") is True
+    assert 0.1 + 1.0 <= arbiter.state.short_rest_until <= 0.1 + 2.0
+
+
+def test_safe_rest_uses_rope_as_backup_when_ground_safe_zone_unavailable():
+    ctx = _context(_rest_config())
+    arbiter = Arbiter(initial_energy=0.1)
+    rope_with_monster = _snapshot(on_rope=True, monsters=((40.0, 0.0),))
+    started = arbiter.decide(rope_with_monster, now=0.0, context=ctx)
+    assert started.intent_type == "rest"
+    assert arbiter.state.mode is FatigueMode.RESTING
+
+    # 挂在绳上时地面怪物不强制打断，继续安全区休息
+    still = arbiter.decide(rope_with_monster, now=1.0, context=ctx)
+    assert still.intent_type == "rest"
+    assert arbiter.state.mode is FatigueMode.RESTING
+
+    # 受击掉血仍必须立即退出
+    damaged = arbiter.decide(
+        _snapshot(on_rope=True, monsters=((40.0, 0.0),), hp=0.9), now=1.2, context=ctx
+    )
+    assert damaged.intent_type != "rest"
+    assert arbiter.state.mode is not FatigueMode.RESTING
 
 
 def test_energy_frozen_then_resumed_counts_only_new_time():

@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 
 from core.contracts import DetectionBox, FramePacket
+from perception.nameplate_identity import NameplateIdentity
 
 # 高频推理与抓屏并发时避免 OpenCV 线程池抢占 CPU
 cv2.setNumThreads(1)
@@ -447,9 +448,12 @@ class TemplateTargetDetector:
       再用 TM_SQDIFF_NORMED + 掩码匹配，避开与游戏背景不符的绿色区域。
 
     性能取舍（实机必须，否则主循环会被拖死）：模板匹配耗时与"模板数 × 画面像素"成正比，
-    1280x720 单模板带掩码约 170ms。因此这里做两件事：
-    1) 同一怪物文件夹只启用轮廓面积最大的 max_per_folder 张（默认 1 张）；
-    2) 宽度达到 _SCALE_WIDTH_MIN 的画面先降到 _MATCH_SCALE 再匹配，命中坐标再换算回原尺寸。
+    1280x720 单模板带掩码约 170ms，20 张模板一次全屏扫描约 3.4s。因此这里做两件事：
+    1) 同一怪物文件夹只启用轮廓面积最大的 max_per_folder 张（默认 3 张，模板越多越慢）；
+    2) 保留降采样通道（`_MATCH_SCALE` / `_SCALE_WIDTH_MIN`），但实测半分辨率会把
+       掩码差值从 0.0001 抬到 0.0985（远超 0.05 阈值），精度不可接受，故当前按原尺寸匹配。
+    由此推出的部署约束：单张扫描耗时随模板数线性增长，必须放进 `AsyncTargetDetector`
+    后台线程执行，主循环只读结果；模板总数要保持在一张扫描远小于保鲜窗的量级。
     """
 
     def __init__(
@@ -490,6 +494,15 @@ class TemplateTargetDetector:
             label: _scale_template(template, mask)
             for label, (template, mask) in self._templates.items()
         }
+        # 玩家名字标签的字形身份校验器：按匹配尺度各建一个，
+        # 避免"整块灰度相似"把怪物名/地名/装饰文字误判成玩家。
+        self._player_identities: dict[float, NameplateIdentity] = {}
+        for label, (template, _mask) in self._templates.items():
+            if label in PLAYER_LABELS:
+                self._player_identities[1.0] = NameplateIdentity(template)
+        for label, (template, _mask) in self._scaled.items():
+            if label in PLAYER_LABELS:
+                self._player_identities[_MATCH_SCALE] = NameplateIdentity(template)
 
     @property
     def has_templates(self) -> bool:
@@ -608,7 +621,28 @@ class TemplateTargetDetector:
                         source="template",
                     )
                 )
+        # 玩家候选必须通过字形身份校验，避免整块灰度相似就当成玩家
+        boxes = [
+            box
+            for box in boxes
+            if box.label not in PLAYER_LABELS or self._player_identity_ok(box, search, scale)
+        ]
         return self._suppress(boxes)
+
+    def _player_identity_ok(
+        self, box: DetectionBox, search: np.ndarray, scale: float
+    ) -> bool:
+        """用字形身份校验玩家候选；没有可解析字形模板时保持原有行为。"""
+        identity = self._player_identities.get(scale)
+        if identity is None or not identity.available:
+            return True
+        template_h, template_w = identity.template_shape
+        x = int(round(box.x1 * scale))
+        y = int(round(box.y1 * scale))
+        if x < 0 or y < 0 or x + template_w > search.shape[1] or y + template_h > search.shape[0]:
+            return True
+        patch = search[y : y + template_h, x : x + template_w]
+        return bool(identity.accepts(patch))
 
     @staticmethod
     def _suppress(boxes: list[DetectionBox]) -> list[DetectionBox]:
@@ -654,6 +688,11 @@ def _box_iou(a: DetectionBox, b: DetectionBox) -> float:
 DEFAULT_ASYNC_RESULT_TTL_SEC = 3.0
 #: 关闭异步识别时等待后台线程收尾的最长秒数
 ASYNC_CLOSE_TIMEOUT_SEC = 2.0
+#: 有效保鲜窗相对「实测单次扫描耗时」的倍数。
+#: 掩码模板匹配是 O(模板数 × 画面像素)，1280x720 单模板约 170ms，20 张就是 3.4s——
+#: 已经超过默认保鲜窗 3.0s，此时后台算出来的框会在产出瞬间被判过期并丢弃，
+#: 主循环永远看不到目标（信息被凭空浪费）。因此保鲜窗至少放宽到一次扫描耗时的 1.5 倍。
+ASYNC_TTL_OVER_SCAN_RATIO = 1.5
 
 
 class AsyncTargetDetector:
@@ -664,7 +703,9 @@ class AsyncTargetDetector:
     把识别与主循环解耦：主循环每帧只做一次覆盖式投入（O(1)），后台线程永远处理最新帧。
 
     语义（零静默失败）：
-    - 结果超过 result_ttl_sec 未刷新一律返回空元组，并打印一次失效说明；
+    - 结果超过有效期未刷新一律返回空元组，并打印一次失效说明；
+    - 有效期 = max(result_ttl_sec, 1.5 × 实测单次扫描耗时)：扫描本身比保鲜窗还慢时
+      自动放宽，否则算出来的框会在产出瞬间被判过期，等于白算；
     - 后台识别抛异常时记录 traceback 并标记线程失效，之后一律返回空元组（绝不返回旧框）。
     """
 
@@ -685,10 +726,27 @@ class AsyncTargetDetector:
         self._stop = False
         self._error: str | None = None
         self._stale_logged = False
+        self._last_compute_sec = 0.0
+        self._ttl_extended_logged = False
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
         self._thread.start()
 
     # ---------------- 主循环侧 ----------------
+
+    @property
+    def last_compute_sec(self) -> float:
+        """最近一次后台识别的耗时（秒）：供上层判断扫描是否比保鲜窗还慢。"""
+        return self._last_compute_sec
+
+    @property
+    def result_ttl_sec(self) -> float:
+        """配置的保鲜窗（秒），实际有效期见 `effective_ttl_sec`。"""
+        return self._ttl
+
+    @property
+    def effective_ttl_sec(self) -> float:
+        """实际使用的保鲜窗：扫描更慢时按 1.5 倍耗时放宽，避免结果刚产出就被丢弃。"""
+        return max(self._ttl, self._last_compute_sec * ASYNC_TTL_OVER_SCAN_RATIO)
 
     def __call__(self, frame: FramePacket) -> tuple[DetectionBox, ...]:
         if self._error is not None:
@@ -702,15 +760,26 @@ class AsyncTargetDetector:
             result_at = self._result_at
         if not boxes:
             return ()
+        window = self.effective_ttl_sec
+        if self._last_compute_sec > self._ttl and not self._ttl_extended_logged:
+            self._ttl_extended_logged = True
+            logger.warning(
+                "怪框识别单帧已耗时 %.2fs，超过保鲜窗 %.1fs：已按 1.5 倍耗时放宽到 %.1fs，"
+                "否则每次扫描结果都会在产出瞬间被判过期；"
+                "若要更快刷新，请减少 models/templates 下的模板数量或缩小扫描区域",
+                self._last_compute_sec,
+                self._ttl,
+                window,
+            )
         age = time.monotonic() - result_at
-        if age <= self._ttl:
+        if age <= window:
             self._stale_logged = False
             return boxes
         if not self._stale_logged:
             logger.warning(
-                "怪框识别结果已过期 %.1fs（阈值 %.1fs），本帧按「无目标」处理",
+                "怪框识别结果已过期 %.1fs（有效期 %.1fs），本帧按「无目标」处理",
                 age,
-                self._ttl,
+                window,
             )
             self._stale_logged = True
         return ()
@@ -746,6 +815,7 @@ class AsyncTargetDetector:
                     return
                 frame = self._frame_slot
                 self._frame_slot = None
+            started = time.perf_counter()
             try:
                 boxes = tuple(self._detector(frame))
             except Exception as exc:  # noqa: BLE001 - 显式上报后失效，绝不吞掉
@@ -756,6 +826,9 @@ class AsyncTargetDetector:
                     self._error = f"{type(exc).__name__}: {exc}"
                     self._frame_slot = None
                 return
+            # 单次扫描耗时只作保鲜窗自适应的依据：写 float 在 CPython 下是原子的，
+            # 主线程读到的旧值最坏让判断延后一帧，不影响正确性。
+            self._last_compute_sec = time.perf_counter() - started
             with self._cond:
                 self._result = boxes
                 self._result_at = time.monotonic()

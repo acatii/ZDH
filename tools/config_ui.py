@@ -25,6 +25,7 @@ import cv2
 import numpy as np
 
 from config.user_config import (
+    DEFAULT_TARGET_FPS,
     DEFAULT_USER_CONFIG_PATH,
     UserConfig,
     default_user_config,
@@ -33,6 +34,7 @@ from config.user_config import (
     load_user_config,
     save_user_config,
 )
+from config.bot_config import SUPPORTED_TARGET_FPS
 from config.vitals import VitalsProfile, parse_hsv_range, parse_roi
 from core.version import APP_VERSION
 
@@ -62,7 +64,7 @@ STEP_HINTS: tuple[str, ...] = (
     "选择 Arduino Leonardo 的串口（例如 COM3）。不确定时先插好控制板再点「刷新」。",
     "填写血条/蓝条的像素矩形与颜色范围；Windows 可抓屏预览并自动取色，其他系统请手动填写。",
     "选择地图 JSON 与职业技能 JSON，并点「地图体检」确认平台之间能互相到达。",
-    "设置喝药阈值、紧急血量与检测间隔；紧急血量必须低于喝药阈值。",
+    "设置喝药阈值、紧急血量、检测间隔与画面帧率；紧急血量必须低于喝药阈值。",
 )
 PERCENT_LABEL_HINT = "按百分数填写，例如 45 表示 45%"
 #: 窗口标题（含版本号，便于用户报障时确认版本）
@@ -139,6 +141,18 @@ def _parse_detect_interval(text: Any) -> int:
     return value
 
 
+def _parse_target_fps(text: Any) -> int:
+    try:
+        value = int(str(text).strip())
+    except ValueError as exc:
+        raise ValueError(f"目标帧率必须是整数：{text!r}") from exc
+    if value not in SUPPORTED_TARGET_FPS:
+        raise ValueError(
+            f"目标帧率只能选 {' 或 '.join(str(v) for v in SUPPORTED_TARGET_FPS)}：{value}"
+        )
+    return value
+
+
 def config_from_form(values: Mapping[str, Any]) -> UserConfig:
     """把界面上的文本字段统一转成 UserConfig；所有错误均为中文 ValueError。"""
     hp_roi = _parse_roi_field(values.get("hp_roi", ""), "血条 ROI")
@@ -161,6 +175,7 @@ def config_from_form(values: Mapping[str, Any]) -> UserConfig:
         potion_hp_threshold=parse_percent_text(values.get("potion_pct", ""), "喝药阈值"),
         emergency_hp_threshold=parse_percent_text(values.get("emergency_pct", ""), "紧急血量"),
         detect_interval=_parse_detect_interval(values.get("detect_interval", "")),
+        target_fps=_parse_target_fps(values.get("target_fps", DEFAULT_TARGET_FPS)),
     )
 
 
@@ -180,6 +195,7 @@ def format_config_summary(config: UserConfig) -> str:
             f"喝药阈值：{format_percent_text(config.potion_hp_threshold)}%",
             f"紧急血量：{format_percent_text(config.emergency_hp_threshold)}%",
             f"检测间隔：{config.detect_interval} 帧",
+            f"画面帧率：{config.target_fps} fps",
         )
     )
 
@@ -412,6 +428,7 @@ class ConfigWizard:
         self.potion_pct = tk.StringVar()
         self.emergency_pct = tk.StringVar()
         self.detect_interval = tk.StringVar()
+        self.target_fps = tk.StringVar(value=str(DEFAULT_TARGET_FPS))
 
     @property
     def _form_vars(self) -> tuple[Any, ...]:
@@ -428,6 +445,7 @@ class ConfigWizard:
             self.potion_pct,
             self.emergency_pct,
             self.detect_interval,
+            self.target_fps,
         )
 
     def _attach_dirty_traces(self) -> None:
@@ -450,6 +468,7 @@ class ConfigWizard:
         self.potion_pct.set(format_percent_text(config.potion_hp_threshold))
         self.emergency_pct.set(format_percent_text(config.emergency_hp_threshold))
         self.detect_interval.set(str(config.detect_interval))
+        self.target_fps.set(str(config.target_fps))
         self._dirty = False
 
     def _load_initial_config(self) -> None:
@@ -480,6 +499,7 @@ class ConfigWizard:
                 "potion_pct": self.potion_pct.get(),
                 "emergency_pct": self.emergency_pct.get(),
                 "detect_interval": self.detect_interval.get(),
+                "target_fps": self.target_fps.get(),
             }
         )
 
@@ -695,6 +715,20 @@ class ConfigWizard:
             self.detect_interval,
             hint="每 N 帧识别一次怪物；数值越大越省 CPU，但反应更慢，默认 3",
         )
+        fps_row = self._ttk.Frame(frame)
+        fps_row.grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self._ttk.Label(fps_row, text="画面帧率").pack(side="left")
+        for fps in SUPPORTED_TARGET_FPS:
+            self._ttk.Radiobutton(
+                fps_row,
+                text=f"{fps} fps",
+                value=str(fps),
+                variable=self.target_fps,
+            ).pack(side="left", padx=(12, 0))
+        self._ttk.Label(
+            fps_row,
+            text="电脑性能好选 60（时序更准），较慢的机器选 30（更稳、更省 CPU）",
+        ).pack(side="left", padx=(16, 0))
         self._ttk.Label(frame, text="最终汇总", font=("TkDefaultFont", 11, "bold")).grid(
             row=6, column=0, columnspan=2, sticky="w", pady=(14, 4)
         )

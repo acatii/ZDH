@@ -542,7 +542,10 @@ def test_from_dict_auto_derive_drops_merges_into_graph():
 
     actions = [edge.action for edge in topology.edges]
     assert actions.count("drop_down") == 4
-    assert topology.min_cost("top_floor", "deep_floor") == pytest.approx(2.4)
+    one_drop = topology.min_cost("top_floor", "mid_floor")
+    two_drops = topology.min_cost("top_floor", "deep_floor")
+    assert one_drop > 0.0
+    assert two_drops > one_drop, "耗时模型下两段下跳必须严格贵于一段（旧逻辑两段都是 2.4 常数）"
 
     path = topology.plan_path(200.0, -120.0, 220.0, 200.0)
     assert path is not None
@@ -553,7 +556,8 @@ def test_min_cost_all_pairs_cache():
     topology = _topology()
 
     assert topology.min_cost("p_left", "p_left") == 0.0
-    assert topology.min_cost("p_left", "p_right") == pytest.approx(1.0)
+    # walk 边耗时 = 0.2s 起步刹停 + |460-185|/125px/s（不再是写死的 base_cost=1.0）
+    assert topology.min_cost("p_left", "p_right") == pytest.approx(2.4)
     assert topology.min_cost("p_right", "p_left") is None
     assert topology.min_cost("p_left", "ghost") is None
 
@@ -577,7 +581,9 @@ def test_memory_applies_travel_cost_from_topology():
 
     zone = ZoneKey("p_right", 5)
     assert zone in plain
-    assert costed[zone] == pytest.approx(plain[zone] - 0.2 * 1.0)
+    # 经验评分按「拓扑估计耗时」折算路程代价，不写死具体秒数
+    travel_cost = _topology().min_cost("p_left", "p_right")
+    assert costed[zone] == pytest.approx(plain[zone] - 0.2 * travel_cost)
 
 
 def test_memory_excludes_unreachable_hotspot():

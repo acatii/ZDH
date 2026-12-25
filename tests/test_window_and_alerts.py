@@ -8,8 +8,27 @@ import time
 import numpy as np
 import pytest
 
-from capture.window_source import WindowFrameSource
+from capture.window_source import WindowFocusGuard, WindowFrameSource, should_refocus
 from runtime.alerts import DesktopAlertNotifier
+
+
+def test_should_refocus_only_when_game_window_is_not_foreground():
+    """游戏窗口不在前台必须判定为「需要拉回」：HID 按键只会送给前台窗口。
+
+    实测长跑 21:38~21:45 卡死 7 分钟，就是别的窗口抢走了前台焦点，机器人发出的
+    方向/跳全部落到别的程序上，日志里只有「长时间无位移」，看不出根因。
+    """
+    assert should_refocus(3212276, 3212276) is False
+    assert should_refocus(0, 3212276) is True
+    assert should_refocus(999, 3212276) is True
+    assert should_refocus(999, None) is False
+
+
+def test_window_focus_guard_rejects_invalid_arguments():
+    with pytest.raises(ValueError):
+        WindowFocusGuard("")
+    with pytest.raises(ValueError):
+        WindowFocusGuard("WingsMS", interval_sec=0)
 
 
 def _wait_until(predicate, timeout: float = 2.0, interval: float = 0.005) -> bool:

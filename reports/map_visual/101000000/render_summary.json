@@ -1,0 +1,45 @@
+{
+  "map_id": "101000000",
+  "bounds": [
+    -1283.0,
+    -4654.0,
+    1588.0,
+    492.0
+  ],
+  "world_size": [
+    2871,
+    5146
+  ],
+  "nodes": 98,
+  "segments": 1205,
+  "ropes": 36,
+  "portals": 6,
+  "tiles": [
+    {
+      "file": "tile_00.png",
+      "y_from": -4654.0,
+      "y_to": -3454.0
+    },
+    {
+      "file": "tile_01.png",
+      "y_from": -3454.0,
+      "y_to": -2254.0
+    },
+    {
+      "file": "tile_02.png",
+      "y_from": -2254.0,
+      "y_to": -1054.0
+    },
+    {
+      "file": "tile_03.png",
+      "y_from": -1054.0,
+      "y_to": 146.0
+    },
+    {
+      "file": "tile_04.png",
+      "y_from": 146.0,
+      "y_to": 492.0
+    }
+  ],
+  "minimap_base": "maps\\ws\\minimap\\101000000.png"
+}

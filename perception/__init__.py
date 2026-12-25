@@ -8,13 +8,16 @@ from perception.target_detector import (
     LieBannerProbe,
     TemplateTargetDetector,
 )
+from perception.vision_worker import LatestVisionWorker, VisionResult
 
 __all__ = [
     "DetectorConfig",
     "HybridTargetDetector",
+    "LatestVisionWorker",
     "LieBannerProbe",
     "MinimapScrollTracker",
     "TemplateTargetDetector",
+    "VisionResult",
     "WhiteFrameDetector",
     "YellowDotTracker",
     "suppress_highlight_dots",

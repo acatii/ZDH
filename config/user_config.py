@@ -38,6 +38,7 @@ from config.bot_config import (
     MAX_POTION_THRESHOLD,
     MIN_EMERGENCY_HP_THRESHOLD,
     MIN_POTION_THRESHOLD,
+    SUPPORTED_TARGET_FPS,
 )
 from config.physics_profile import (
     DEFAULT_PHYSICS_PATH,
@@ -58,6 +59,7 @@ DEFAULT_USER_CONFIG_PATH = Path("config/user_config.json")
 DEFAULT_MAP_PATH = Path("maps/default_map.json")
 DEFAULT_WINDOW_TITLE = "MapleStory"
 DEFAULT_DETECT_INTERVAL = 3
+DEFAULT_TARGET_FPS = 60
 DEFAULT_POTION_HP_THRESHOLD = 0.45
 DEFAULT_EMERGENCY_HP_THRESHOLD = 0.15
 
@@ -72,6 +74,7 @@ _ALLOWED_TOP_LEVEL = frozenset(
         "physics",
         "detect_interval",
         "safety",
+        "target_fps",
     }
 )
 _ALLOWED_SAFETY = frozenset({"potion_hp_threshold", "emergency_hp_threshold"})
@@ -132,6 +135,8 @@ class UserConfig:
     potion_hp_threshold: float = DEFAULT_POTION_HP_THRESHOLD
     emergency_hp_threshold: float = DEFAULT_EMERGENCY_HP_THRESHOLD
     detect_interval: int = DEFAULT_DETECT_INTERVAL
+    #: 目标帧率档位：30 稳定省资源，60 时序更准（需要更快的主机）
+    target_fps: int = DEFAULT_TARGET_FPS
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "window_title", _require_text(self.window_title, "窗口标题"))
@@ -165,6 +170,12 @@ class UserConfig:
             "detect_interval",
             _require_int(self.detect_interval, "检测间隔", minimum=1),
         )
+        fps = _require_int(self.target_fps, "目标帧率", minimum=1)
+        if fps not in SUPPORTED_TARGET_FPS:
+            raise ValueError(
+                f"目标帧率只能选 {' 或 '.join(str(v) for v in SUPPORTED_TARGET_FPS)}：{fps}"
+            )
+        object.__setattr__(self, "target_fps", fps)
 
     # ---------------- 与既有运行配置的桥接 ----------------
 
@@ -174,6 +185,10 @@ class UserConfig:
             "safety.potion_hp_threshold": self.potion_hp_threshold,
             "safety.emergency_hp_threshold": self.emergency_hp_threshold,
         }
+
+    def performance_overrides(self) -> dict[str, int]:
+        """把帧率档位转成 BotConfig 覆盖项。"""
+        return {"performance.target_fps": self.target_fps}
 
     def validate_files(self) -> tuple[str, ...]:
         """统一校验地图、技能与物理档案；返回非阻断性 WARNING 中文提示。"""
@@ -203,6 +218,7 @@ class UserConfig:
             "skills": self.skill_path,
             "physics": self.physics_path,
             "detect_interval": self.detect_interval,
+            "target_fps": self.target_fps,
             "safety": {
                 "potion_hp_threshold": self.potion_hp_threshold,
                 "emergency_hp_threshold": self.emergency_hp_threshold,
@@ -255,6 +271,8 @@ class UserConfig:
             potion_hp_threshold=raw_safety["potion_hp_threshold"],
             emergency_hp_threshold=raw_safety["emergency_hp_threshold"],
             detect_interval=data["detect_interval"],
+            # 旧版配置页没有该字段：缺省按默认档位，不阻塞启动
+            target_fps=data.get("target_fps", DEFAULT_TARGET_FPS),
         )
 
 

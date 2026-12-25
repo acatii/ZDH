@@ -24,6 +24,8 @@ from config.skill_profile import (
 )
 from sandbox import run_memory_navigation_sandbox, run_navigation_sandbox
 from spatial.calibration import CalibrationProfile, MinimapCalibrator
+from spatial.jump_model import jump_airtime_for_rise, physical_jump_metrics
+from spatial.memory import SAFE_DECAY_HALF_LIFE
 from spatial.memory import MapExperienceMemory, ZoneKey
 from spatial.topology import MapTopology, PathLatch, PlatformNode
 
@@ -624,6 +626,190 @@ def test_memory_rejects_unknown_node_in_rest_spot():
         memory.observe("ghost_platform", 50.0, [], now=float(visit))
 
     assert memory.pick_safe_rest_spot(50.0, 0.0, _topology(), min_safe_score=3.0) is None
+
+
+def test_memory_visible_window_remembers_platform_spawn_count_and_interval():
+    memory = MapExperienceMemory()
+    topology = _topology()
+    # 可见窗口覆盖 p_bottom 与 p_upper，不覆盖 p_right
+    rect = (0.0, -80.0, 420.0, 20.0)
+
+    observed = memory.observe_visible(
+        topology,
+        50.0,
+        "p_bottom",
+        rect,
+        [(50.0, 0.0), (80.0, 0.0), (300.0, -50.0), (520.0, 0.0)],
+        now=0.0,
+    )
+
+    assert set(observed) == {"p_bottom", "p_upper"}
+    bottom = memory.platform_spawn("p_bottom")
+    upper = memory.platform_spawn("p_upper")
+    assert bottom is not None and bottom.last_count == 2 and bottom.max_count == 2
+    assert upper is not None and upper.last_count == 1
+    # VR 窗口外平台与窗口外的怪都不得写入记忆
+    assert memory.platform_spawn("p_right") is None
+
+    # 可见窗口内清光：记录清光时间
+    memory.observe_visible(topology, 50.0, "p_bottom", rect, [], now=10.0)
+    assert memory.platform_spawn("p_bottom").last_count == 0
+    assert memory.platform_spawn("p_bottom").last_cleared_at == pytest.approx(10.0)
+    assert memory.platform_spawn("p_right") is None
+
+    # 再次可见刷怪：按清光→再刷间隔更新周期与数量
+    memory.observe_visible(
+        topology,
+        50.0,
+        "p_bottom",
+        rect,
+        [(50.0, 0.0), (80.0, 0.0), (300.0, -50.0)],
+        now=30.0,
+    )
+    bottom = memory.platform_spawn("p_bottom")
+    assert bottom is not None
+    assert bottom.last_count == 2
+    assert bottom.respawn_interval_sec == pytest.approx(20.0)
+    assert bottom.spawn_events == 1
+    assert bottom.avg_count == pytest.approx(2.0)
+    upper = memory.platform_spawn("p_upper")
+    assert upper is not None and upper.respawn_interval_sec == pytest.approx(20.0)
+
+
+def test_memory_map_overview_keeps_offscreen_history_and_shared_respawn():
+    memory = MapExperienceMemory()
+    topology = _topology()
+    both = (0.0, -80.0, 420.0, 20.0)
+    right_only = (440.0, -40.0, 620.0, 40.0)
+
+    # 可见 p_bottom(2只) + p_upper(1只)
+    memory.observe_visible(
+        topology,
+        50.0,
+        "p_bottom",
+        both,
+        [(50.0, 0.0), (80.0, 0.0), (300.0, -50.0)],
+        now=0.0,
+    )
+    memory.observe_visible(topology, 50.0, "p_bottom", both, [], now=10.0)
+    # 再次刷怪：两个平台都得到 20s 周期
+    memory.observe_visible(
+        topology,
+        50.0,
+        "p_bottom",
+        both,
+        [(50.0, 0.0), (80.0, 0.0), (300.0, -50.0)],
+        now=30.0,
+    )
+    memory.observe_visible(topology, 50.0, "p_bottom", both, [], now=40.0)
+
+    # 视口移动到 p_right：p_bottom / p_upper 进入窗口外
+    memory.observe_visible(topology, 520.0, "p_right", right_only, [], now=42.0)
+    overview = memory.map_monster_overview(topology, 50.0)
+    by_id = {item.node_id: item for item in overview.platforms}
+
+    assert overview.visible_node_ids == ("p_right",)
+    assert overview.map_avg_count == pytest.approx(1.5)
+    assert overview.map_respawn_interval_sec == pytest.approx(20.0)
+    assert by_id["p_right"].visible is True
+    assert by_id["p_right"].estimated_alive_count == 0.0
+
+    bottom = by_id["p_bottom"]
+    assert bottom.visible is False and bottom.observed is True
+    assert bottom.last_count == 0
+    # 清光后 10s / 20s 周期 = 0.5；预计 2 只 → 1.0 只
+    assert bottom.respawn_readiness == pytest.approx(0.5)
+    assert bottom.estimated_alive_count == pytest.approx(1.0)
+    assert bottom.alive_source == "respawn_projection"
+    assert bottom.interval_from_map is False
+
+    upper = by_id["p_upper"]
+    assert upper.visible is False and upper.observed is True
+    assert upper.estimated_alive_count == pytest.approx(0.5)
+    assert overview.offscreen_estimated_count == pytest.approx(1.5)
+
+
+def test_memory_map_overview_uses_map_prior_for_unseen_platforms():
+    memory = MapExperienceMemory()
+    topology = _topology()
+    memory.observe_visible(
+        topology,
+        50.0,
+        "p_bottom",
+        (0.0, -40.0, 220.0, 40.0),
+        [(50.0, 0.0), (80.0, 0.0)],
+        now=0.0,
+    )
+    overview = memory.map_monster_overview(topology, 1.0)
+    by_id = {item.node_id: item for item in overview.platforms}
+    unseen = by_id["p_right"]
+    assert unseen.observed is False
+    assert unseen.visible is False
+    assert unseen.count_source == "map_prior"
+    assert unseen.alive_source == "map_prior"
+    assert unseen.expected_count == pytest.approx(2.0)
+    assert unseen.estimated_alive_count == pytest.approx(1.0)
+    assert overview.visible_monster_count == 2
+
+
+def test_physics_jump_model_matches_unpacked_physics_constants():
+    metrics = physical_jump_metrics()
+    assert metrics.apex_height == pytest.approx(555.0 * 555.0 / 4000.0)
+    assert metrics.flat_airtime == pytest.approx(2 * 555.0 / 2000.0)
+    assert metrics.flat_range == pytest.approx(125.0 * 2 * 555.0 / 2000.0)
+    assert metrics.safe_rise == pytest.approx(metrics.apex_height * 0.90)
+    assert metrics.safe_range == pytest.approx(metrics.flat_range * 0.90)
+    assert jump_airtime_for_rise(0.0) == pytest.approx(0.0)
+    assert jump_airtime_for_rise(metrics.apex_height) == pytest.approx(
+        metrics.flat_airtime / 2.0
+    )
+    with pytest.raises(ValueError):
+        jump_airtime_for_rise(metrics.apex_height + 1.0)
+
+
+def test_memory_persists_and_penalizes_or_decays_safe_spots(tmp_path):
+    topology = _topology()
+    memory = MapExperienceMemory(map_id="101000000")
+    for index in range(4):
+        memory.observe("p_bottom", 50.0, [], now=float(index))
+    assert memory.pick_safe_rest_spot(50.0, 0.0, topology, now=3.0) is not None
+
+    # 长时间未再确认：安全分按半衰期衰减后不再达标
+    far_future = 3.0 + 2 * SAFE_DECAY_HALF_LIFE
+    assert memory.pick_safe_rest_spot(50.0, 0.0, topology, now=far_future) is None
+
+    # 受击/休息被打断惩罚：安全分清零
+    memory.penalize_safe_spot("p_bottom", 50.0, now=4.0)
+    assert memory.pick_safe_rest_spot(50.0, 0.0, topology, now=4.0) is None
+
+    path = tmp_path / "101000000.json"
+    memory.save(path)
+    loaded = MapExperienceMemory.load(path, expected_map_id="101000000")
+    assert loaded.map_id == "101000000"
+    assert loaded.zone_count == memory.zone_count
+    assert loaded.platform_spawn("p_bottom") is not None
+
+    try:
+        MapExperienceMemory.load(path, expected_map_id="999999999")
+    except ValueError as exc:
+        assert "地图不匹配" in str(exc)
+    else:
+        raise AssertionError("地图不匹配的经验记忆必须拒绝加载")
+
+
+def test_memory_visible_empty_platform_does_not_get_safe_score_without_player():
+    memory = MapExperienceMemory()
+    topology = _topology()
+    rect = (0.0, -80.0, 420.0, 20.0)
+    for visit in range(4):
+        memory.observe_visible(
+            topology, 50.0, "p_bottom", rect, [], now=float(visit)
+        )
+
+    topo = _topology()
+    spot = memory.pick_safe_rest_spot(50.0, 0.0, topo, min_safe_score=1.0)
+    assert spot is not None
+    assert spot[0] == "p_bottom", "只有玩家实际站立的平台才累积安全分"
 
 
 # ---------------- 职业技能档案 ----------------

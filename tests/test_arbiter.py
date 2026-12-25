@@ -6,7 +6,12 @@ from dataclasses import replace
 
 import pytest
 
-from arbiter.arbiter import Arbiter, ArbiterContext
+from arbiter.arbiter import (
+    PORTAL_TRANSITION_GRACE_SEC,
+    TOUR_BLIND_HOLD_SEC,
+    Arbiter,
+    ArbiterContext,
+)
 from arbiter.state import FatigueMode
 from config.bot_config import BotConfig, ConfigMode
 from config.physics_profile import (
@@ -230,6 +235,7 @@ def _snapshot(
     stale: bool = False,
     blind: bool = False,
     blind_duration: float = 0.0,
+    debug_meta: dict | None = None,
 ) -> WorldSnapshot:
     player = DetectionBox("player", 100, 100, 120, 140, 0.9, "test")
     targets: list[DetectionBox] = [player]
@@ -258,6 +264,7 @@ def _snapshot(
         player_box=player,
         lie_detect_triggered=lie,
         frame_stale=stale,
+        debug_meta={} if debug_meta is None else dict(debug_meta),
     )
 
 
@@ -380,6 +387,56 @@ def test_p0_map_mismatch_triggers_emergency_stop():
     assert "脱图" in intent.reason
 
 
+def test_p0_tolerates_single_frame_unknown_map_then_stops():
+    """过传送门瞬间地图读不出来（map_id 为空）不得单帧就踢停整轮，超宽限仍必须急停。"""
+    arbiter = Arbiter()
+    ctx = _context(_basic_skills())
+    unknown = _snapshot(map_id="")
+
+    first = arbiter.decide(unknown, now=0.0, context=ctx)
+    assert first.priority != 0, "单帧读不到地图只应视为过图，不应立即急停"
+
+    still_ok = arbiter.decide(unknown, now=1.5, context=ctx)
+    assert still_ok.priority != 0, "宽限期内仍不得急停"
+
+    stopped = arbiter.decide(unknown, now=PORTAL_TRANSITION_GRACE_SEC + 0.1, context=ctx)
+    assert stopped.priority == 0
+    assert stopped.intent_type == "emergency_stop"
+    assert "脱图" in stopped.reason
+
+
+def test_p0_unknown_map_timer_resets_when_map_readable_again():
+    """读到正确地图后必须清零宽限计时，避免下一段过图白占宽限。"""
+    arbiter = Arbiter()
+    ctx = _context(_basic_skills())
+    unknown = _snapshot(map_id="")
+
+    arbiter.decide(unknown, now=0.0, context=ctx)
+    arbiter.decide(_snapshot(), now=2.0, context=ctx)
+
+    again = arbiter.decide(unknown, now=3.0, context=ctx)
+    assert again.priority != 0, "地图曾恢复可读，重新不可读必须重新计时"
+
+
+def test_tour_blind_holds_then_stops_after_hold_limit():
+    """巡游中短暂失位只握持不发键，超过握持上限仍必须按定位丢失急停。"""
+    arbiter = Arbiter()
+    ctx = replace(_context(_basic_skills()), tour_mode=True)
+    arbiter.bind(ctx)
+
+    held = arbiter.decide(_snapshot(blind=True, blind_duration=1.0), now=1.0, context=ctx)
+    assert held.priority != 0, "巡游中短暂失位不得直接急停"
+    assert held.intent_type == "hold", "失位期间必须握持不发键"
+
+    stopped = arbiter.decide(
+        _snapshot(blind=True, blind_duration=TOUR_BLIND_HOLD_SEC + 0.5),
+        now=TOUR_BLIND_HOLD_SEC + 1.0,
+        context=ctx,
+    )
+    assert stopped.priority == 0
+    assert "定位丢失" in stopped.reason
+
+
 def test_p0_fires_when_potions_keep_failing():
     arbiter = Arbiter()
     ctx = _context(_basic_skills())
@@ -482,6 +539,39 @@ def test_priority_matrix_emergency_lie_potion_unstuck_combat_idle():
     assert unstuck.debug_meta["fail_code"] == "F001_STUCK"
     assert attack.intent_type == "attack" and attack.priority == 4
     assert idle.intent_type == "idle" and idle.priority == 5
+
+
+def test_unstuck_escalates_to_deliberate_drop_after_repeated_no_progress():
+    """原地连续脱困无位移时必须升级为主动下跳换层。
+
+    真机实测角色在 world=(-160,-3905) 卡死 60s+：脱困（跳+方向）与松绳恢复互相打断，
+    每 2.5s 各刷一条告警，位置一动不动，整轮巡游就此废掉。
+    """
+    skills = _basic_skills()
+    config = BotConfig.advanced(
+        MAP_ID,
+        skills,
+        overrides={
+            "safety.stuck_timeout_sec": 1.0,
+            "fatigue.energy_drain_per_sec": 0.0,
+            "humanize.idle_pause_probability": 0.0,
+        },
+    )
+    ctx = _context(skills, config=config)
+    arbiter = Arbiter()
+    stuck_world = (50.0, 0.0)
+    intents = [
+        arbiter.decide(_snapshot(world=stuck_world), now=1.05 * step, context=ctx)
+        for step in range(0, 8)
+    ]
+    unstuck = [it for it in intents if it.intent_type == "unstuck"]
+    drop = [it for it in intents if it.debug_meta.get("edge_action") == "drop_down"]
+    assert len(unstuck) >= 2, f"原地不动应先持续触发普通脱困，实际 {[it.intent_type for it in intents]}"
+    assert all(it.debug_meta.get("edge_action") != "drop_down" for it in unstuck), (
+        "普通脱困只跳+换方向，不带下跳动作"
+    )
+    assert drop, f"连续脱困都没位移后必须主动下跳换层，实际 {[it.intent_type for it in intents]}"
+    assert drop[0].debug_meta["fail_code"] == "F001_STUCK"
 
 
 # ---------------- 战斗与技能 ----------------
@@ -619,8 +709,47 @@ def test_rest_yields_to_nearby_monster():
 
     intent = arbiter.decide(_snapshot(monsters=((30.0, 0.0),)), now=0.0, context=ctx)
 
+    # 低精力且当前位置有怪：不原地休息，优先前往已知安全区
     assert arbiter.state.mode is not FatigueMode.RESTING
-    assert intent.intent_type == "attack"
+    assert arbiter.state.rest_destination is not None
+    assert intent.target_id == "e_walk"
+
+    # 到达安全区且无怪后自动进入休息
+    arrived = arbiter.decide(_snapshot(world=(520.0, 0.0)), now=12.0, context=ctx)
+    assert arbiter.state.mode is FatigueMode.RESTING
+    assert arbiter.state.rest_destination is None
+    assert arrived.intent_type == "rest"
+
+
+def test_low_energy_continuous_efficiency_and_attack_miss():
+    skills = _basic_skills()
+    base = BotConfig.standard(MAP_ID, skills)
+    cfg = replace(
+        base,
+        humanize=replace(base.humanize, idle_pause_probability=0.0),
+        fatigue=replace(
+            base.fatigue,
+            attack_interval_penalty_sec=0.8,
+            attack_miss_prob_max=1.0,
+        ),
+    )
+    ctx = _context(skills, config=cfg)
+    arbiter = Arbiter(initial_energy=0.0)
+    snapshot = _snapshot(monsters=((80.0, 0.0),))
+
+    first = arbiter.decide(snapshot, now=0.0, context=ctx)
+    assert first.intent_type == "attack"
+    assert first.debug_meta.get("mistake") == "attack_miss"
+    assert first.debug_meta.get("energy_efficiency", 1.0) < 1.0
+    assert first.debug_meta.get("mistake_risk") == pytest.approx(1.0)
+    assert first.debug_meta.get("facing") in (-1, 1)
+
+    # 疲劳导致攻击后间隔增加：紧接着的帧不能再次攻击
+    blocked = arbiter.decide(snapshot, now=0.10, context=ctx)
+    assert blocked.intent_type != "attack"
+    # 间隔结束后恢复攻击（体现“刷怪效率逐步降低”）
+    ready = arbiter.decide(snapshot, now=0.60, context=ctx)
+    assert ready.intent_type == "attack"
 
 
 def test_damage_interrupts_rest_and_starts_clear_cooldown():
@@ -741,18 +870,117 @@ def test_decide_feeds_memory_observations_online():
     assert any(zone.node_id == "p_left" for zone, _score in hotspots)
 
 
-def test_patrol_stays_on_current_platform_while_focused_crosses_floor():
+def test_decide_feeds_visible_monster_memory_only_inside_vr_window():
+    memory = MapExperienceMemory()
+    ctx = _context(_basic_skills(), memory=memory)
+    arbiter = Arbiter()
+
+    # 可见窗口覆盖 p_left 与 p_right：p_right 上的怪也要写入平台刷怪记忆
+    arbiter.decide(
+        _snapshot(
+            world=(50.0, 0.0),
+            monsters=((470.0, 0.0),),
+            debug_meta={"visible_world_rect": (-10.0, -60.0, 700.0, 60.0)},
+        ),
+        now=1.0,
+        context=ctx,
+    )
+    right = memory.platform_spawn("p_right")
+    assert right is not None
+    assert right.last_count == 1
+    assert right.last_seen_at == pytest.approx(1.0)
+
+    # 可见窗口只覆盖 p_left 时，窗口外 p_right 的怪不得写入/清光记忆
+    offscreen_memory = MapExperienceMemory()
+    offscreen_ctx = _context(_basic_skills(), memory=offscreen_memory)
+    Arbiter().decide(
+        _snapshot(
+            world=(50.0, 0.0),
+            monsters=((470.0, 0.0),),
+            debug_meta={"visible_world_rect": (-10.0, -60.0, 220.0, 60.0)},
+        ),
+        now=1.0,
+        context=offscreen_ctx,
+    )
+    assert offscreen_memory.platform_spawn("p_right") is None
+
+
+def test_choose_goal_uses_offscreen_monster_estimate_when_no_visible_monsters():
+    skills = _basic_skills()
+    topo = MapTopology.from_dict(
+        {
+            "map_id": MAP_ID,
+            "nodes": [
+                {"node_id": "p_left", "x_min": 0, "x_max": 200, "y": 0},
+                {"node_id": "p_right", "x_min": 440, "x_max": 600, "y": 0},
+                {"node_id": "p_top", "x_min": 0, "x_max": 200, "y": -100},
+            ],
+            "edges": [
+                {
+                    "edge_id": "e_walk",
+                    "from_node": "p_left",
+                    "to_node": "p_right",
+                    "action": "walk",
+                    "trigger_x_min": 180,
+                    "trigger_x_max": 190,
+                    "target_x": 460,
+                },
+                {
+                    "edge_id": "e_top",
+                    "from_node": "p_left",
+                    "to_node": "p_top",
+                    "action": "walk",
+                    "trigger_x_min": 60,
+                    "trigger_x_max": 70,
+                    "target_x": 100,
+                    "base_cost": 0.5,
+                },
+            ],
+        }
+    )
+    memory = MapExperienceMemory()
+    # 窗口外 p_right 已知刷新周期 20s，当前仍残留 1 只（但本轮被空挥拉黑）
+    memory.observe("p_right", 520.0, [520.0], now=0.0)
+    memory.observe("p_right", 520.0, [], now=1.0)
+    memory.observe("p_right", 520.0, [520.0], now=21.0)
+    # 当前可见窗口只有 p_left，且没有怪
+    memory.observe("p_left", 50.0, [], now=30.0)
+
+    ctx = ArbiterContext(
+        topology=topo,
+        skills=skills,
+        config=BotConfig.standard(MAP_ID, skills),
+        memory=memory,
+    )
+    arbiter = Arbiter()
+    arbiter.state.block_whiff_area("p_right", 30.0, 60.0)
+    goal = arbiter._choose_goal(
+        ctx,
+        _snapshot(world=(50.0, 0.0)),
+        topo.locate_node(50.0, 0.0),
+        [],
+        [],
+        30.0,
+    )
+
+    assert goal == pytest.approx((100.0, -100.0), abs=1e-6), "应选择窗口外未探索平台 p_top"
+
+
+def test_low_energy_no_longer_switches_to_local_patrol_state():
     memory = MapExperienceMemory()
     memory.observe("p_right", 520.0, [520.0], now=0.0)
     memory.observe("p_right", 520.0, [520.0], now=1.0)
     ctx = _context(_basic_skills(), memory=memory)
 
     focused = Arbiter(initial_energy=1.0).decide(_snapshot(), now=2.0, context=ctx)
-    patrol = Arbiter(initial_energy=0.5).decide(_snapshot(), now=2.0, context=ctx)
+    tired = Arbiter(initial_energy=0.5).decide(_snapshot(), now=2.0, context=ctx)
 
-    assert focused.target_id == "e_walk"  # 专注：跨层去热点
-    assert patrol.target_id == "p_left"  # 巡逻：只在本层
-    assert patrol.target_x == pytest.approx(100.0)
+    # 0.5 精力仍高于休息阈值，不应切成“只准本层”的三档状态，
+    # 而是继续正常目标选择、由连续效率/失误曲线体现疲劳
+    assert focused.target_id == "e_walk"
+    assert tired.target_id == "e_walk"
+    assert tired.debug_meta.get("energy_efficiency", 1.0) < 1.0
+    assert tired.debug_meta.get("mistake_risk", 0.0) > 0.0
 
 
 def test_rest_respects_min_and_max_duration():
@@ -761,12 +989,16 @@ def test_rest_respects_min_and_max_duration():
     arbiter = Arbiter(initial_energy=0.1)
 
     arbiter.decide(_snapshot(), now=0.0, context=ctx)
+    target = arbiter.state.rest_target_sec
+    assert target is not None
+    assert ctx.config.fatigue.min_rest_sec <= target <= ctx.config.fatigue.max_rest_sec
     still_resting = arbiter.decide(_snapshot(), now=0.5, context=ctx)
 
     assert arbiter.state.mode is FatigueMode.RESTING
     assert still_resting.intent_type == "rest"
 
-    finished = arbiter.decide(_snapshot(), now=30.0, context=ctx)
+    # 即使精力已提前达到 recover 阈值，也要把安全区随机休息时长睡满
+    finished = arbiter.decide(_snapshot(), now=target + 0.1, context=ctx)
 
     assert arbiter.state.mode is FatigueMode.FOCUSED
     assert finished.intent_type != "rest"

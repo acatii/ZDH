@@ -151,8 +151,9 @@ def test_convert_merges_foothold_chain_and_builds_rope_edge(tmp_path):
     assert edge["from_node"] == "p0"
     assert edge["to_node"] == "p1"
     assert edge["target_x"] == 100.0
-    assert edge["trigger_x_min"] == 92.0
-    assert edge["trigger_x_max"] == 108.0
+    # 上爬绳索采用侧向起跳点：站在绳左侧朝右跑跳，触发点落在平台内
+    assert 0.0 < edge["trigger_x_min"] < edge["trigger_x_max"] < 100.0
+    assert edge["takeoff_x"] < 100.0
     assert edge["exit_y"] == 0.0
     assert edge["land_y"] == -100.0
     drop_edges = [edge for edge in data["edges"] if edge["action"] == "drop_down"]
@@ -336,8 +337,144 @@ def test_jump_up_and_drop_edges_use_local_geometry(tmp_path):
     assert len(jumps) == 1
     assert jumps[0]["from_node"] == "p0" and jumps[0]["to_node"] == "p1"
     assert jumps[0]["land_y"] == 50.0
-    assert jumps[0]["trigger_x_min"] == 60.0
-    assert jumps[0]["trigger_x_max"] == 140.0
+    # 起跳触发点收窄在目标 x 附近，避免站到边缘才起跳
+    assert 60.0 <= jumps[0]["trigger_x_min"] < jumps[0]["trigger_x_max"] <= 140.0
+    assert jumps[0]["trigger_x_min"] == 96.0
+    assert jumps[0]["trigger_x_max"] == 104.0
     assert len(drops) == 1
     assert drops[0]["from_node"] == "p1" and drops[0]["to_node"] == "p0"
     assert drops[0]["land_y"] == 100.0
+
+
+def test_rope_outside_from_platform_is_enabled_with_clamped_edge_trigger(tmp_path):
+    root = tmp_path / "ws"
+    _write_custom_map(
+        root,
+        segments=[
+            _segment(1, 0, 0, 200, 0, 0, 0),
+            _segment(2, 0, -200, 200, -200, 0, 0),
+        ],
+        # 绳索 x=220 在出发平台右边界 200 之外 20px：应保留启用并夹紧触发点到边缘
+        ropes=[(220, -200, 0)],
+    )
+    data = convert_ws_map(root, "100000002")
+    climb = [edge for edge in data["edges"] if edge["action"] == "climb_up"]
+    assert len(climb) == 1
+    edge = climb[0]
+    assert not edge.get("disabled")
+    assert edge["target_x"] == 220.0
+    assert edge["trigger_x_min"] >= 0.0
+    assert edge["trigger_x_max"] <= 200.0
+    assert edge["takeoff_x"] < 220.0
+    assert edge["takeoff_x"] == 184.0
+    assert edge["takeoff_x"] <= 200.0 - 16.0
+
+
+def test_multiple_ropes_between_same_platforms_are_all_kept(tmp_path):
+    root = tmp_path / "ws"
+    _write_custom_map(
+        root,
+        segments=[
+            _segment(1, 0, 0, 200, 0, 0, 0),
+            _segment(2, 0, -200, 200, -200, 0, 0),
+        ],
+        ropes=[(50, -200, 0), (150, -200, 0), (20, -100, -100)],
+    )
+    data = convert_ws_map(root, "100000002")
+    climb = sorted(
+        (edge for edge in data["edges"] if edge["action"] == "climb_up"),
+        key=lambda edge: edge["target_x"],
+    )
+    assert [edge["target_x"] for edge in climb] == [50.0, 150.0]
+
+
+def test_adjacent_platforms_build_walk_and_across_edges(tmp_path):
+    root = tmp_path / "ws"
+    _write_custom_map(
+        root,
+        segments=[
+            _segment(1, 0, 0, 100, 0, 0, 0),  # p0
+            _segment(2, 130, 0, 230, 0, 0, 0),  # p1：与 p0 间隔 30px
+            _segment(4, 230, -60, 330, -60, 0, 0),  # p2：与 p1 间隔 0，高 60
+        ],
+    )
+    data = convert_ws_map(root, "100000002")
+    across = [edge for edge in data["edges"] if edge["action"] == "jump_across"]
+    assert across, "间隔 30px 的平台应生成 jump_across 边"
+    pair = {(edge["from_node"], edge["to_node"]) for edge in across}
+    assert ("p0", "p1") in pair and ("p1", "p0") in pair
+    # 与 p1 在 x=230 相接且高 60 的 p2 应能跳上去
+    assert any(edge["from_node"] == "p1" and edge["to_node"] == "p2" for edge in across)
+
+
+def test_narrow_platform_across_runway_keeps_away_from_edge(tmp_path):
+    root = tmp_path / "ws"
+    _write_custom_map(
+        root,
+        map_id="100000004",
+        segments=[
+            _segment(1, 0, 0, 65, 0, 0, 0),  # p0 窄平台 65px
+            _segment(2, 85, 0, 300, 0, 0, 0),  # p1 与 p0 间隔 20px
+        ],
+    )
+    data = convert_ws_map(root, "100000004")
+    edge = next(
+        e
+        for e in data["edges"]
+        if e["action"] == "jump_across"
+        and e["from_node"] == "p0"
+        and e["to_node"] == "p1"
+    )
+    runway_center = (edge["trigger_x_min"] + edge["trigger_x_max"]) / 2.0
+    assert runway_center >= 26.0
+    assert runway_center <= edge["takeoff_x"] - 4.0
+
+
+def test_same_map_portal_builds_bidirectional_edges_and_ignores_cross_map(tmp_path):
+    root = tmp_path / "ws"
+    map_dir = root / "json" / "Map" / "Map2"
+    map_dir.mkdir(parents=True)
+    map_id = "100000003"
+    foothold = _sub(
+        "foothold",
+        _sub(
+            "0",
+            _sub(
+                "1",
+                _segment(1, 0, 0, 200, 0, 0, 0),
+                _segment(2, 0, -200, 200, -200, 0, 0),
+            ),
+        ),
+    )
+    portal = _sub(
+        "portal",
+        _sub(
+            "0",
+            _node("x", 50), _node("y", 0), _node("pt", 10),
+            _node("tm", int(map_id)), _node("tn", "b", kind="string"), _node("pn", "a", kind="string"),
+        ),
+        _sub(
+            "1",
+            _node("x", 150), _node("y", -200), _node("pt", 10),
+            _node("tm", int(map_id)), _node("tn", "a", kind="string"), _node("pn", "b", kind="string"),
+        ),
+        _sub(
+            "2",
+            _node("x", 10), _node("y", 0), _node("pt", 2),
+            _node("tm", 100050000), _node("tn", "east00", kind="string"), _node("pn", "west00", kind="string"),
+        ),
+    )
+    raw = {
+        "name": f"{map_id}.img",
+        "type": "sub",
+        "properties": [_node("version", 10), _sub("info"), foothold, _sub("ladderRope"), portal],
+    }
+    (map_dir / f"{map_id}.img.json").write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+    data = convert_ws_map(root, map_id)
+    portals = [edge for edge in data["edges"] if edge["action"] == "portal"]
+    assert len(portals) == 2
+    assert {edge["edge_id"] for edge in portals} == {"portal_a_b", "portal_b_a"}
+    for edge in portals:
+        assert edge["from_node"] != edge["to_node"]
+        assert edge["land_y"] in (0.0, -200.0)

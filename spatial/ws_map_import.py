@@ -22,6 +22,8 @@ import struct
 from pathlib import Path
 from typing import Any
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_WS_ROOT = Path(r"E:\AI\WS解包")
 DEFAULT_IMPORT_DIR = Path("maps/ws")
 DEFAULT_MINIMAP_SUBDIR = "minimap"
@@ -36,7 +38,11 @@ ROPE_MATCH_ATTEMPTS: tuple[tuple[float, float], ...] = (
 )
 CALIBRATION_SOURCE = "解包数据自动换算"
 #: 跳跃/下跳边自动推导参数（世界单位；角色最大跳跃高度约 77）
-MAX_JUMP_RISE = 70.0
+from spatial.jump_model import physical_jump_metrics
+
+_JUMP_METRICS = physical_jump_metrics()
+#: 由 Physics.img 的 jumpSpeed=555 / gravityAcc=2000 与安全系数 0.90 现算
+MAX_JUMP_RISE = _JUMP_METRICS.safe_rise
 MIN_JUMP_WIDTH = 16.0
 MAX_DROP_RISE = 400.0
 MIN_DROP_WIDTH = 20.0
@@ -44,6 +50,38 @@ EDGE_SAMPLE_STEP = 8.0
 CLIMB_EDGE_COST = 1.0
 DROP_EDGE_COST = 1.2
 JUMP_EDGE_COST = 1.25
+#: 相邻平台（水平间隔或极小重叠）之间的横向跨越参数
+#: 由 Physics.img 的 walkSpeed=125 与 jumpSpeed/gravity 推导的满速横向距离 × 0.90
+MAX_ACROSS_GAP = _JUMP_METRICS.safe_range
+MAX_ACROSS_DROP = 900.0
+MIN_OVERLAP_FOR_JUMP = 16.0
+WALK_GAP_TOL = 8.0
+WALK_Y_TOL = 12.0
+ACROSS_EDGE_COST = 1.3
+WALK_EDGE_COST = 0.5
+MIN_ROPE_LENGTH = 10.0
+#: 小地图黄点相对角色实际脚底点的偏移（实机截图网格量测：横向无偏差，纵向黄点偏上约46px）
+PLAYER_MARKER_OFFSET_X = 0.0
+PLAYER_MARKER_OFFSET_Y = 46.0
+#: 下跳触发点尽量远离绳索，避免按 down 时误抓绳索挂住
+DROP_ROPE_CLEARANCE = 40.0
+DROP_TRIGGER_HALF_WIDTH = 6.0
+#: 上爬绳索一律采用「助跑起跳抓绳」：先走到助跑起点，再朝绳方向跑，跑到距绳
+#: ROPE_JUMP_TRIGGER_DIST（≈弧顶档）处起跳并按住方向+上，保证空中穿过绳索时高度足够。
+ROPE_JUMP_TRIGGER_DIST = 34.0
+ROPE_RUNWAY_PX = 40.0
+ROPE_JUMP_MAX_DIST = 56.0
+ROPE_STANDOFF_EDGE_MARGIN = 4.0
+ROPE_TRIGGER_HALF_WIDTH = 8.0
+#: 横向跨空隙跳跃：起跳点/落点距平台边缘的内缩余量（上限），避免惯性滑出平台坠落
+ACROSS_TAKEOFF_MARGIN = 16.0
+ACROSS_LAND_MARGIN = 10.0
+#: 横向跳跃前的助跑距离：从平台内侧助跑点起跑到起跳点，保证起跳时已有满速水平动量
+ACROSS_RUNWAY_PX = 40.0
+ACROSS_RUNWAY_EDGE_MARGIN = 26.0
+PORTAL_MATCH_MARGIN = 30.0
+PORTAL_MATCH_Y_TOL = 80.0
+PORTAL_EDGE_COST = 1.5
 
 
 def normalize_map_id(map_id: str | int) -> str:
@@ -296,16 +334,14 @@ def _build_edges(
     nodes: list[dict[str, Any]], ropes: list[tuple[float, float, float]]
 ) -> list[dict[str, Any]]:
     edges: list[dict[str, Any]] = []
-    used_pairs: set[tuple[str, str]] = set()
     for index, (x, y_top, y_bottom) in enumerate(ropes):
+        # 零长度/悬空绳索没有可站立端点，显式跳过（不猜测落点）
+        if y_bottom - y_top < MIN_ROPE_LENGTH:
+            continue
         bottom = _nearest_node(nodes, x, y_bottom)
         top = _nearest_node(nodes, x, y_top)
         if bottom is None or top is None or bottom is top:
             continue
-        pair = (bottom["node_id"], top["node_id"])
-        if pair in used_pairs:
-            continue
-        used_pairs.add(pair)
         bottom_y = _platform_y_at(bottom, x)
         top_y = _platform_y_at(top, x)
         edges.append(
@@ -387,7 +423,15 @@ def _build_jump_edges(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
             for run_lo, run_hi in _valid_runs(xs, flags):
                 if run_hi - run_lo < MIN_JUMP_WIDTH:
                     continue
-                target_x = (run_lo + run_hi) / 2.0
+                # 跳跃区间贴着下层平台边缘时，把起跳点往平台内侧收（仍在重叠区间内），
+                # 避免接近触发点时因黄点量化/惯性滑出平台边缘坠落
+                edge_inset = min(12.0, (run_hi - run_lo) / 3.0)
+                if run_lo <= float(lower["x_min"]) + 1.0:
+                    target_x = run_hi - edge_inset
+                elif run_hi >= float(lower["x_max"]) - 1.0:
+                    target_x = run_lo + edge_inset
+                else:
+                    target_x = (run_lo + run_hi) / 2.0
                 lower_y = _platform_y_at(lower, target_x)
                 upper_y = _platform_y_at(upper, target_x)
                 base_id = f"jump_{lower['node_id']}_{upper['node_id']}"
@@ -400,8 +444,8 @@ def _build_jump_edges(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         "to_node": upper["node_id"],
                         "action": "jump_up",
                         "edge_type": "jump_up",
-                        "trigger_x_min": round(run_lo, 2),
-                        "trigger_x_max": round(run_hi, 2),
+                        "trigger_x_min": round(max(run_lo, target_x - 4.0), 2),
+                        "trigger_x_max": round(min(run_hi, target_x + 4.0), 2),
                         "target_x": round(target_x, 2),
                         "base_cost": JUMP_EDGE_COST,
                         "takeoff_x": round(target_x, 2),
@@ -414,8 +458,15 @@ def _build_jump_edges(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return edges
 
 
-def _build_drop_edges(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """自动推导穿透下跳边（drop_down）：只连到当前 x 正下方最近的平台。"""
+def _build_drop_edges(
+    nodes: list[dict[str, Any]], ropes: list[tuple[float, float, float]] | None = None
+) -> list[dict[str, Any]]:
+    """自动推导穿透下跳边（drop_down）：只连到当前 x 正下方最近的平台。
+
+    触发点会在可达区间内尽量避开绳索 x：站在绳索正下方按 down 会误抓绳索；
+    区间内找不到远离绳索的点时退化为离绳索最远的点。
+    """
+    rope_xs = [float(x) for x, _yt, _yb in (ropes or [])]
     edges: list[dict[str, Any]] = []
     counts: dict[str, int] = {}
     for upper in nodes:
@@ -473,9 +524,26 @@ def _build_drop_edges(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
             run_lo = xs[start_index]
             run_hi = xs[end_index]
             if run_hi - run_lo >= MIN_DROP_WIDTH:
-                target_x = (run_lo + run_hi) / 2.0
+                center = (run_lo + run_hi) / 2.0
+                target_x = center
+                if rope_xs:
+                    candidates = [run_lo + (run_hi - run_lo) * k / 16.0 for k in range(17)]
+                    scored = [
+                        (min(abs(x - rope_x) for rope_x in rope_xs), -abs(x - center), x)
+                        for x in candidates
+                    ]
+                    best_clearance, _, best_x = max(scored)
+                    if best_clearance < DROP_ROPE_CLEARANCE:
+                        target_x = best_x
+                    else:
+                        # 清除区间内绳索影响：优先取离中心最近且满足净空要求的位置
+                        safe = [item for item in scored if item[0] >= DROP_ROPE_CLEARANCE]
+                        target_x = max(safe, key=lambda item: (item[1], item[0]))[2]
                 upper_y = _platform_y_at(upper, target_x)
                 lower_y = _platform_y_at(lower, target_x)
+                half = min(DROP_TRIGGER_HALF_WIDTH, max(0.0, (run_hi - run_lo) / 2.0))
+                trigger_lo = max(run_lo, target_x - half)
+                trigger_hi = min(run_hi, target_x + half)
                 base_id = f"drop_{upper['node_id']}_{lower['node_id']}"
                 counts[base_id] = counts.get(base_id, 0) + 1
                 edge_id = base_id if counts[base_id] == 1 else f"{base_id}_{counts[base_id]}"
@@ -486,8 +554,8 @@ def _build_drop_edges(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         "to_node": lower["node_id"],
                         "action": "drop_down",
                         "edge_type": "drop_down",
-                        "trigger_x_min": round(run_lo, 2),
-                        "trigger_x_max": round(run_hi, 2),
+                        "trigger_x_min": round(trigger_lo, 2),
+                        "trigger_x_max": round(trigger_hi, 2),
                         "target_x": round(target_x, 2),
                         "base_cost": DROP_EDGE_COST,
                         "takeoff_x": round(target_x, 2),
@@ -497,6 +565,207 @@ def _build_drop_edges(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     }
                 )
             index += 1
+    edges.sort(key=lambda item: item["edge_id"])
+    return edges
+
+
+def _jump_safe_horizontal_reach(rise: float) -> float:
+    """给定落点相对起跳点的高度差 rise，按物理模型估算安全横向跳跃距离。"""
+    import math
+
+    metrics = _JUMP_METRICS
+    apex = metrics.apex_height
+    if rise > apex:
+        return 0.0
+    discriminant = metrics.jump_speed * metrics.jump_speed - 2.0 * metrics.gravity * rise
+    if discriminant < 0.0:
+        return 0.0
+    airtime = (metrics.jump_speed + math.sqrt(discriminant)) / metrics.gravity
+    # 0.75 安全系数：实测起跳/落点存在约一格读数滞后与加速过程，理论极限距离不可直接用满
+    return metrics.move_speed * airtime * 0.75
+
+
+def _build_across_edges(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """推导相邻平台之间的横向移动边：连续边界走边（walk）+ 跨空隙跳跃边（jump_across）。
+
+    仅处理水平间隔 ≤ MAX_ACROSS_GAP 或重叠宽度 < MIN_OVERLAP_FOR_JUMP 的相邻平台；
+    重叠较宽的平台交给 _build_jump_edges / _build_drop_edges，避免重复建边。
+    """
+    edges: list[dict[str, Any]] = []
+    for a in nodes:
+        for b in nodes:
+            if a is b:
+                continue
+            if a["x_max"] < b["x_min"]:
+                gap = b["x_min"] - a["x_max"]
+                direction = "right"
+                boundary_a = a["x_max"]
+                boundary_b = b["x_min"]
+            elif b["x_max"] < a["x_min"]:
+                gap = a["x_min"] - b["x_max"]
+                direction = "left"
+                boundary_a = a["x_min"]
+                boundary_b = b["x_max"]
+            else:
+                overlap = min(a["x_max"], b["x_max"]) - max(a["x_min"], b["x_min"])
+                if overlap >= MIN_OVERLAP_FOR_JUMP:
+                    continue
+                gap = 0.0
+                direction = "right" if b["x_min"] >= a["x_min"] else "left"
+                boundary_a = boundary_b = (max(a["x_min"], b["x_min"]) + min(a["x_max"], b["x_max"])) / 2.0
+            if gap > MAX_ACROSS_GAP:
+                continue
+            ya = _platform_y_at(a, boundary_a)
+            yb = _platform_y_at(b, boundary_b)
+            rise = ya - yb
+            if gap <= WALK_GAP_TOL and abs(rise) <= WALK_Y_TOL:
+                edges.append(
+                    {
+                        "edge_id": f"walk_{a['node_id']}_{b['node_id']}",
+                        "from_node": a["node_id"],
+                        "to_node": b["node_id"],
+                        "action": "walk",
+                        "edge_type": "walk",
+                        "trigger_x_min": round(boundary_a - 6.0, 2),
+                        "trigger_x_max": round(boundary_a + 6.0, 2),
+                        "target_x": round(boundary_b, 2),
+                        "base_cost": WALK_EDGE_COST,
+                        "takeoff_x": round(boundary_a, 2),
+                        "land_x": round(boundary_b, 2),
+                        "exit_y": round(ya, 2),
+                        "land_y": round(yb, 2),
+                    }
+                )
+                continue
+            if rise > MAX_JUMP_RISE or rise < -MAX_ACROSS_DROP:
+                continue
+            width_a = float(a["x_max"]) - float(a["x_min"])
+            width_b = float(b["x_max"]) - float(b["x_min"])
+            margin_a = min(ACROSS_TAKEOFF_MARGIN, width_a / 4.0)
+            margin_b = min(ACROSS_LAND_MARGIN, width_b / 4.0)
+            reach = _jump_safe_horizontal_reach(rise)
+            avail = max(0.0, reach - gap)
+            if margin_a + margin_b > avail:
+                half = avail / 2.0
+                margin_a = min(margin_a, half)
+                margin_b = min(margin_b, half)
+            if direction == "right":
+                takeoff_x = min(float(a["x_max"]), float(a["x_max"]) - margin_a)
+                land_x = max(float(b["x_min"]), float(b["x_min"]) + margin_b)
+                runway_start = max(
+                    float(a["x_min"]) + ACROSS_RUNWAY_EDGE_MARGIN,
+                    takeoff_x - ACROSS_RUNWAY_PX,
+                )
+                runway_start = min(runway_start, takeoff_x - 4.0)
+            else:
+                takeoff_x = max(float(a["x_min"]), float(a["x_min"]) + margin_a)
+                land_x = min(float(b["x_max"]), float(b["x_max"]) - margin_b)
+                runway_start = min(
+                    float(a["x_max"]) - ACROSS_RUNWAY_EDGE_MARGIN,
+                    takeoff_x + ACROSS_RUNWAY_PX,
+                )
+                runway_start = max(runway_start, takeoff_x + 4.0)
+            trigger_lo = max(float(a["x_min"]), runway_start - ROPE_TRIGGER_HALF_WIDTH)
+            trigger_hi = min(float(a["x_max"]), runway_start + ROPE_TRIGGER_HALF_WIDTH)
+            edges.append(
+                {
+                    "edge_id": f"across_{a['node_id']}_{b['node_id']}_{direction}",
+                    "from_node": a["node_id"],
+                    "to_node": b["node_id"],
+                    "action": "jump_across",
+                    "edge_type": "jump_across",
+                    "trigger_x_min": round(trigger_lo, 2),
+                    "trigger_x_max": round(trigger_hi, 2),
+                    "target_x": round(takeoff_x, 2),
+                    "base_cost": ACROSS_EDGE_COST,
+                    "takeoff_x": round(takeoff_x, 2),
+                    "land_x": round(land_x, 2),
+                    "exit_y": round(ya, 2),
+                    "land_y": round(yb, 2),
+                }
+            )
+    edges.sort(key=lambda item: item["edge_id"])
+    return edges
+
+
+def _nearest_portal_node(
+    nodes: list[dict[str, Any]], x: float, y: float
+) -> tuple[dict[str, Any], float] | None:
+    """按小地图同源坐标匹配传送门所在平台；超容差返回 None，不猜坐标。"""
+    best: tuple[float, str, dict[str, Any], float] | None = None
+    for node in nodes:
+        if not (node["x_min"] - PORTAL_MATCH_MARGIN <= x <= node["x_max"] + PORTAL_MATCH_MARGIN):
+            continue
+        local_y = _platform_y_at(node, x)
+        distance = abs(local_y - y)
+        if distance > PORTAL_MATCH_Y_TOL:
+            continue
+        key = (distance, str(node["node_id"]))
+        if best is None or key < best[:2]:
+            best = (distance, str(node["node_id"]), node, local_y)
+    if best is None:
+        return None
+    return best[2], best[3]
+
+
+def _build_portal_edges(
+    props: dict[str, Any], nodes: list[dict[str, Any]], map_id: str
+) -> list[dict[str, Any]]:
+    """提取同地图传送门（pt=10 且 tm 指向本图），为每个门生成 portal 边。
+
+    不跨地图传送门（tm != 本图）、脚本门、pt=1/2/6/7 一律不建边。
+    """
+    portal_node = props.get("portal")
+    if not isinstance(portal_node, dict):
+        return []
+    portals: dict[str, dict[str, Any]] = {}
+    for item in portal_node.get("properties", []) or []:
+        values = _sub_values(item)
+        if values.get("x") is None or values.get("y") is None:
+            continue
+        if values.get("pt") != 10:
+            continue
+        if str(values.get("tm")) != str(map_id):
+            continue
+        name = str(values.get("pn") or "").strip()
+        if not name:
+            continue
+        portals[name] = values
+    edges: list[dict[str, Any]] = []
+    for name, values in sorted(portals.items()):
+        target_name = str(values.get("tn") or "").strip()
+        target = portals.get(target_name)
+        if target is None:
+            logger.warning("传送门 %s 的目标 %s 不在本图 pt10 列表中，跳过建边", name, target_name)
+            continue
+        x = float(values["x"])
+        y = float(values["y"])
+        tx = float(target["x"])
+        ty = float(target["y"])
+        source_match = _nearest_portal_node(nodes, x, y)
+        target_match = _nearest_portal_node(nodes, tx, ty)
+        if source_match is None or target_match is None:
+            logger.warning("传送门 %s→%s 未能匹配到平台，跳过建边", name, target_name)
+            continue
+        source_node, source_y = source_match
+        target_node, target_y = target_match
+        edges.append(
+            {
+                "edge_id": f"portal_{name}_{target_name}",
+                "from_node": source_node["node_id"],
+                "to_node": target_node["node_id"],
+                "action": "portal",
+                "edge_type": "portal",
+                "trigger_x_min": round(x - 10.0, 2),
+                "trigger_x_max": round(x + 10.0, 2),
+                "target_x": round(x, 2),
+                "base_cost": PORTAL_EDGE_COST,
+                "takeoff_x": round(x, 2),
+                "land_x": round(tx, 2),
+                "exit_y": round(source_y, 2),
+                "land_y": round(target_y, 2),
+            }
+        )
     edges.sort(key=lambda item: item["edge_id"])
     return edges
 
@@ -580,7 +849,79 @@ def convert_ws_map(
     nodes[spawn_index]["spawn"] = True
 
     ropes = _extract_ropes(props)
-    edges = _build_edges(nodes, ropes) + _build_jump_edges(nodes) + _build_drop_edges(nodes)
+    edges = (
+        _build_edges(nodes, ropes)
+        + _build_jump_edges(nodes)
+        + _build_drop_edges(nodes, ropes)
+        + _build_across_edges(nodes)
+        + _build_portal_edges(props, nodes, mid)
+    )
+    # 上爬绳索一律采用「先走到平台上的侧向起跳点，再朝绳索跑跳抓绳」：
+    # 起跳点尽量取距绳 ROPE_JUMP_STANDOFF_PX（弧顶档 + 一格读数滞后），
+    # 且必须落在出发平台内；平台太窄或绳索在平台外侧时，夹到平台内侧最近可用点。
+    # target_x / land_x 仍保留绳索真实 x，供执行层判断起跳方向、抓绳横向容差与爬绳完成。
+    node_by_id = {str(node["node_id"]): node for node in nodes}
+    for edge in edges:
+        if edge.get("action") != "climb_up":
+            continue
+        from_node = node_by_id.get(str(edge.get("from_node")))
+        if from_node is None:
+            continue
+        rope_x = float(edge["target_x"])
+        x_min = float(from_node["x_min"])
+        x_max = float(from_node["x_max"])
+        width = x_max - x_min
+        margin = min(ROPE_STANDOFF_EDGE_MARGIN, max(0.0, width / 4.0))
+        lo = x_min + margin
+        hi = x_max - margin
+        safety = min(2.0, max(0.0, width / 4.0))
+        jump_lo = x_min + safety
+        jump_hi = x_max - safety
+        if rope_x < x_min or rope_x > x_max:
+            # 越界绳索：起跳点必须离平台边缘足够远，避免提前走出平台坠落；
+            # 绳索离得越远，起跳点越贴近边缘以限制横向跳跃跨度。
+            gap_out = x_min - rope_x if rope_x < x_min else rope_x - x_max
+            edge_margin = min(16.0, max(4.0, 50.0 - gap_out))
+            if rope_x < x_min:
+                jump_lo = x_min + edge_margin
+            else:
+                jump_hi = x_max - edge_margin
+        chosen: tuple[float, float, str] | None = None
+        for jump_dir in ("right", "left"):
+            sign = 1.0 if jump_dir == "right" else -1.0
+            ideal_jump_x = rope_x - sign * ROPE_JUMP_TRIGGER_DIST
+            jump_x = max(jump_lo, min(jump_hi, ideal_jump_x))
+            start_x = max(lo, min(hi, jump_x - sign * ROPE_RUNWAY_PX))
+            if jump_dir == "right":
+                ok = start_x < jump_x and jump_x < rope_x - 1.0
+            else:
+                ok = start_x > jump_x and jump_x > rope_x + 1.0
+            if ok and abs(rope_x - jump_x) <= ROPE_JUMP_MAX_DIST:
+                chosen = (start_x, jump_x, jump_dir)
+                break
+        if chosen is None:
+            jump_dir = "right" if rope_x >= (x_min + x_max) / 2.0 else "left"
+            sign = 1.0 if jump_dir == "right" else -1.0
+            jump_x = max(jump_lo, min(jump_hi, rope_x - sign * ROPE_JUMP_TRIGGER_DIST))
+            start_x = max(lo, min(hi, jump_x - sign * ROPE_RUNWAY_PX))
+            chosen = (start_x, jump_x, jump_dir)
+        stand_x, jump_x, jump_dir = chosen
+        edge["trigger_x_min"] = round(max(x_min, stand_x - ROPE_TRIGGER_HALF_WIDTH), 2)
+        edge["trigger_x_max"] = round(min(x_max, stand_x + ROPE_TRIGGER_HALF_WIDTH), 2)
+        edge["takeoff_x"] = round(jump_x, 2)
+        edge["land_x"] = round(rope_x, 2)
+        if rope_x < x_min or rope_x > x_max:
+            logger.info(
+                "边 %s 的绳索 x=%.1f 位于出发平台 %s [%.1f, %.1f] 外侧：助跑点 %.1f、起跳点 %.1f，朝 %s 跑跳抓绳",
+                edge["edge_id"],
+                rope_x,
+                edge["from_node"],
+                x_min,
+                x_max,
+                stand_x,
+                jump_x,
+                jump_dir,
+            )
     edges.sort(key=lambda item: item["edge_id"])
 
     data: dict[str, Any] = {
@@ -704,6 +1045,8 @@ def _build_calibration(
         "scale_x": round(scale_x, 6),
         "scale_y": round(scale_y, 6),
         "flip_y": False,
+        "marker_offset_x": PLAYER_MARKER_OFFSET_X,
+        "marker_offset_y": PLAYER_MARKER_OFFSET_Y,
         "bounds": [
             round(origin_x, 4),
             round(origin_y, 4),
